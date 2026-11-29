@@ -50,12 +50,18 @@
 
     <h2>Реляционные и логические паттерны вместо лестницы if</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">static decimal Shipping(int weight) =&gt; weight switch
+      <pre><code class="language-csharp">// метод возвращает стоимость доставки по весу в граммах
+static decimal Shipping(int weight) =&gt; weight switch
 {
+    // реляционный паттерн: отрицательный вес — ошибка вызывающего кода
     &lt; 0 =&gt; throw new ArgumentOutOfRangeException(nameof(weight)),
+    // ровно ноль грамм — доставка бесплатная
     0 =&gt; 0m,
+    // логический паттерн: и больше нуля, и не больше 1000 — обе границы включительны
     &gt; 0 and &lt;= 1000 =&gt; 350m,
+    // следующая ступень: от 1001 до 5000 грамм
     &gt; 1000 and &lt;= 5000 =&gt; 700m,
+    // discard: всё, что не совпало выше, то есть вес больше 5000
     _ =&gt; 1500m
 };</code></pre>
       <pre><code class="language-text">вес     0 г -&gt; доставка 0 руб.
@@ -72,16 +78,25 @@
 
     <h2>Property-паттерны: правила вместо вложенных if</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">record Order(string Customer, decimal Total, bool IsPaid, int Lines);
+      <pre><code class="language-csharp">// позиционная запись: свойства Customer, Total, IsPaid, Lines
+record Order(string Customer, decimal Total, bool IsPaid, int Lines);
 
+// описание заказа: порядок ветвей и задаёт приоритет правил
 static string Describe(Order? order) =&gt; order switch
 {
+    // константный паттерн null: параметр объявлен как Order?, поэтому ветвь обязательна
     null =&gt; "нет заказа",
+    // property-паттерн по одному свойству: неоплаченный заказ, независимо от суммы
     { IsPaid: false } =&gt; "не оплачен",
+    // сумма ровно ноль: стоит после оплаты, поэтому неоплаченный пустой заказ сюда не дойдёт
     { Total: 0 } =&gt; "пустой заказ",
+    // два условия в одном паттерне и designator o: объект доступен внутри ветви
     { Total: &gt; 100_000 } o =&gt; $"крупный заказ на {o.Total:N0}",
+    // комбинация свойств: дорогой заказ и больше пяти позиций
     { Total: &gt; 10_000, Lines: &gt; 5 } o =&gt; $"средний заказ, много позиций ({o.Lines})",
+    // сюда попадают дорогие заказы, но с числом позиций не больше пяти
     { Total: &gt; 10_000 } =&gt; "средний заказ",
+    // всё остальное: сумма не больше 10 000
     _ =&gt; "мелкий заказ"
 };</code></pre>
       <pre><code class="language-text">нет заказа
@@ -111,19 +126,26 @@ static string Describe(Order? order) =&gt; order switch
     <h2>Порядок ветвей: два предупреждения компилятора</h2>
     <p>Компилятор проверяет и «лишние», и «недостающие» ветви. Оба случая проверены на стенде.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static string Describe(int x) =&gt; x switch
+      <pre><code class="language-csharp">// пример с недостижимой ветвью
+static string Describe(int x) =&gt; x switch
 {
+    // discard стоит первым и перехватывает вообще все значения
     _ =&gt; "всё остальное",
-    &gt; 10 =&gt; "больше десяти"          // никогда не выполнится
+    // поэтому эта ветвь недостижима — компилятор выдаёт CS8510
+    &gt; 10 =&gt; "больше десяти"
 };</code></pre>
       <pre><code class="language-text">error CS8510: The pattern is unreachable. It has already been handled by a previous arm
 of the switch expression or it is impossible to match.</code></pre>
       <p class="cap">Неполное покрытие enum — предупреждение, а не ошибка: код соберётся и упадёт в рантайме</p>
-      <pre><code class="language-csharp">public enum Mode { Fast, Safe, Custom }
+      <pre><code class="language-csharp">// три значения перечисления, ни одно не объявлено «по умолчанию»
+public enum Mode { Fast, Safe, Custom }
 
+// switch-выражение без ветви для Mode.Custom
 public static string Describe(Mode mode) =&gt; mode switch
 {
+    // покрытие неполное: значения Custom здесь нет
     Mode.Fast =&gt; "быстро",
+    // из-за отсутствия Custom компилятор выдаст CS8509 — предупреждение, не ошибку
     Mode.Safe =&gt; "безопасно"
 };</code></pre>
       <pre><code class="language-text">warning CS8509: The switch expression does not handle all possible values of its input type
@@ -141,13 +163,20 @@ Unmatched value was Custom.</code></pre>
 
     <h2>List-паттерны: разбор пути без индексов</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">static string Route(string[] path) =&gt; path switch
+      <pre><code class="language-csharp">// маршрутизация по сегментам: массив строк разбирается list-паттернами
+static string Route(string[] path) =&gt; path switch
 {
+    // пустой массив — корень
     [] =&gt; "корень",
+    // ровно один элемент, и он равен orders
     ["orders"] =&gt; "список заказов",
+    // два элемента: первый orders, второй захватывается в id
     ["orders", var id] =&gt; $"заказ {id}",
+    // четыре и больше: id захвачен, а хвост после items уходит в rest
     ["orders", var id, "items", .. var rest] =&gt; $"заказ {id}, остаток пути: [{string.Join(", ", rest)}]",
+    // срез в начале: подходит любой путь, который заканчивается на health
     [.., "health"] =&gt; "health в конце пути",
+    // ни одна форма не совпала
     _ =&gt; "не найдено"
 };</code></pre>
       <pre><code class="language-text">/ -&gt; корень
@@ -160,11 +189,15 @@ Unmatched value was Custom.</code></pre>
     <p><code>.. var rest</code> — срез: он забирает «сколько осталось». Важная деталь, которую проверили замером:
       на <strong>массиве</strong> срез создаёт новый массив, а на <code>Span</code> — нет.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var arr = new[] { "orders", "42", "items", "1", "2" };
+      <pre><code class="language-csharp">// исходный путь: пять сегментов
+var arr = new[] { "orders", "42", "items", "1", "2" };
+// тот же путь без копирования данных — окно над массивом
 var span = arr.AsSpan();
 
 // 1 000 000 разборов одного и того же пути
+// срез .. var rest на массиве создаёт новый массив — 40 байт на вызов
 if (arr is ["orders", var id, "items", .. var rest]) ...
+// на Span срез — это только смещение и длина, выделений памяти нет
 if (span is ["orders", var id, "items", .. var rest]) ...</code></pre>
       <pre><code class="language-text">массив: 40000000 Б на 1000000 разборов, sink=8000000
 span:   0 Б на 1000000 разборов, sink=8000000</code></pre>
@@ -177,16 +210,26 @@ span:   0 Б на 1000000 разборов, sink=8000000</code></pre>
 
     <h2>Type-паттерны и null</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">static string Show(object? value) =&gt; value switch
+      <pre><code class="language-csharp">// определяем «форму» значения: тип, свойства и содержимое
+static string Show(object? value) =&gt; value switch
 {
+    // null проверяется раньше любых тип-паттернов
     null =&gt; "null",
+    // тип-паттерн с условием when: только отрицательные int
     int n when n &lt; 0 =&gt; $"отрицательное число {n}",
+    // все остальные int: и ноль, и положительные
     int n =&gt; $"число {n}",
+    // тип плюс property-паттерн: строка нулевой длины
     string { Length: 0 } =&gt; "пустая строка",
+    // любая другая строка: s — уже приведённое значение
     string s =&gt; $"строка из {s.Length} символов",
+    // заказ с нулевой суммой: проверяется раньше общего Order
     Order { Total: 0 } =&gt; "заказ без суммы",
+    // любой другой заказ: o — сам объект
     Order o =&gt; $"заказ {o.Customer}",
+    // последовательность int: интерфейс стоит после конкретных типов
     IEnumerable&lt;int&gt; seq =&gt; $"последовательность из {seq.Count()} элементов",
+    // discard: для double и всего остального возвращаем имя типа
     _ =&gt; value.GetType().Name
 };</code></pre>
       <pre><code class="language-text">null                         | null
@@ -208,8 +251,11 @@ Double                       | Double</code></pre>
     <p>Паттерн <code>null</code> не вызывает перегруженный <code>operator ==</code>. Проверено на классе, у
       которого <code>==</code> всегда возвращает <code>true</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var v = new AlwaysEqual();
+      <pre><code class="language-csharp">// класс, у которого перегруженный operator == всегда возвращает true
+var v = new AlwaysEqual();
+// вызов перегруженного ==: True, хотя объект не null
 Console.WriteLine($"v == null: {v == null}");
+// паттерн null смотрит на саму ссылку и operator == не вызывает: False
 Console.WriteLine($"v is null: {v is null}");</code></pre>
       <pre><code class="language-text">v == null: True
 v is null: False
@@ -224,15 +270,22 @@ v is not null: True
     <p>Паттерны не аллоцируют: это проверки типов и сравнения. Замер — 5 000 000 объектов четырёх видов в
       случайном порядке, Release, один и тот же результат <code>sum</code> во всех трёх вариантах:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var arr = new object[5_000_000];
+      <pre><code class="language-csharp">// массив на 5 миллионов object: int, string, double и Order вперемешку
+var arr = new object[5_000_000];
+// заполняем случайными значениями из заранее подготовленного набора
 for (var i = 0; i &lt; arr.Length; i++) arr[i] = data[rnd.Next(data.Length)];
 
+// счётчик выделенной памяти до замера
 var a0 = GC.GetAllocatedBytesForCurrentThread();
+// первый вариант: is-паттерны в цепочке if/else
 foreach (var o in arr)
 {
+    // тип-паттерн int: n — уже приведённое значение
     if (o is int n) sum1 += n;
+    // иначе проверяем string: s — уже строка
     else if (o is string s) sum1 += s.Length;
 }
+// разница счётчиков — сколько байт выделил этот цикл
 var alloc1 = GC.GetAllocatedBytesForCurrentThread() - a0;</code></pre>
       <pre><code class="language-text">is-паттерны:           56 мс, сумма 10832149, выделено 0 Б
 as + null:            57 мс, сумма 10832149, выделено 0 Б

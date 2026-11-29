@@ -43,7 +43,9 @@
 
     <h2>Роли</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">app.MapGet("/admin", () =&gt; "админка")
+      <pre><code class="language-csharp">// эндпоинт «админка»: обработчик возвращает строку, доступ решает политика
+app.MapGet("/admin", () =&gt; "админка")
+   // требуем роль admin: она читается из claim, указанного в RoleClaimType
    .RequireAuthorization(p =&gt; p.RequireRole("admin"));</code></pre>
       <pre><code class="language-text">### A13: /admin с ролью user и с ролью admin
 403 200</code></pre>
@@ -57,14 +59,20 @@
     <p>Как только правило перестаёт быть «одна роль», его выносят в политику. Здесь доступ к отчёту требует
       одновременно: отдел <code>finance</code> <strong>и</strong> не гость.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddAuthorization(o =&gt;
+      <pre><code class="language-csharp">// регистрируем правила авторизации
+builder.Services.AddAuthorization(o =&gt;
 {
+    // объявляем политику с именем finance: на это имя ссылаются эндпоинты
     o.AddPolicy("finance", p =&gt; p
+        // у пользователя должен быть claim department со значением finance
         .RequireClaim("department", "finance")
+        // и он не должен быть гостем — именно здесь получает отказ A12
         .RequireAssertion(c =&gt; !c.User.IsInRole("guest")));
 });
 
+// эндпоинт отчёта
 app.MapGet("/reports", () =&gt; "финансовый отчёт")
+   // имя политики связывает эндпоинт с набором условий выше
    .RequireAuthorization("finance");</code></pre>
       <pre><code class="language-text">### A10: /reports с department=finance
 финансовый отчёт  [200]
@@ -87,28 +95,43 @@ app.MapGet("/reports", () =&gt; "финансовый отчёт")
     <p>Самое частое место уязвимостей: <code>/orders/43</code> доступен любому аутентифицированному пользователю,
       если проверять только «залогинен ли он». Правильный шаблон — политика, которая получает <em>ресурс</em>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">class OrderOwnerRequirement : IAuthorizationRequirement { }
+      <pre><code class="language-csharp">// требование без данных: маркер «нужна проверка владельца объекта»
+class OrderOwnerRequirement : IAuthorizationRequirement { }
 
+// обработчик, который умеет проверять наше требование для заказа (Order)
 class OrderOwnerHandler : AuthorizationHandler&lt;OrderOwnerRequirement, Order&gt;
 {
+    // вызывается политикой, когда у неё есть и требование, и конкретный ресурс
     protected override Task HandleRequirementAsync(AuthorizationHandlerContext context,
+        // само требование (здесь пустое) и заказ, к которому проверяется доступ
         OrderOwnerRequirement requirement, Order resource)
     {
+        // админ проходит всегда — независимо от того, чей это заказ
         if (context.User.IsInRole("admin") ||
+            // владелец: sub из токена сравниваем с владельцем заказа
             context.User.FindFirst("sub")?.Value == resource.OwnerSub)
+            // отмечаем требование выполненным: политика пропустит запрос
             context.Succeed(requirement);
+        // не выполнили — просто молчим: отказ без исключения и без Succeed
         return Task.CompletedTask;
     }
 }
 
+// регистрируем обработчик в DI: его вызовет IAuthorizationService
 builder.Services.AddSingleton&lt;IAuthorizationHandler, OrderOwnerHandler&gt;();
+// регистрируем политику owner-or-admin в разделе авторизации
 builder.Services.AddAuthorization(o =&gt;
+    // политика состоит из одного нашего требования — без ролей и claims
     o.AddPolicy("owner-or-admin", p =&gt; p.AddRequirements(new OrderOwnerRequirement())));
 
+// эндпоинт заказа: пользователя и сервис авторизации берём из DI
 app.MapGet("/orders/{id:int}", async (int id, ClaimsPrincipal user, IAuthorizationService authz) =&gt;
 {
+    // заказа нет — 404, проверять права не на чем
     if (!orders.TryGetValue(id, out var order)) return Results.NotFound();
+    // проверяем политику вместе с ресурсом: только так обработчик видит владельца
     var result = await authz.AuthorizeAsync(user, order, "owner-or-admin");
+    // успех — отдаём заказ, отказ — 403 (заказ есть, но он чужой)
     return result.Succeeded ? Results.Ok(order) : Results.Forbid();
 });</code></pre>
       <pre><code class="language-text">### A4: /orders/42 — alice владелец
@@ -135,11 +158,15 @@ app.MapGet("/orders/{id:int}", async (int id, ClaimsPrincipal user, IAuthorizati
       бы 404). Если существование объекта само по себе чувствительно (медкарта, чужой договор, счёт), принято
       «маскировать» отказ под 404:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">app.MapGet("/orders/{id:int}/masked", async (int id, ClaimsPrincipal user, IAuthorizationService authz) =&gt;
+      <pre><code class="language-csharp">// тот же эндпоинт, но отказ маскируется под «не найдено»
+app.MapGet("/orders/{id:int}/masked", async (int id, ClaimsPrincipal user, IAuthorizationService authz) =&gt;
 {
+    // заказа нет — 404, ровно тот же ответ, что и при отказе ниже
     if (!orders.TryGetValue(id, out var order)) return Results.NotFound();
+    // та же проверка политики с ресурсом, что и в /orders/{id}
     var result = await authz.AuthorizeAsync(user, order, "owner-or-admin");
-    return result.Succeeded ? Results.Ok(order) : Results.NotFound();   // 404 вместо 403
+    // отказ отдаём как 404: существование чужого заказа не подтверждаем
+    return result.Succeeded ? Results.Ok(order) : Results.NotFound();
 });</code></pre>
       <pre><code class="language-text">### A8: /orders/43/masked — чужой заказ
 404
@@ -154,9 +181,12 @@ app.MapGet("/orders/{id:int}", async (int id, ClaimsPrincipal user, IAuthorizati
     <p>Забытый <code>RequireAuthorization()</code> на новом эндпоинте — классическая дыра. <code>FallbackPolicy</code>
       переворачивает логику: <em>всё</em> требует аутентификации, а открытые эндпоинты помечаются явно.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddAuthorization(o =&gt;
+      <pre><code class="language-csharp">// настраиваем авторизацию так, чтобы по умолчанию требовался вход
+builder.Services.AddAuthorization(o =&gt;
+    // fallback-политика применяется к эндпоинтам без явных требований
     o.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build());
 
+// открытый эндпоинт помечен явно: AllowAnonymous снимает fallback-политику
 app.MapGet("/public", () =&gt; "открытый эндпоинт").AllowAnonymous();</code></pre>
       <pre><code class="language-text">### A1: /public без токена (AllowAnonymous при fallback-политике)
 открытый эндпоинт  [200]

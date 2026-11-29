@@ -58,16 +58,23 @@
     <p>Пароли не шифруют и не хешируют «просто SHA256»: нужна медленная функция с солью. В .NET это PBKDF2
       (<code>Rfc2898DeriveBytes.Pbkdf2</code>) — встроенный, без пакетов. Замер на этой машине:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var salt = RandomNumberGenerator.GetBytes(16);                  // соль на пользователя
+      <pre><code class="language-csharp">// соль: 16 случайных байт, своя для каждого пользователя (хранится рядом с хешем)
+var salt = RandomNumberGenerator.GetBytes(16);
 
+// медленная функция вывода ключа из пароля: PBKDF2-SHA256
 var hash = Rfc2898DeriveBytes.Pbkdf2(
+    // сам пароль — то, что ввёл пользователь
     password: "correct horse battery staple",
+    // соль: одинаковые пароли дают разные хеши
     salt: salt,
-    iterations: 210_000,                                        // рекомендация OWASP для SHA256
+    // число итераций задаёт цену проверки (на стенде 210 000 = 39 мс)
+    iterations: 210_000,
+    // алгоритм, на котором строится PBKDF2
     hashAlgorithm: HashAlgorithmName.SHA256,
+    // длина результата в байтах: 32 байта = 256 бит
     outputLength: 32);
 
-// проверка — за постоянное время, без короткого замыкания
+// сравнение за постоянное время: == вышел бы на первом различии и выдал позицию
 var ok = CryptographicOperations.FixedTimeEquals(stored, candidate);</code></pre>
       <pre><code class="language-text">PBKDF2-SHA256,  100000 итераций:   19 мс, хеш 93D89F64A2C7FA30…
 PBKDF2-SHA256,  210000 итераций:   39 мс, хеш D7D9B21ED7180D41…
@@ -82,10 +89,12 @@ FixedTimeEquals (неверный пароль): False</code></pre>
     <p>Для данных, которые надо именно <em>шифровать</em>, берут аутентифицированное шифрование — AES-GCM: оно
       ловит и подмену байта шифротекста, и подмену тега.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">using var aes = new AesGcm(key, tagSizeInBytes: 16);
+      <pre><code class="language-csharp">// ключ шифрования и размер тега аутентификации (16 байт — стандарт для GCM)
+using var aes = new AesGcm(key, tagSizeInBytes: 16);
+// шифруем: одноразовый nonce, открытый текст и два выходных буфера — шифротекст и тег
 aes.Encrypt(nonce, plaintext, cipher, tag);
 
-// попытка расшифровать изменённый шифротекст
+// расшифровка изменённого шифротекста: тег не сойдётся и будет исключение
 aes.Decrypt(nonce, tampered, tag, restored);</code></pre>
       <pre><code class="language-text">AES-GCM: шифротекст 41 байт, тег 4024F04602C599E7…
 AES-GCM с изменённым байтом: AuthenticationTagMismatchException</code></pre>
@@ -106,7 +115,9 @@ AES-GCM с изменённым байтом: AuthenticationTagMismatchException
       (<code>alice</code>, <code>bob</code>, <code>root</code> с ролью <code>admin</code>). Запрос собирается
       склейкой строк — так, как это обычно и появляется в коде «для отчёта».</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var injected = "' OR '1'='1' --";
+      <pre><code class="language-csharp">// типичная полезная нагрузка: закрывает кавычку и делает условие всегда истинным
+var injected = "' OR '1'='1' --";
+// интерполяция склеивает строку до отправки в БД: получается ... email = '' OR '1'='1' --'
 var sql = $"SELECT id, email, role FROM app_users WHERE email = '{injected}'";</code></pre>
       <pre><code class="language-text">SQL: SELECT id, email, role FROM app_users WHERE email = '' OR '1'='1' --'
 склейка + вредоносный ввод: 3 строк
@@ -130,9 +141,11 @@ var sql = $"SELECT id, email, role FROM app_users WHERE email = '{injected}'";</
     </ul>
     <div class="codewrap">
       <pre><code class="language-csharp">// EF Core: интерполяция в FromSqlRaw — это склейка, а не параметр
+// такой запрос вернул 3 строки, включая администратора
 var bad = db.Users.FromSqlRaw($"SELECT id, email, role FROM app_users WHERE email = '{injected}'").ToList();
 
 // FromSqlInterpolated превращает интерполяцию в параметры
+// тот же вредоносный ввод ушёл значением и вернул 0 строк
 var good = db.Users.FromSqlInterpolated($"SELECT id, email, role FROM app_users WHERE email = {injected}").ToList();</code></pre>
       <pre><code class="language-text">EF FromSqlRaw со склейкой: 3 строк
    id=1 email=alice@example.com role=user
@@ -172,9 +185,12 @@ EF FromSqlInterpolated: 0 строк</code></pre>
       antiforgery: сервер выдаёт cookie и требует тот же токен в заголовке (двойная отправка). Проверка на стенде
       с эндпоинтом перевода:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddAntiforgery(o =&gt; o.HeaderName = "X-CSRF-TOKEN");
+      <pre><code class="language-csharp">// antiforgery: имя заголовка, в котором клиент присылает токен
+builder.Services.AddAntiforgery(o =&gt; o.HeaderName = "X-CSRF-TOKEN");
+// подключаем проверку токена в конвейер обработки запросов
 app.UseAntiforgery();
 
+// POST требует antiforgery-токен: без заголовка ответ 400
 app.MapPost("/transfer", (HttpContext ctx) =&gt; "перевод выполнен").RequireAntiforgery();</code></pre>
       <pre><code class="language-text">### B5: POST без CSRF-токена, но с cookie
 "CSRF: The required antiforgery header value \"X-CSRF-TOKEN\" is not present."  [400]
@@ -191,13 +207,20 @@ app.MapPost("/transfer", (HttpContext ctx) =&gt; "перевод выполне�
     <h2>A05. Неверная конфигурация: заголовки и секреты</h2>
     <p>Минимальный набор заголовков, который отдавал стенд после добавления middleware:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">app.Use(async (ctx, next) =&gt;
+      <pre><code class="language-csharp">// свой middleware: добавляет заголовки безопасности к каждому ответу
+app.Use(async (ctx, next) =&gt;
 {
+    // коллекция заголовков ответа, которую можно менять до отправки тела
     var h = ctx.Response.Headers;
-    h["X-Content-Type-Options"] = "nosniff";            // не угадывать MIME
-    h["X-Frame-Options"] = "DENY";                      // запрет встраивания в iframe
-    h["Referrer-Policy"] = "no-referrer";               // не утекает URL с токеном
+    // запрещаем браузеру угадывать MIME-тип вместо присланного сервером
+    h["X-Content-Type-Options"] = "nosniff";
+    // запрещаем встраивать ответ в iframe — защита от clickjacking
+    h["X-Frame-Options"] = "DENY";
+    // запрещаем отправлять полный URL в Referer (токены из query не утекут)
+    h["Referrer-Policy"] = "no-referrer";
+    // CSP для API: ничего не загружать и не разрешать фреймы
     h["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
+    // передаём запрос дальше по конвейеру
     await next();
 });</code></pre>
       <pre><code class="language-text">### B1: заголовки безопасности
@@ -213,16 +236,21 @@ Content-Security-Policy: default-src 'none'; frame-ancestors 'none'</code></pre>
     <p>Секреты. На стенде в <code>appsettings.json</code> ключа <code>Jwt</code> не было вовсе; проверялись два
       штатных источника:</p>
     <div class="codewrap">
-      <pre><code class="language-bash">$ grep -c 'Jwt' appsettings.json
+      <pre><code class="language-bash"># сколько раз ключ Jwt упоминается в appsettings.json
+$ grep -c 'Jwt' appsettings.json
 0
+# включаем хранилище секретов для проекта (появляется UserSecretsId)
 $ dotnet user-secrets init
 Set UserSecretsId to '81501c06-b9d3-4a8d-92e2-7d1b7691a915' for MSBuild project 'web.csproj'.
+# записываем ключ в хранилище вне репозитория
 $ dotnet user-secrets set 'Jwt:Key' 'super-secret-from-user-secrets-123456'
 Successfully saved Jwt:Key = super-secret-from-user-secrets-123456 to the secret store.
 
+# проверяем, что в csproj появился только идентификатор хранилища, а не сам секрет
 $ grep -n 'UserSecretsId' web.csproj
 7:    &lt;UserSecretsId&gt;81501c06-b9d3-4a8d-92e2-7d1b7691a915&lt;/UserSecretsId&gt;
 
+# приложение читает ключ из конфигурации: env=Development подключает user-secrets
 $ curl -s http://127.0.0.1:5082/secret
 env=Development; Jwt:Key=super-secret…</code></pre>
     </div>
@@ -230,7 +258,9 @@ env=Development; Jwt:Key=super-secret…</code></pre>
       подключается только в <code>Development</code>. В контейнере тот же ключ приходит переменной окружения с
       двойным подчёркиванием вместо двоеточия:</p>
     <div class="codewrap">
-      <pre><code class="language-bash">$ Jwt__Key=from-environment-variable-abcdef dotnet run --no-build
+      <pre><code class="language-bash"># тот же ключ переменной окружения: «__» вместо «:» в имени настройки
+$ Jwt__Key=from-environment-variable-abcdef dotnet run --no-build
+# проверяем, какое значение победило в конфигурации
 $ curl -s http://127.0.0.1:5082/secret
 env=Development; Jwt:Key=from-environ…</code></pre>
     </div>
@@ -248,7 +278,9 @@ env=Development; Jwt:Key=from-environ…</code></pre>
       сериализатор создаст его вместе с конструктором. На стенде «полезная нагрузка» указывала на класс с побочным
       эффектом в конструкторе:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var settings = new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.All };
+      <pre><code class="language-csharp">// разрешаем самому JSON указывать тип создаваемого объекта ($type)
+var settings = new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.All };
+// разбор attackerJson создаёт объект указанного в JSON типа — вместе с конструктором
 var money = JsonConvert.DeserializeObject&lt;Money&gt;(attackerJson, settings);</code></pre>
       <pre><code class="language-text">файл до разбора: False
 TypeNameHandling.All: создан SideEffect
@@ -277,7 +309,8 @@ System.Text.Json: Money, amount = 0
     <h2>A06, A09, A10: зависимости, логи, SSRF</h2>
     <p><strong>A06.</strong> Уязвимые зависимости ищут командой, а не глазами:</p>
     <div class="codewrap">
-      <pre><code class="language-bash">$ dotnet list package --vulnerable --include-transitive
+      <pre><code class="language-bash"># ищем уязвимые пакеты, включая транзитивные зависимости
+$ dotnet list package --vulnerable --include-transitive
 The following sources were used:
    https://api.nuget.org/v3/index.json
 
@@ -293,11 +326,16 @@ The given project `api` has no vulnerable packages given the current sources.</c
     <p><strong>A10.</strong> SSRF — когда сервер сам идёт по URL из запроса: «загрузите аватар по ссылке».
       Минимум защиты:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var uri = new Uri(requestedUrl);
+      <pre><code class="language-csharp">// разбираем URL из запроса: он недоверенный
+var uri = new Uri(requestedUrl);
+// разрешаем только http и https: file://, ftp:// и прочие схемы отсекаются
 if (uri.Scheme is not ("http" or "https")) return Results.BadRequest();
-if (!allowedHosts.Contains(uri.Host)) return Results.BadRequest();          // белый список
+// хост обязан быть в белом списке — проверка по строке, ещё до DNS
+if (!allowedHosts.Contains(uri.Host)) return Results.BadRequest();
 
+// резолвим имя и проверяем уже адрес: DNS может вернуть внутренний IP
 var ip = (await Dns.GetHostAddressesAsync(uri.Host)).First();
+// запрещаем loopback и IPv6 link-local: здесь проверены только эти два случая
 if (IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal) return Results.BadRequest();
 // плюс запрет 10/8, 172.16/12, 192.168/16, 169.254.169.254 (cloud metadata)</code></pre>
     </div>

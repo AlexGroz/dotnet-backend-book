@@ -83,32 +83,53 @@
     <h2>Подключение в ASP.NET Core</h2>
     <p>Минимум, который нужен API, чтобы принимать токены от известного издателя:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+      <pre><code class="language-csharp">// делаем JWT-bearer схемой аутентификации по умолчанию для всего приложения
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    // добавляем обработчик: он читает заголовок Authorization: Bearer &lt;токен&gt;
     .AddJwtBearer(o =&gt;
     {
-        o.MapInboundClaims = false;              // имена claims остаются как в JWT
+        // не переименовывать claims в длинные имена .NET (иначе sub станет
+        // ClaimTypes.NameIdentifier и FindFirst("sub") вернёт null)
+        o.MapInboundClaims = false;
+        // параметры проверки, которые применяются к каждому входящему токену
         o.TokenValidationParameters = new TokenValidationParameters
         {
+            // iss: токен должен быть выпущен именно этим издателем
             ValidIssuer = "https://issuer.example",
+            // aud: токен должен быть выписан именно этому API
             ValidAudience = "orders-api",
+            // ключ, которым проверяется подпись (здесь — тот же секрет, что у издателя)
             IssuerSigningKey = new SymmetricSecurityKey(key),
+            // включаем проверку подписи: без неё токен можно подделать вручную
             ValidateIssuerSigningKey = true,
+            // какой claim считать именем пользователя (Identity.Name)
             NameClaimType = "sub",
+            // какой claim использовать в IsInRole и RequireRole
             RoleClaimType = "role",
-            ClockSkew = TimeSpan.Zero            // по умолчанию 5 минут «запаса»
+            // убираем 5-минутный запас по времени, который действует по умолчанию
+            ClockSkew = TimeSpan.Zero
         };
     });
 
+// собираем приложение: после этой строки регистрировать сервисы уже нельзя
 var app = builder.Build();
-app.UseAuthentication();                         // кто ты
-app.UseAuthorization();                          // что можно
+// аутентификация: разбирает токен и создаёт ClaimsPrincipal (обязательно до авторизации)
+app.UseAuthentication();
+// авторизация: проверяет политики эндпоинтов (до UseAuthentication увидит анонимного)
+app.UseAuthorization();
 
+// отладочный эндпоинт: показывает, что сервер реально видит в токене
 app.MapGet("/me", (ClaimsPrincipal user) =&gt; new
 {
+    // имя из claim, указанного в NameClaimType (у нас — sub)
     name = user.Identity?.Name,
+    // «сырое» значение claim sub: непустое только при MapInboundClaims = false
     sub = user.FindFirst("sub")?.Value,
+    // значение claim role, по которому работает IsInRole
     role = user.FindFirst("role")?.Value,
+    // проверка роли через RoleClaimType, а не через ClaimTypes.Role
     isAdmin = user.IsInRole("admin")
+    // без валидного токена ответ — 401 и заголовок WWW-Authenticate
 }).RequireAuthorization();</code></pre>
     </div>
     <p>Рабочий ответ этого эндпоинта с валидным токеном:</p>
@@ -177,15 +198,24 @@ app.MapGet("/me", (ClaimsPrincipal user) =&gt; new
       у всех, кто проверяет. Приватный ключ нельзя «вычитать» из публичного, поэтому проверяющая сторона не может
       подделать токен.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">using var rsa = RSA.Create(2048);
-var privateKey = new RsaSecurityKey(rsa) { KeyId = "kid-2026-11" };   // у издателя
-var publicKey  = new RsaSecurityKey(rsa.ExportParameters(false)) { KeyId = "kid-2026-11" }; // у API
+      <pre><code class="language-csharp">// создаём пару RSA-ключей в памяти: 2048 бит — минимальный размер для RS256
+using var rsa = RSA.Create(2048);
+// приватный ключ остаётся у издателя: им только подписывают токены
+var privateKey = new RsaSecurityKey(rsa) { KeyId = "kid-2026-11" };
+// публичный ключ (параметры без приватной части) раздают всем, кто проверяет
+var publicKey  = new RsaSecurityKey(rsa.ExportParameters(false)) { KeyId = "kid-2026-11" };
 
+// выпускаем токен: содержимое плюс подпись приватным ключом алгоритмом RS256
 var token = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(
+    // iss — кто выпустил; на стороне API сверяется с ValidIssuer
     issuer: "https://issuer.example",
+    // aud — для какого API токен; сверяется с ValidAudience
     audience: "orders-api",
+    // полезная нагрузка: пользователь и его роль
     claims: new[] { new Claim("sub", "alice"), new Claim("role", "user") },
+    // срок жизни 5 минут: выданный JWT не отозвать, поэтому он короткий
     expires: DateTime.UtcNow.AddMinutes(5),
+    // алгоритм и ключ подписи: RS256, приватный ключ (проверять будут публичным)
     signingCredentials: new SigningCredentials(privateKey, SecurityAlgorithms.RsaSha256)));</code></pre>
       <p class="cap">Вывод стенда: что видно в токене и какие проверки срабатывают</p>
       <pre><code class="language-text">алгоритм в заголовке: {"alg":"RS256","kid":"kid-2026-11","typ":"JWT"}
@@ -256,11 +286,16 @@ HS256: проверяющая сторона знает секрет и може
       указывают <code>Authority</code>, и компонент сам скачивает метаданные и ключи, кэширует их и обновляет по
       <code>kid</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+      <pre><code class="language-csharp">// та же схема, но параметры проверки не заданы руками — их даёт OIDC-провайдер
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    // Authority включает автоматическую загрузку метаданных и ключей провайдера
     .AddJwtBearer(o =&gt;
     {
-        o.Authority = "https://login.example.com/realms/orders";  // OIDC-провайдер
-        o.Audience = "orders-api";                                // ожидаемая aud
+        // адрес провайдера: из /.well-known/openid-configuration берутся jwks_uri и issuer
+        o.Authority = "https://login.example.com/realms/orders";
+        // ожидаемая aud: обработчик перенесёт её в ValidAudience, если там ещё пусто
+        o.Audience = "orders-api";
+        // явно та же aud в параметрах: раз ValidAudience задан, перенос из o.Audience не нужен
         o.TokenValidationParameters.ValidAudience = "orders-api";
     });</code></pre>
     </div>

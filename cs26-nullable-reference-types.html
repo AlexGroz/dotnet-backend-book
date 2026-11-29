@@ -28,7 +28,8 @@
     <h2>Как включить</h2>
     <div class="codewrap">
       <pre><code class="language-xml">&lt;PropertyGroup&gt;
-  &lt;Nullable&gt;enable&lt;/Nullable&gt;   &lt;!-- аннотации + предупреждения --&gt;
+  &lt;!-- включаем аннотации (string?) и предупреждения компилятора --&gt;
+  &lt;Nullable&gt;enable&lt;/Nullable&gt;
 &lt;/PropertyGroup&gt;</code></pre>
     </div>
     <p>У настройки три режима: <code>enable</code> (аннотации и предупреждения), <code>annotations</code>
@@ -40,13 +41,20 @@
     <h2>Какие предупреждения выдаёт компилятор</h2>
     <p>Один файл с типичными ошибками, <code>Nullable=enable</code>, сборка <code>dotnet build</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">Console.WriteLine(default(string?) is null);   // компилятор знает: всегда true
-var maybe = repo.FindHonest("dave");           // объявлено как string?
-Console.WriteLine(maybe.Length);               // разыменование возможно null
-string name2 = maybe;                          // null в non-nullable переменную
-PrintUserName(maybe);                          // возможно null в аргументе
+      <pre><code class="language-csharp">// default(string?) всегда null, поэтому компилятор выдаёт CS8520
+Console.WriteLine(default(string?) is null);
+// FindHonest объявлен как возвращающий string?, то есть значение может быть null
+var maybe = repo.FindHonest("dave");
+// разыменование possibly-null значения: CS8602
+Console.WriteLine(maybe.Length);
+// null попадает в переменную, объявленную как non-nullable string: CS8600
+string name2 = maybe;
+// null идёт в параметр, объявленный как string: CS8604
+PrintUserName(maybe);
 
-class LegacyCache { public string Key { get; set; } }        // не инициализировано
+// свойство Key нигде не инициализируется — CS8618
+class LegacyCache { public string Key { get; set; } }
+// override меняет nullability возвращаемого значения базового метода — CS8764
 class DerivedLoader : BaseLoader { public override string? Load() =&gt; null; }</code></pre>
       <pre><code class="language-text">warning CS8520: The given expression always matches the provided constant.
 warning CS8602: Dereference of a possibly null reference.
@@ -93,12 +101,16 @@ Settings.ApiKey = k-123</code></pre>
     <h2>Аннотации — только метаданные</h2>
     <p><code>string</code> и <code>string?</code> — один и тот же тип CLR. Это видно по трём проверкам:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public void Print(string s) =&gt; ...
-public void Print(string? s) =&gt; ...          // перегрузка невозможна
+      <pre><code class="language-csharp">// первая перегрузка принимает non-nullable string
+public void Print(string s) =&gt; ...
+// вторая даёт CS0111: string и string? — один тип CLR, перегрузка невозможна
+public void Print(string? s) =&gt; ...
 
-var t = typeof(string?);                     // оператор запрещён
+// typeof по ссылочному типу с ? запрещён: CS8639
+var t = typeof(string?);
 
-if (default(string?) is null) ...            // компилятор: всегда true</code></pre>
+// компилятор знает, что default(string?) всегда null: CS8520
+if (default(string?) is null) ...</code></pre>
       <pre><code class="language-text">error CS0111: Type 'Formatter' already defines a member called 'Print' with the same parameter types
 error CS8639: The typeof operator cannot be used on a nullable reference type
 warning CS8520: The given expression always matches the provided constant.</code></pre>
@@ -110,28 +122,39 @@ warning CS8520: The given expression always matches the provided constant.</code
 
     <h2>Как писать так, чтобы предупреждений не было честно</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">// 1) связь «bool == true ⇒ out не null» описывается атрибутом
+      <pre><code class="language-csharp">// пункт 1: связь «bool == true ⇒ out не null» описывается атрибутом
+// метод ищет пользователя и сообщает результат поиска через bool
+// [NotNullWhen(true)] обещает компилятору: при true параметр user точно не null
 public bool TryFind(string id, [NotNullWhen(true)] out User? user) =&gt; _users.TryGetValue(id, out user);
 
+// раз TryFind вернул true, компилятор считает found не-null
 if (repo.TryFind("alice", out var found))
-    Console.WriteLine(found.Name.Length);        // предупреждения нет — компилятор понял
+    // поэтому разыменование found.Name здесь не даёт предупреждения
+    Console.WriteLine(found.Name.Length);
 
-// 2) обязательное свойство: объект нельзя создать без него
+// пункт 2: обязательное свойство — объект нельзя создать без него
 class Settings
 {
+    // required: без ApiKey в инициализаторе объекта будет ошибка компиляции
     public required string ApiKey { get; init; }
+    // у Endpoint есть инициализатор, поэтому CS8618 здесь не появится
     public string Endpoint { get; init; } = "https://api.example.com";
 }
 
-// 3) инициализация в методе: атрибут объясняет компилятору, что после вызова поле не null
+// пункт 3: инициализация в методе — атрибут объясняет компилятору, что после вызова поле не null
 class ConnectionHolder
 {
+    // поле non-nullable и без инициализатора: без атрибута ниже был бы CS8618
     private string _connection;
 
+    // [MemberNotNull] обещает компилятору: после Init() поле _connection не null
     [MemberNotNull(nameof(_connection))]
+    // и сам метод это обещание выполняет — присваивает значение
     private void Init() =&gt; _connection = "Host=localhost";
 
+    // конструктор вызывает Init(), поэтому объект всегда создаётся с готовым полем
     public ConnectionHolder() =&gt; Init();
+    // свойство отдаёт поле, про которое компилятор уже знает, что оно не null
     public string Connection =&gt; _connection;
 }</code></pre>
       <pre><code class="language-text">TryFind: 5 символов

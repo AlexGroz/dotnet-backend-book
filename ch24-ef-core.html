@@ -27,9 +27,12 @@
       на сгенерированный SQL, легко получить лишние запросы и лишний I/O.</p>
     <p>Хорошая новость: у EF Core есть ровно один «фонарик», который всё показывает:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var query = db.Orders.Where(o =&gt; o.UserId == userId).OrderByDescending(o =&gt; o.CreatedAt).Take(20);
+      <pre><code class="language-csharp">// строим запрос декларативно: фильтр, сортировка и лимит — это ещё не выполнение
+var query = db.Orders.Where(o =&gt; o.UserId == userId).OrderByDescending(o =&gt; o.CreatedAt).Take(20);
 
-Console.WriteLine(query.ToQueryString());     // SQL, который уйдёт в базу — ДО выполнения
+// ToQueryString печатает SQL, который уйдёт в базу, — до выполнения и без обращения к БД
+Console.WriteLine(query.ToQueryString());
+// вот здесь запрос действительно выполняется: одна команда, до 20 строк
 await query.ToListAsync(ct);</code></pre>
     </div>
 
@@ -59,16 +62,23 @@ await query.ToListAsync(ct);</code></pre>
       </ul>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">// ✘ N+1: один запрос за заказами + по запросу за клиентом каждого заказа
+      <pre><code class="language-csharp">// ✘ N+1: один запрос за заказами плюс по запросу за клиентом каждого заказа
+// 1 запрос: берём 100 заказов, связанные клиенты не загружены
 var orders = await db.Orders.Take(100).ToListAsync(ct);
+// +100 запросов: навигация Customer подгружается отдельно на каждой итерации
 foreach (var o in orders) Console.WriteLine(o.Customer.Name);
 
 // ✔ один запрос с проекцией (и без лишних полей)
 var rows = await db.Orders
+    // трекинг не нужен: объекты только читаем
     .AsNoTracking()
+    // сортировка уходит в SQL как ORDER BY
     .OrderByDescending(o =&gt; o.CreatedAt)
+    // лимит уходит в SQL как LIMIT 100
     .Take(100)
+    // проекция: EF сам добавит JOIN и выберет три колонки вместо всех
     .Select(o =&gt; new OrderRow(o.Id, o.Total, o.Customer.Name))
+    // выполнение: один запрос вместо 101
     .ToListAsync(ct);</code></pre>
     </div>
     <div class="box note">
@@ -80,12 +90,16 @@ var rows = await db.Orders
       <p><strong>Без трекинга (<code>AsNoTracking()</code>):</strong> объекты создаются и сразу «забываются»: памяти
         меньше, чтение быстрее. Но изменения в этих объектах <code>SaveChanges</code> <em>не увидит</em>.</p>
       <div class="codewrap">
-        <pre><code class="language-csharp">// чтение для отображения: меняться не будет → трекинг не нужен
+        <pre><code class="language-csharp">// чтение для отображения: меняться не будет, поэтому трекинг не нужен
+// AsNoTracking: объекты не попадают в change tracker — меньше памяти и работы
 var rows = await db.Orders.AsNoTracking().Where(o =&gt; o.Total &gt; 100).ToListAsync(ct);
 
 // чтение с последующим изменением: нужен трекинг, иначе SaveChanges ничего не сохранит
+// FirstAsync загружает сущность под управлением change tracker
 var order = await db.Orders.FirstAsync(o =&gt; o.Id == id, ct);
-order.MarkAsPaid();          // метод самой сущности Order — «Паттерны», глава 7
+// метод самой сущности Order меняет её состояние — «Паттерны», глава 7
+order.MarkAsPaid();
+// EF сравнит объект со снимком и отправит UPDATE только по изменённым полям
 await db.SaveChangesAsync(ct);</code></pre>
       </div>
     </div>
@@ -100,20 +114,29 @@ await db.SaveChangesAsync(ct);</code></pre>
       видимого вами запроса: достаточно обратиться к свойству в <code>foreach</code>.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ 1 запрос за заказами + N запросов за клиентами (по одному на заказ)
-var orders = await db.Orders.Take(100).ToListAsync(ct);    // 1
+// шаг 1: 100 заказов, клиенты не загружены
+var orders = await db.Orders.Take(100).ToListAsync(ct);
+// шаг 2: цикл по заказам
 foreach (var o in orders)
-    Console.WriteLine(o.Customer.Name);                     // +100 запросов
+    // обращение к навигации Customer — это ещё один запрос в базу на каждый заказ
+    Console.WriteLine(o.Customer.Name);
 
 // ✔ один запрос: связь загружается сразу
 var orders2 = await db.Orders
+    // Include превращается в JOIN и подгружает клиента тем же запросом
     .Include(o =&gt; o.Customer)
+    // ограничение на 100 заказов остаётся в SQL
     .Take(100)
+    // одно обращение к базе вместо 101
     .ToListAsync(ct);
 
 // ✔ ещё лучше: проекция — только нужные поля
 var rows = await db.Orders
+    // вместо сущностей и Include выбираем три нужные колонки
     .Select(o =&gt; new { o.Id, o.Total, Customer = o.Customer.Name })
+    // лимит в SQL
     .Take(100)
+    // выполнение единственного запроса
     .ToListAsync(ct);</code></pre>
     </div>
     <p><strong>Как увидеть, что это оно.</strong> Три признака, по которым N+1 узнаётся сразу:</p>
@@ -125,26 +148,36 @@ var rows = await db.Orders
     </ul>
     <div class="codewrap">
       <p class="cap">На реальных таблицах: 3 клиента, 3 заказа</p>
-      <pre><code class="language-sql">CREATE TABLE customers (id int PRIMARY KEY, name text NOT NULL);
+      <pre><code class="language-sql">-- клиенты: id — первичный ключ, имя обязательное
+CREATE TABLE customers (id int PRIMARY KEY, name text NOT NULL);
+-- заказы: customer_id — внешний ключ на customers, поэтому связь видна и базе
 CREATE TABLE orders    (id int PRIMARY KEY, customer_id int REFERENCES customers(id), total numeric);</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Что уходит в базу (лог EF Core): 1 + N запросов</p>
       <pre><code class="language-sql">-- 1) список заказов
+-- единственный запрос за списком: EF выбрал три заказа, клиентов не загружал
 SELECT id, customer_id, total FROM orders LIMIT 3;
 
 -- 2) дальше — по одному запросу на КАЖДЫЙ заказ (это и есть «+N»)
+-- клиент первого заказа
 SELECT id, name FROM customers WHERE id = 1;
+-- клиент второго заказа
 SELECT id, name FROM customers WHERE id = 2;
+-- клиент третьего заказа
 SELECT id, name FROM customers WHERE id = 3;
 
 -- Итого: 1 + 3 = 4 запроса. На 10 000 заказов — 10 001.</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Исправление: один запрос с JOIN</p>
-      <pre><code class="language-sql">SELECT o.id, o.total, c.name
+      <pre><code class="language-sql">-- все нужные колонки из двух таблиц в одной выборке
+SELECT o.id, o.total, c.name
+-- корневая таблица — заказы
 FROM orders o
+-- соединение по внешнему ключу: клиент каждого заказа
 JOIN customers c ON c.id = o.customer_id
+-- те же три строки, но за один round-trip вместо четырёх
 LIMIT 3;</code></pre>
     </div>
     <p>Почему это дорого даже при быстрой базе: каждый запрос — отдельный <em>round-trip</em> по сети (даже 0,2 мс
@@ -181,25 +214,38 @@ LIMIT 3;</code></pre>
     <div class="codewrap">
       <pre><code class="language-csharp">// один запрос с JOIN: 10 заказов × 5 позиций × 3 комментария = 150 строк
 var orders = await db.Orders
+    // первая коллекция: позиции заказа
     .Include(o =&gt; o.Items)
+    // вторая коллекция: комментарии заказа
     .Include(o =&gt; o.Comments)
+    // десять заказов — до раскрытия коллекций
     .Take(10)
+    // одно обращение к базе, но строк в ответе — все комбинации
     .ToListAsync(ct);
 
 // несколько запросов: без «декартова взрыва» и дублирующихся строк
 var orders2 = await db.Orders
+    // те же две коллекции: позиции…
     .Include(o =&gt; o.Items)
+    // …и комментарии
     .Include(o =&gt; o.Comments)
+    // разбиваем один JOIN-запрос на отдельный запрос на каждую коллекцию
     .AsSplitQuery()
+    // корневой Take(10) остаётся у первого запроса
     .Take(10)
+    // три round-trip вместо одного
     .ToListAsync(ct);</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Что генерирует EF для обычного <code>Include</code> — ОДИН SQL</p>
-      <pre><code class="language-sql">SELECT t.id, t.total, i.id, i.qty, c.id, c.text
-FROM (SELECT id, total FROM orders ORDER BY id LIMIT 10) AS t      -- ваш Take(10): 10 заказов
-LEFT JOIN order_items    AS i ON i.order_id = t.id                 -- EF добавил сам
-LEFT JOIN order_comments AS c ON c.order_id = t.id;                -- EF добавил сам</code></pre>
+      <pre><code class="language-sql">-- колонки корня и обеих коллекций в одной строке результата
+SELECT t.id, t.total, i.id, i.qty, c.id, c.text
+-- подзапрос — это ваш Take(10): сначала выбираются 10 заказов
+FROM (SELECT id, total FROM orders ORDER BY id LIMIT 10) AS t
+-- LEFT JOIN по позициям EF добавил сам из Include(o =&gt; o.Items)
+LEFT JOIN order_items    AS i ON i.order_id = t.id
+-- и по комментариям — тоже из Include(o =&gt; o.Comments)
+LEFT JOIN order_comments AS c ON c.order_id = t.id;</code></pre>
     </div>
     <p><strong>Откуда здесь <code>WHERE</code>/<code>JOIN</code>, если в вашем коде их не было.</strong> Их
       добавил EF: вы попросили <code>Include</code>, и он сам собрал соединения по ключам связи. Ваш код лишь
@@ -255,18 +301,23 @@ SELECT id, order_id, text FROM order_comments WHERE order_id IN (1, …, 10); �
     </table>
     <div class="codewrap">
       <pre><code class="language-csharp">// (1) Пагинация: один и тот же LINQ — разный SQL
+// Skip(20_000) в PostgreSQL превращается в OFFSET 20000
 var page = await db.Orders.OrderBy(o => o.Id).Skip(20_000).Take(20).ToListAsync(ct);
 // PostgreSQL: ORDER BY o.id LIMIT @__p_1 OFFSET @__p_0      ← «страница по номеру» = OFFSET
 // Oracle:     OFFSET 20000 ROWS FETCH NEXT 20 ROWS ONLY     (или ROW_NUMBER() OVER …)
 // Следствие: на глубоких страницах OFFSET дорожает → keyset (см. ниже и SQL-раздел, гл. 20)
 
 // (2) UUID: решаем, ГДЕ рождается значение
+// настраиваем свойство Id сущности Order
 modelBuilder.Entity&lt;Order&gt;().Property(o =&gt; o.Id)
-    .HasDefaultValueSql("gen_random_uuid()");   // значение создаёт PostgreSQL (PG13+ / pgcrypto)
+    // значение по умолчанию вычисляет сама база: gen_random_uuid() (PG13+ / pgcrypto)
+    .HasDefaultValueSql("gen_random_uuid()");
 // альтернатива — Guid.NewGuid() в приложении: id известен ДО вставки (удобно для outbox и ссылок)
 
 // (3) Типы задаём явно, чтобы схема совпала с существующей после миграции
+// CreatedAt получает timestamptz, а не тип, выбранный провайдером по умолчанию
 modelBuilder.Entity&lt;Order&gt;().Property(o =&gt; o.CreatedAt).HasColumnType("timestamptz");
+// Total — numeric(18,2): та же точность, что в существующей таблице
 modelBuilder.Entity&lt;Order&gt;().Property(o =&gt; o.Total).HasPrecision(18, 2);</code></pre>
     </div>
     <p><strong>Главная ловушка миграции — неявное приведение типов.</strong> Если колонка <code>uuid</code>, а
@@ -274,12 +325,15 @@ modelBuilder.Entity&lt;Order&gt;().Property(o =&gt; o.Total).HasPrecision(18, 2)
       неприменим:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ параметр — строка, колонка — uuid
+// текст команды: один параметр @uid
 cmd.CommandText = "SELECT id FROM orders WHERE user_id = @uid";
+// Guid приводим к строке — тип параметра становится text
 cmd.Parameters.AddWithValue("uid", userId.ToString());
 // SQL: WHERE user_id = ($1)::text   → сравнение по тексту → Seq Scan
 
 // ✔ параметр того же типа, что колонка
-cmd.Parameters.AddWithValue("uid", userId);              // Guid → uuid
+// передаём Guid как есть: Npgsql отправит его типом uuid
+cmd.Parameters.AddWithValue("uid", userId);
 // SQL: WHERE user_id = $1          → Index Scan using orders_user_id_idx</code></pre>
     </div>
     <div class="codewrap">
@@ -313,9 +367,12 @@ Index Scan using orders_user_id_idx on orders  (actual time=0.02..0.05 rows=3 lo
     <div class="codewrap">
       <pre><code class="language-csharp">// ✔ один SQL на всю пачку, без загрузки сущностей и change tracker
 await db.Orders
+    // фильтр становится WHERE: только старые заказы в статусе New
     .Where(o =&gt; o.Status == OrderStatus.New &amp;&amp; o.CreatedAt &lt; cutoff)
+    // UPDATE ... SET Status = ... WHERE ... — одна команда на всю выборку
     .ExecuteUpdateAsync(s =&gt; s.SetProperty(o =&gt; o.Status, OrderStatus.Expired), ct);
 
+// DELETE FROM Orders WHERE CreatedAt &lt; ... — тоже одна команда
 await db.Orders.Where(o =&gt; o.CreatedAt &lt; cutoff).ExecuteDeleteAsync(ct);</code></pre>
     </div>
     <ul>
@@ -341,8 +398,11 @@ await db.Orders.Where(o =&gt; o.CreatedAt &lt; cutoff).ExecuteDeleteAsync(ct);</
     <div class="codewrap">
       <pre><code class="language-csharp">// ✔ параметр типизирован, база снова может использовать индекс
 var last = await db.Orders
+    // интерполяция внутри FromSqlInterpolated становится параметром, а не текстом
     .FromSqlInterpolated($"SELECT * FROM orders WHERE user_id = {userId} ORDER BY created_at DESC LIMIT 20")
+    // объекты только читаем, поэтому трекинг не нужен
     .AsNoTracking()
+    // выполнение запроса
     .ToListAsync(ct);</code></pre>
     </div>
 
@@ -375,26 +435,40 @@ var last = await db.Orders
 
     <h2>Code First: от модели до таблиц</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">public class Order
+      <pre><code class="language-csharp">// сущность заказа: EF мапит свойства на колонки по соглашениям об именах
+public class Order
 {
+    // Id — первичный ключ по соглашению об имени
     public int Id { get; set; }
+    // CustomerId станет внешним ключом на таблицу Customers
     public int CustomerId { get; set; }
+    // навигация: Customer? — связь необязательная, объект подставляет EF
     public Customer? Customer { get; set; }
+    // decimal → numeric, точность задаётся ниже в OnModelCreating
     public decimal Total { get; set; }
+    // DateTime → timestamp with time zone
     public DateTime CreatedAt { get; set; }
 }
 
+// контекст: принимает уже настроенные options через primary constructor
 public class AppDb(DbContextOptions&lt;AppDb&gt; options) : DbContext(options)
 {
+    // набор клиентов — точка входа для запросов и изменений
     public DbSet&lt;Customer&gt; Customers =&gt; Set&lt;Customer&gt;();
+    // набор заказов
     public DbSet&lt;Order&gt; Orders =&gt; Set&lt;Order&gt;();
 
+    // здесь задаётся всё, что нельзя вывести из соглашений
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        // настраиваем сущность Order
         modelBuilder.Entity&lt;Order&gt;(e =&gt;
         {
-            e.Property(o =&gt; o.Total).HasPrecision(18, 2);            // numeric(18,2)
+            // точность decimal в базе: numeric(18,2)
+            e.Property(o =&gt; o.Total).HasPrecision(18, 2);
+            // связь «заказ → клиент» с обратной навигацией Customer.Orders
             e.HasOne(o =&gt; o.Customer).WithMany(c =&gt; c.Orders)
+             // внешний ключ — уже существующее свойство CustomerId
              .HasForeignKey(o =&gt; o.CustomerId);
         });
     }
@@ -403,15 +477,20 @@ public class AppDb(DbContextOptions&lt;AppDb&gt; options) : DbContext(options)
 // design-time фабрика: dotnet ef не умеет поднимать ваш Program.cs с DI «из коробки»
 public class AppDbFactory : IDesignTimeDbContextFactory&lt;AppDb&gt;
 {
+    // dotnet ef вызывает этот метод, чтобы получить контекст без запуска приложения
     public AppDb CreateDbContext(string[] args) =&gt; new(new DbContextOptionsBuilder&lt;AppDb&gt;()
+        // строка подключения из переменной окружения PGCONN или локальная по умолчанию
         .UseNpgsql(Environment.GetEnvironmentVariable("PGCONN") ?? "Host=127.0.0.1;...;Database=efdemo")
+        // собираем options, которые примет конструктор контекста
         .Options);
 }</code></pre>
-      <pre><code class="language-bash">$ dotnet ef migrations add Initial
+      <pre><code class="language-bash"># создаём миграцию Initial: EF сравнивает модель со snapshot и пишет Up/Down
+$ dotnet ef migrations add Initial
 Build started...
 Build succeeded.
 Done. To undo this action, use 'ef migrations remove'
 
+# применяем её к базе: создаются таблицы и запись в __EFMigrationsHistory
 $ dotnet ef database update
 Build started...
 Build succeeded.
@@ -452,23 +531,34 @@ Foreign-key constraints:
       <em>текущей</em> модели. Именно по нему EF вычисляет разницу для следующей миграции, поэтому snapshot
       коммитится в git вместе с миграцией: без него следующий разработчик получит «фантомные» изменения.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">protected override void Up(MigrationBuilder migrationBuilder)
+      <pre><code class="language-csharp">// Up — всё, что нужно сделать при применении миграции
+protected override void Up(MigrationBuilder migrationBuilder)
 {
+    // создаём таблицу Customers одной операцией
     migrationBuilder.CreateTable(
+        // имя таблицы в базе
         name: "Customers",
+        // колонки описываются лямбдой через объект table
         columns: table =&gt; new
         {
+            // Id: integer NOT NULL…
             Id = table.Column&lt;int&gt;(type: "integer", nullable: false)
+                // …и стратегия генерации: identity-колонка PostgreSQL
                 .Annotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn),
+            // Name: varchar(200) NOT NULL, длина ограничена 200 символами
             Name = table.Column&lt;string&gt;(type: "character varying(200)", maxLength: 200, nullable: false)
         },
+        // первичный ключ по Id создаётся вместе с таблицей
         constraints: table =&gt; { table.PrimaryKey("PK_Customers", x =&gt; x.Id); });
     // ... Orders, индекс, внешний ключ
 }
 
+// Down — обратные операции, которые выполняются при откате
 protected override void Down(MigrationBuilder migrationBuilder)
 {
+    // сначала удаляем зависимую таблицу с внешним ключом
     migrationBuilder.DropTable(name: "Orders");
+    // затем таблицу, на которую он ссылался
     migrationBuilder.DropTable(name: "Customers");
 }</code></pre>
     </div>
@@ -481,38 +571,52 @@ protected override void Down(MigrationBuilder migrationBuilder)
     <p>Добавили в модель <code>public string? Sku { get; set; }</code>. Прежде чем генерировать миграцию, полезно
       проверить, что модель действительно изменилась — в CI это гейт:</p>
     <div class="codewrap">
-      <pre><code class="language-bash">$ dotnet ef migrations has-pending-model-changes
+      <pre><code class="language-bash"># проверяем, что модель не разъехалась с последней миграцией (гейт для CI)
+$ dotnet ef migrations has-pending-model-changes
 Build started...
 Build succeeded.
 Changes have been made to the model since the last migration. Add a new migration.
+# код возврата 1 — пайплайн должен остановиться
 $ echo $?
 1</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-csharp">// Migrations/20261126183636_AddSku.cs
+// Up описывает переход вперёд: добавить колонку
 protected override void Up(MigrationBuilder migrationBuilder)
 {
+    // добавляем nullable-колонку Sku в таблицу Orders
     migrationBuilder.AddColumn&lt;string&gt;(
+        // имя новой колонки
         name: "Sku",
+        // таблица, в которую добавляем
         table: "Orders",
+        // тип PostgreSQL для строки
         type: "text",
+        // null допустим, поэтому существующие строки не нарушат ограничение
         nullable: true);
 }
 
+// Down описывает откат: колонку нужно убрать
 protected override void Down(MigrationBuilder migrationBuilder)
 {
+    // откат удаляет колонку вместе с данными, которые в неё успели записать
     migrationBuilder.DropColumn(name: "Sku", table: "Orders");
 }</code></pre>
-      <pre><code class="language-bash">$ dotnet ef database update
+      <pre><code class="language-bash"># применяем новую миграцию
+$ dotnet ef database update
 Applying migration '20261126183636_AddSku'.
 Done.
+# смотрим колонки таблицы Orders
 $ psql -c 'select column_name from information_schema.columns where table_name = ''Orders'';'
  Id, CustomerId, Total, CreatedAt, Sku        # 5 колонок, Sku nullable
 
-$ dotnet ef database update Initial             # откат к первой миграции
+# откат к первой миграции: EF выполнит Down второй
+$ dotnet ef database update Initial
 Reverting migration '20261126183636_AddSku'.
 Done.
-$ psql -c '...'                                 # снова 4 колонки: Id, CustomerId, Total, CreatedAt</code></pre>
+# снова 4 колонки: Id, CustomerId, Total, CreatedAt
+$ psql -c '...'</code></pre>
     </div>
     <p>Откат сработал, потому что <code>Down</code> существует и написан вручную. <strong>Данные при этом
       теряются</strong>: <code>DropColumn</code> удаляет значения, а не «прячет» их. Для опасных изменений
@@ -522,38 +626,52 @@ $ psql -c '...'                                 # снова 4 колонки: I
     <p><code>dotnet ef migrations script --idempotent</code> выдаёт SQL, который можно применять сколько угодно раз:
       каждая миграция обёрнута в проверку по таблице истории.</p>
     <div class="codewrap">
-      <pre><code class="language-bash">$ dotnet ef migrations script --idempotent -o all.sql
+      <pre><code class="language-bash"># генерируем идемпотентный SQL всех миграций в файл all.sql
+$ dotnet ef migrations script --idempotent -o all.sql
 Build started...
 Build succeeded.</code></pre>
-      <pre><code class="language-sql">CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (
+      <pre><code class="language-sql">-- таблица истории: создаётся, только если её ещё нет
+CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (
+    -- идентификатор применённой миграции, он же первичный ключ
     "MigrationId" character varying(150) NOT NULL,
+    -- версия EF, которой миграция применялась
     "ProductVersion" character varying(32) NOT NULL,
+    -- первичный ключ по MigrationId: одну миграцию нельзя записать дважды
     CONSTRAINT "PK___EFMigrationsHistory" PRIMARY KEY ("MigrationId")
 );
 
+-- все шаги применяются одной транзакцией
 START TRANSACTION;
 
 DO $EF$
 BEGIN
+    -- проверяем, есть ли уже эта миграция в истории
     IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261126183513_Initial') THEN
+    -- таблицы первой миграции создаются, только если она не применена
     CREATE TABLE "Customers" ( ... );
     END IF;
 END $EF$;
 
 DO $EF$
 BEGIN
+    -- вторая миграция: та же проверка по её идентификатору
     IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261126183636_AddSku') THEN
+    -- ALTER выполнится только там, где AddSku ещё не применена
     ALTER TABLE "Orders" ADD "Sku" text;
     END IF;
 END $EF$;
 
 DO $EF$
 BEGIN
+    -- третий блок записывает факт применения, чтобы повторный запуск её пропустил
     IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261126183636_AddSku') THEN
+    -- строка истории: идентификатор миграции…
     INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
+    -- …и версия продукта, которой она применена
     VALUES ('20261126183636_AddSku', '8.0.11');
     END IF;
 END $EF$;
+-- фиксируем транзакцию: применяются либо все шаги, либо ни один
 COMMIT;</code></pre>
     </div>
     <table>
@@ -595,41 +713,58 @@ Npgsql.PostgresException (0x80004005): 42P07: relation "Customers" already exist
     <h2>Database First: классы из существующей схемы</h2>
     <p>Обратное направление — из базы в код. Команда принимает строку подключения, провайдер и папку:</p>
     <div class="codewrap">
-      <pre><code class="language-bash">$ dotnet ef dbcontext scaffold 'Host=127.0.0.1;Port=55434;Username=postgres;Password=postgres;Database=efdemo' \
+      <pre><code class="language-bash"># генерируем классы из существующей схемы: провайдер, папка, имя контекста
+$ dotnet ef dbcontext scaffold 'Host=127.0.0.1;Port=55434;Username=postgres;Password=postgres;Database=efdemo' \
       Npgsql.EntityFrameworkCore.PostgreSQL -o Scaffold --context ScaffoldedDb --no-onconfiguring
 Build started...
 Build succeeded.
+# что появилось в папке Scaffold
 $ ls Scaffold
 Customer.cs  Order.cs  ScaffoldedDb.cs</code></pre>
     </div>
     <p>Что получилось (фрагменты сгенерированного кода, после <code>--force</code> — то есть при повторном
       скаффолде, когда в БД уже есть колонка <code>Sku</code>):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public partial class Order
+      <pre><code class="language-csharp">// класс сгенерирован из схемы: partial, чтобы можно было дописать свой файл
+public partial class Order
 {
+    // Id: integer not null, первичный ключ
     public int Id { get; set; }
+    // CustomerId: not null, внешний ключ на Customers
     public int CustomerId { get; set; }
+    // Total: numeric(18,2)
     public decimal Total { get; set; }
+    // CreatedAt: timestamp with time zone
     public DateTime CreatedAt { get; set; }
-    public string? Sku { get; set; }                          // появилось после обновления схемы
+    // Sku: text, nullable — колонка появилась после обновления схемы
+    public string? Sku { get; set; }
 
+    // навигация virtual и = null!: по схеме обязательна, заполняет её EF
     public virtual Customer Customer { get; set; } = null!;
 }
 
+// контекст, сгенерированный scaffold: настройки в OnModelCreating, а не в атрибутах
 public partial class ScaffoldedDb : DbContext
 {
+    // модель повторяет то, что реально есть в базе
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        // настраиваем сущность Order
         modelBuilder.Entity&lt;Order&gt;(entity =&gt;
         {
+            // индекс из базы: IX_Orders_CustomerId по колонке CustomerId
             entity.HasIndex(e =&gt; e.CustomerId, "IX_Orders_CustomerId");
+            // точность numeric(18,2), прочитанная из схемы
             entity.Property(e =&gt; e.Total).HasPrecision(18, 2);
+            // связь и внешний ключ — как в схеме
             entity.HasOne(d =&gt; d.Customer).WithMany(p =&gt; p.Orders).HasForeignKey(d =&gt; d.CustomerId);
         });
 
+        // точка расширения: сюда попадает код из вашего partial-файла
         OnModelCreatingPartial(modelBuilder);
     }
 
+    // объявление partial-метода: реализацию можно написать в отдельном файле
     partial void OnModelCreatingPartial(ModelBuilder modelBuilder);
 }</code></pre>
     </div>

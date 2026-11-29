@@ -76,11 +76,15 @@
     </div>
     <div class="codewrap">
       <p class="cap">Контракт в .proto — из него создаются и сервер, и клиент</p>
-      <pre><code class="language-protobuf">service Orders {
+      <pre><code class="language-protobuf">// сервис — набор методов, аналог интерфейса; из него генерируются сервер и клиент
+service Orders {
+  // один метод: принимает GetOrderRequest, возвращает OrderReply
   rpc GetOrder (GetOrderRequest) returns (OrderReply);
 }
 
+// сообщение-запрос: одно поле id, номер 1 — для бинарного формата
 message GetOrderRequest { int32 id = 1; }
+// сообщение-ответ: id (номер 1) и status (номер 2)
 message OrderReply      { int32 id = 1; string status = 2; }</code></pre>
     </div>
     <div class="box note">
@@ -119,13 +123,15 @@ message OrderReply      { int32 id = 1; string status = 2; }</code></pre>
         из терминала: ей проверяют, что вернёт эндпоинт. Обычный REST-ответ — текст (JSON), поэтому его удобно
         читать глазами:</p>
       <div class="codewrap">
-        <pre><code class="language-bash">curl https://api.example.com/orders/42</code></pre>
+        <pre><code class="language-bash"># обычный HTTP-запрос: ответ — текст JSON, который читается глазами
+curl https://api.example.com/orders/42</code></pre>
       </div>
       <p><strong><code>grpcurl</code></strong> — отдельная утилита того же назначения, но для <em>gRPC</em>.
         Она знает <code>.proto</code>-контракт и собирает из него бинарное сообщение. <code>curl</code> здесь не
         поможет: тело gRPC-запроса — не текст, а бинарные кадры HTTP/2.</p>
       <div class="codewrap">
-        <pre><code class="language-bash">grpcurl -d '{"id": 42}' localhost:5001 orders.Orders/GetOrder</code></pre>
+        <pre><code class="language-bash"># gRPC-вызов: -d задаёт JSON, который grpcurl сам превратит в бинарное сообщение
+grpcurl -d '{"id": 42}' localhost:5001 orders.Orders/GetOrder</code></pre>
       </div>
       <p>Итог: REST удобно «пощупать» обычным <code>curl</code>, gRPC — только <code>grpcurl</code> или
         специальным клиентом (Postman, Insomnia, <code>grpcui</code>).</p>
@@ -189,31 +195,47 @@ message OrderReply      { int32 id = 1; string status = 2; }</code></pre>
     <h3>gRPC: четыре вида вызовов</h3>
     <p>В <code>.proto</code> вид вызова задаётся одним словом <code>stream</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-protobuf">service TelemetryApi {
-  rpc GetOne    (PointRequest) returns (Point);            // unary: один запрос — один ответ
-  rpc Subscribe (RangeRequest) returns (stream Point);     // server streaming: один запрос — поток ответов
-  rpc Upload    (stream Point) returns (UploadReply);      // client streaming: поток запросов — один ответ
-  rpc Duplex    (stream Point) returns (stream Point);     // bidi: оба направления одновременно
+      <pre><code class="language-protobuf">// сервис телеметрии: четыре метода с разными видами стриминга
+service TelemetryApi {
+  // unary: один запрос — один ответ
+  rpc GetOne    (PointRequest) returns (Point);
+  // server streaming: один запрос — поток ответов
+  rpc Subscribe (RangeRequest) returns (stream Point);
+  // client streaming: поток запросов — один ответ
+  rpc Upload    (stream Point) returns (UploadReply);
+  // bidi: оба направления одновременно
+  rpc Duplex    (stream Point) returns (stream Point);
 }</code></pre>
     </div>
     <p>Сервер реализует методы, клиент — вызывает. Ниже — реальный прогон (сервер на Kestrel,
       клиент на <code>Grpc.Net.Client</code>), вывод клиента дословно:</p>
     <div class="codewrap">
       <p class="cap">Клиент: четыре вызова подряд</p>
-      <pre><code class="language-csharp">var channel = GrpcChannel.ForAddress("http://127.0.0.1:5300");   // h2c: только HTTP/2
+      <pre><code class="language-csharp">// канал: адрес порта 5300, где слушает h2c — HTTP/2 без TLS
+var channel = GrpcChannel.ForAddress("http://127.0.0.1:5300");
+// сгенерированный клиент: его методы повторяют rpc из .proto
 var client = new TelemetryApi.TelemetryApiClient(channel);
 
+// unary: один запрос — один ответ
 var one = await client.GetOneAsync(new PointRequest { Sensor = "sensor-1" });
 
+// server streaming: один запрос, в ответ приходит поток сообщений
 using (var call = client.Subscribe(new RangeRequest { Sensor = "sensor-1", Count = 3 }))
+    // читаем поток по одному элементу, пока сервер его не закроет
     await foreach (var p in call.ResponseStream.ReadAllAsync())
+        // печатаем каждое полученное значение
         Console.WriteLine(p.Value);
 
+// client streaming: отправляем поток, получаем один ответ
 using (var upload = client.Upload())
 {
+    // три итерации — это и есть поток запросов
     for (var i = 1; i &lt;= 3; i++)
+        // записываем очередное сообщение в поток
         await upload.RequestStream.WriteAsync(new Point { Value = i });
-    await upload.RequestStream.CompleteAsync();          // ← без этого сервер будет ждать вечно
+    // закрываем поток: без этого сервер будет ждать вечно
+    await upload.RequestStream.CompleteAsync();
+    // ответ сервера, доступный после закрытия потока
     var reply = await upload.ResponseAsync;
 }</code></pre>
     </div>
@@ -230,21 +252,31 @@ bidi &lt;- 30</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Сервер: server streaming и двунаправленный вызов</p>
-      <pre><code class="language-csharp">public override async Task Subscribe(                  // server streaming
+      <pre><code class="language-csharp">// переопределяем метод сгенерированного базового класса — это server streaming
+public override async Task Subscribe(
+    // запрос клиента, поток для ответов и контекст вызова (отмена, метаданные)
     RangeRequest request, IServerStreamWriter&lt;Point&gt; responseStream, ServerCallContext context)
 {
+    // ровно столько сообщений, сколько запросил клиент
     for (var i = 1; i &lt;= request.Count; i++)
     {
-        await Task.Delay(30, context.CancellationToken);   // токен отмены приходит от клиента
+        // пауза 30 мс; отменяется, если клиент закрыл вызов
+        await Task.Delay(30, context.CancellationToken);
+        // отправляем очередную точку в поток ответа
         await responseStream.WriteAsync(new Point { Sensor = request.Sensor, Value = i });
     }
 }
 
-public override async Task Duplex(                      // bidi: читаем и пишем одновременно
+// bidi: читаем и пишем одновременно
+public override async Task Duplex(
+    // потоки входящих и исходящих сообщений живут в одном вызове
     IAsyncStreamReader&lt;Point&gt; requestStream, IServerStreamWriter&lt;Point&gt; responseStream,
+    // контекст вызова: отмена, дедлайны, метаданные
     ServerCallContext context)
 {
+    // читаем, пока клиент не закроет свой поток
     await foreach (var p in requestStream.ReadAllAsync())
+        // на каждое входящее сообщение отвечаем своим — со значением, умноженным на 10
         await responseStream.WriteAsync(new Point { Sensor = p.Sensor, Value = p.Value * 10 });
 }</code></pre>
     </div>
@@ -265,22 +297,29 @@ HTTP/2 error code 'HTTP_1_1_REQUIRED' (0xd). (HttpProtocolError)")</code></pre>
       <strong>стриминг</strong> в обе стороны. Сервер:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// using Microsoft.AspNetCore.Http.Connections.Features;
+// хаб — класс на каждый вызов; состояние между вызовами не живёт
 public sealed class TelemetryHub : Hub
 {
     // обычный вызов клиент → сервер, ответ только вызвавшему
     public Task Push(string text)
     {
+        // узнаём, какой транспорт выбрал SignalR (в прогоне — WebSockets)
         var t = Context.Features.Get&lt;IHttpTransportFeature&gt;();
-        Console.WriteLine($"  [hub] transport = {t?.TransportType}");     // WebSockets
+        // печатаем транспорт в лог сервера
+        Console.WriteLine($"  [hub] transport = {t?.TransportType}");
+        // отвечаем только тому клиенту, который вызвал метод
         return Clients.Caller.SendAsync("tick", $"echo: {text}");
     }
 
     // стриминг сервер → клиент: обычный IAsyncEnumerable
     public async IAsyncEnumerable&lt;int&gt; Counter(int count, [EnumeratorCancellation] CancellationToken ct = default)
     {
+        // отдаём ровно count значений
         for (var i = 1; i &lt;= count; i++)
         {
+            // пауза между кадрами; ct отменяется, когда клиент уходит
             await Task.Delay(30, ct);
+            // каждое значение уходит клиенту отдельным кадром
             yield return i;
         }
     }
@@ -288,12 +327,18 @@ public sealed class TelemetryHub : Hub
     </div>
     <div class="codewrap">
       <p class="cap">Клиент и его вывод</p>
-      <pre><code class="language-csharp">var hub = new HubConnectionBuilder().WithUrl("http://127.0.0.1:5301/hub").Build();
+      <pre><code class="language-csharp">// соединение с хабом по адресу 5301, где слушает SignalR
+var hub = new HubConnectionBuilder().WithUrl("http://127.0.0.1:5301/hub").Build();
+// подписываемся на сообщения "tick" от сервера
 hub.On&lt;string&gt;("tick", m =&gt; Console.WriteLine($"signalr:          {m}"));
+// устанавливаем соединение: здесь же согласуется транспорт
 await hub.StartAsync();
 
+// обычный вызов метода хаба и ожидание ответа
 await hub.InvokeAsync("Push", "привет");
+// стриминг: сервер присылает поток значений, читаем его как IAsyncEnumerable
 await foreach (var n in hub.StreamAsync&lt;int&gt;("Counter", 3))
+    // печатаем каждый пришедший кадр
     Console.WriteLine($"signalr stream:   {n}");</code></pre>
     </div>
     <div class="codewrap">
@@ -309,11 +354,15 @@ signalr stream:   3
       это transient, а не «один объект на соединение». Проверяется полем-счётчиком:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// в хабе
+// обычное поле экземпляра: живёт, пока жив объект хаба
 private int _n;
+// метод увеличивает поле и возвращает новое значение
 public int Bump() =&gt; ++_n;
 
 // клиент вызывает дважды подряд
+// первый вызов: новый экземпляр хаба, счётчик начинается с нуля
 Console.WriteLine("Bump#1 = " + await hub.InvokeAsync&lt;int&gt;("Bump"));
+// второй вызов: снова новый экземпляр, поэтому значение опять 1
 Console.WriteLine("Bump#2 = " + await hub.InvokeAsync&lt;int&gt;("Bump"));</code></pre>
     </div>
     <div class="codewrap">
@@ -370,14 +419,19 @@ Bump#2 = 1</code></pre>
     <h3>Версионирование: URL, заголовок или media type</h3>
     <p>Самое дешёвое и самое наглядное — версия в пути. Два маршрута, две формы ответа:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">app.MapGet("/api/v1/orders", () =&gt; Results.Ok(new[] { new { id = 1, total = 1500m } }));
+      <pre><code class="language-csharp">// версия 1: в ответе только id и total
+app.MapGet("/api/v1/orders", () =&gt; Results.Ok(new[] { new { id = 1, total = 1500m } }));
 
+// версия 2: тот же ресурс по другому пути, но с новыми полями
 app.MapGet("/api/v2/orders", () =&gt; Results.Ok(new[]
 {
-    new { id = 1, total = 1500m, currency = "RUB", customerId = 42 }   // + новые поля
+    // добавлены currency и customerId — это совместимое расширение ответа
+    new { id = 1, total = 1500m, currency = "RUB", customerId = 42 }
 }));</code></pre>
-      <pre><code class="language-bash">$ curl -s http://127.0.0.1:5085/api/v1/orders
+      <pre><code class="language-bash"># запрос к версии 1
+$ curl -s http://127.0.0.1:5085/api/v1/orders
 [{"id":1,"total":1500}] [200]
+# тот же ресурс в версии 2: старые поля плюс новые
 $ curl -s http://127.0.0.1:5085/api/v2/orders
 [{"id":1,"total":1500,"currency":"RUB","customerId":42}] [200]</code></pre>
     </div>
@@ -385,21 +439,30 @@ $ curl -s http://127.0.0.1:5085/api/v2/orders
       передавать заголовок. Ручной вариант выглядит так — и без заголовка обязан быть отказ, а не «version 1 по
       умолчанию»:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">app.MapGet("/api/orders", ([FromHeader(Name = "api-version")] string? apiVersion) =&gt; apiVersion switch
+      <pre><code class="language-csharp">// один URL, версия приходит заголовком api-version
+app.MapGet("/api/orders", ([FromHeader(Name = "api-version")] string? apiVersion) =&gt; apiVersion switch
 {
+    // заголовка нет — 400, а не «версия 1 по умолчанию»
     null =&gt; Results.Problem(statusCode: 400, title: "api-version обязателен",
+        // в detail перечисляем, что поддерживается
         detail: "Поддерживаются 1 и 2"),
+    // версия 1: минимальный набор полей
     "1" =&gt; Results.Ok(new[] { new { id = 1, total = 1500m } }),
+    // версия 2: те же поля плюс currency и customerId
     "2" =&gt; Results.Ok(new[] { new { id = 1, total = 1500m, currency = "RUB", customerId = 42 } }),
+    // любое другое значение — 400 с указанием присланного номера
     _ =&gt; Results.Problem(statusCode: 400, title: $"api-version={apiVersion} не поддерживается")
 });</code></pre>
-      <pre><code class="language-bash">$ curl -s http://127.0.0.1:5085/api/orders
+      <pre><code class="language-bash"># запрос без заголовка: ошибка клиента
+$ curl -s http://127.0.0.1:5085/api/orders
 {"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"api-version обязателен",
  "status":400,"detail":"Поддерживаются 1 и 2"} [400]
 
+# правильная версия в заголовке
 $ curl -s -H 'api-version: 2' http://127.0.0.1:5085/api/orders
 [{"id":1,"total":1500,"currency":"RUB","customerId":42}] [200]
 
+# несуществующая версия — снова 400
 $ curl -s -H 'api-version: 3' http://127.0.0.1:5085/api/orders
 {"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"api-version=3 не поддерживается",
  "status":400} [400]</code></pre>
@@ -433,17 +496,25 @@ $ curl -s -H 'api-version: 3' http://127.0.0.1:5085/api/orders
       встроенный <code>AddOpenApi</code>), а документ доступен как JSON и используется для клиентов, тестов и
       ревью контракта.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddEndpointsApiExplorer();
+      <pre><code class="language-csharp">// собираем метаданные эндпоинтов minimal API — из них строится документ
+builder.Services.AddEndpointsApiExplorer();
+// генератор OpenAPI-документа (Swashbuckle)
 builder.Services.AddSwaggerGen();
 
+// собираем приложение…
 var app = builder.Build();
-app.UseSwagger();          // /swagger/v1/swagger.json (+ UI на /swagger)</code></pre>
-      <pre><code class="language-bash">$ curl -s http://127.0.0.1:5085/swagger/v1/swagger.json -o swagger.json
+// …и подключаем отдачу документа: /swagger/v1/swagger.json плюс UI на /swagger
+app.UseSwagger();</code></pre>
+      <pre><code class="language-bash"># скачиваем сгенерированный документ
+$ curl -s http://127.0.0.1:5085/swagger/v1/swagger.json -o swagger.json
+# размер документа
 $ wc -c swagger.json
 2183 swagger.json
+# сколько путей (paths) описано в документе
 $ python3 -c "import json;d=json.load(open('swagger.json'));print(len(d['paths']))"
 5
 
+# что именно попало в paths: обе версии лежат рядом, как разные ресурсы
 /api/orders            ['get']
 /api/v1/orders/page    ['get']
 /api/v1/orders/keyset  ['get']
@@ -478,20 +549,31 @@ $ python3 -c "import json;d=json.load(open('swagger.json'));print(len(d['paths']
       остаётся быстрым на глубине. Сначала — что генерирует EF Core; это видно без запуска БД, через
       <code>ToQueryString()</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">db.Orders.OrderBy(o =&gt; o.Id).Skip(150000).Take(20).ToQueryString();
+      <pre><code class="language-csharp">// страница по номеру: Skip(150000) превращается в OFFSET 150000
+db.Orders.OrderBy(o =&gt; o.Id).Skip(150000).Take(20).ToQueryString();
+// то же по курсору: WHERE Id &gt; 150000 вместо пропуска строк
 db.Orders.Where(o =&gt; o.Id &gt; 150000).OrderBy(o =&gt; o.Id).Take(20).ToQueryString();</code></pre>
       <pre><code class="language-sql">-- OFFSET
+-- те же колонки, что и в keyset-варианте
 SELECT o."Id", o."CreatedAt", o."CustomerId", o."Sku", o."Total"
+-- единственная таблица запроса
 FROM "Orders" AS o
+-- порядок задан через OrderBy
 ORDER BY o."Id"
-LIMIT @__p_1 OFFSET @__p_0          -- 150000, 20
+-- LIMIT и OFFSET приходят параметрами: 20 и 150000
+LIMIT @__p_1 OFFSET @__p_0
 
 -- KEYSET
+-- та же выборка колонок
 SELECT o."Id", o."CreatedAt", o."CustomerId", o."Sku", o."Total"
+-- та же таблица
 FROM "Orders" AS o
+-- вместо пропуска — условие «начиная с последнего увиденного id»
 WHERE o."Id" &gt; 150000
+-- тот же порядок
 ORDER BY o."Id"
-LIMIT @__p_0                        -- 20</code></pre>
+-- только LIMIT, параметром: 20
+LIMIT @__p_0</code></pre>
     </div>
     <p>Теперь цена на 200 000 строк (<code>EXPLAIN (ANALYZE, BUFFERS)</code>, таблица <code>orders</code>,
       первичный ключ по <code>id</code>):</p>
@@ -521,10 +603,14 @@ INSERT INTO orders ...            -- новая строка id=200001
     </div>
     <div class="codewrap">
       <pre><code class="language-csharp">// keyset: клиент запоминает последний id, а не номер страницы
+// after — курсор из предыдущего ответа, limit — размер страницы
 app.MapGet("/api/v1/orders/keyset", (int? after, int limit = 3) =&gt; Results.Ok(new
 {
+    // курсор, с которого читалась эта страница
     after,
+    // сколько запросили
     limit,
+    // пример ссылки на следующую страницу: клиент не вычисляет смещения сам
     next = $"/api/v1/orders/keyset?after={after}&amp;limit={limit}"
 }));</code></pre>
     </div>
@@ -551,17 +637,25 @@ app.MapGet("/api/v1/orders/keyset", (int? after, int limit = 3) =&gt; Results.Ok
     <p>Имена полей для сортировки нельзя подставлять в SQL из строки запроса. Рабочий приём — словарь
       разрешённых выражений: неизвестное поле даёт 400, а не 500 и не инъекцию.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static readonly Dictionary&lt;string, Expression&lt;Func&lt;Order, object&gt;&gt;&gt; Sortable = new()
+      <pre><code class="language-csharp">// белый список сортировок: имя из запроса → выражение для EF
+static readonly Dictionary&lt;string, Expression&lt;Func&lt;Order, object&gt;&gt;&gt; Sortable = new()
 {
+    // сортировка по первичному ключу
     ["id"] = o =&gt; o.Id,
+    // по сумме заказа
     ["total"] = o =&gt; o.Total,
+    // по дате создания
     ["createdAt"] = o =&gt; o.CreatedAt
 };
 
+// неизвестное имя — 400, а не подстановка строки в SQL
 if (!Sortable.TryGetValue(sort ?? "id", out var key))
+    // в title возвращаем присланное значение: клиент видит, что не поддержано
     return Results.Problem(statusCode: 400, title: $"Сортировка по '{sort}' не поддерживается");
 
-var query = db.Orders.OrderBy(key);          // EF превратит в ORDER BY нужного столбца
+// OrderBy по выражению из словаря: EF соберёт ORDER BY нужного столбца
+var query = db.Orders.OrderBy(key);
+// размер страницы ограничен сверху: максимум 100 строк
 var page = await query.Skip((page - 1) * size).Take(Math.Clamp(size, 1, 100)).ToListAsync();</code></pre>
     </div>
     <p>Сортировка стоит денег, если не попадает в индекс. Замер на тех же 200 000 строках:</p>
