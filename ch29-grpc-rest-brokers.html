@@ -14,7 +14,7 @@
 <div class="topbar"><div class="in">
   <a href="net.html">← Оглавление</a>
   <span class="booktitle">Backend на .NET</span>
-  <a href="ch30-validation.html">Далее →</a>
+  <a href="ch30-openapi-contract.html">Далее →</a>
 </div></div>
 <div class="container">
   <div class="chapter">
@@ -521,20 +521,11 @@ $ curl -s -H 'api-version: 3' http://127.0.0.1:5085/api/orders
         совместимо.</p>
     </div>
 
-    <h3>OpenAPI: документ как артефакт сборки</h3>
-    <p>Описание API не должно жить в вики: его генерирует код. В .NET 8 это Swashbuckle/NSwag (в .NET 9 появился
-      встроенный <code>AddOpenApi</code>), а документ доступен как JSON и используется для клиентов, тестов и
-      ревью контракта.</p>
+    <h3>OpenAPI и версионирование</h3>
+    <p>Документ API не пишется руками — его генерирует код: в .NET 8 это Swashbuckle/NSwag, в .NET 9 встроенный
+      <code>AddOpenApi</code>. Как он устроен, что в него попадает и как проверять совместимость в CI — глава 30.
+      Здесь важен эффект версионирования: при версии в URL обе версии оказываются в одном документе.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// собираем метаданные эндпоинтов minimal API — из них строится документ
-builder.Services.AddEndpointsApiExplorer();
-// генератор OpenAPI-документа (Swashbuckle)
-builder.Services.AddSwaggerGen();
-
-// собираем приложение…
-var app = builder.Build();
-// …и подключаем отдачу документа: /swagger/v1/swagger.json плюс UI на /swagger
-app.UseSwagger();</code></pre>
       <pre><code class="language-bash"># скачиваем сгенерированный документ
 $ curl -s http://127.0.0.1:5085/swagger/v1/swagger.json -o swagger.json
 # размер документа
@@ -553,16 +544,8 @@ $ python3 -c "import json;d=json.load(open('swagger.json'));print(len(d['paths']
     </div>
     <p>Видно и слабое место URL-версионирования: в документе обе версии лежат рядом, как разные ресурсы. Для
       потребителя это плюс (видно всё), для «одного API» — минус (нужен отдельный документ на версию, обычно через
-      группы Swagger/NSwag). Полезные практики вокруг документа:</p>
-    <ul>
-      <li><strong>Генерировать клиента из документа</strong> (<code>openapi-generator</code>, NSwag, Kiota), а не
-        писать HTTP-обёртки руками: тогда изменение контракта ломает сборку клиента, а не прод.</li>
-      <li><strong>Держать документ в CI</strong>: сравнение с предыдущей версией показывает удалённые поля и
-        изменённые типы — это и есть проверка обратной совместимости.</li>
-      <li><strong>Описывать коды ответов и модели ошибок</strong>, иначе клиент узнает про 409 из продакшена.</li>
-      <li><strong>Не отдавать документ в проде публично</strong> без необходимости: он описывает поверхность
-        атаки; часто его закрывают авторизацией или отдают только во внутренней сети.</li>
-    </ul>
+      группы Swagger/NSwag). Всё остальное про документ — в главе 30: генерация, аннотации, <code>deprecated</code>,
+      проверка совместимости в CI и клиенты по контракту.</p>
     <p>Ошибки лучше отдавать в одном формате — <code>ProblemDetails</code> (RFC 9457). Его же генерирует
       <code>Results.Problem</code>, и он одинаково выглядит для 400, 403 и 409:</p>
     <div class="codewrap">
@@ -802,7 +785,7 @@ Execution Time: 0.117 ms</code></pre>
 
     <div class="pager">
       <a href="ch28-scaling.html">← <span class="sp">Глава 28. Масштабирование и отказоустойчивость</span></a>
-      <a href="ch30-validation.html"><span class="sp">Глава 30. Валидация входных данных в ASP.NET Core</span> →</a>
+      <a href="ch30-openapi-contract.html"><span class="sp">Глава 30. OpenAPI: контракт как артефакт сборки</span> →</a>
     </div>
   </div>
 </div>

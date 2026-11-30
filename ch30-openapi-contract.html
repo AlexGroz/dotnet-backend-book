@@ -1,0 +1,884 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 30 · OpenAPI: контракт как артефакт сборки</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="net.html">← Оглавление</a>
+  <span class="booktitle">Backend на .NET</span>
+  <a href="ch31-validation.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">.NET · Часть VIII · Интеграция и API</div>
+    <h1>Глава 30. OpenAPI: контракт как артефакт сборки</h1>
+    <p class="sublead">Документ, который генерируется из кода, лежит в репозитории и валит сборку клиента
+      при несовместимом изменении. Всё в главе проверено на живом стенде: минимальный API .NET 8,
+      Swashbuckle 6.9.0, NSwag 14.8.0, сервер на <code>127.0.0.1:5086</code>.</p>
+
+    <h2>Три роли одного файла</h2>
+    <p>Пока API потребляет один клиент из того же репозитория, документ кажется формальностью: типы и так
+      видны из кода. Как только клиентов становится несколько (веб, мобильное приложение, партнёры),
+      появляются три задачи, и все они упираются в один и тот же артефакт.</p>
+    <ol>
+      <li><strong>Описание для людей.</strong> Что делает операция, какие коды возвращает, что лежит в теле
+        запроса. В Swagger UI это можно «пощупать» руками, не читая код.</li>
+      <li><strong>Вход для генерации клиентов.</strong> Из документа получаются типы и методы: в клиентском
+        коде нет ни одного URL и ни одного имени JSON-поля, написанного руками.</li>
+      <li><strong>Вход для проверки совместимости.</strong> Несовместимое изменение должно выясняться в CI —
+        на этапе pull request, а не в проде у партнёра.</li>
+    </ol>
+    <p>У всех трёх ролей одно общее требование: <strong>актуальность</strong>. Документ, написанный руками в
+      вики, устаревает в тот же день, когда меняется код. Поэтому документ <em>генерируется из кода</em>, а
+      руками пишутся только аннотации — и живут они рядом с обработчиком, в том же файле.</p>
+    <div class="box note">
+      <span class="t">OpenAPI и Swagger — не одно и то же</span>
+      <p>«Swagger» — прежнее название спецификации (версия 2.0) и название семейства инструментов;
+        «OpenAPI» — имя спецификации начиная с версии 3. Наш стенд отдаёт документ с полем
+        <code>"openapi": "3.0.1"</code>. Говорить «сваггер» про документ всё ещё привычно, но в резюме
+        лучше писать OpenAPI: это то, что ищут в вакансиях.</p>
+    </div>
+
+    <h2>Что лежит в документе</h2>
+    <p>Документ нашего стенда занимает <strong>6 419 байт</strong>: два пути (<code>/api/v1/orders</code> и
+      <code>/api/v1/orders/{id}</code>), четыре операции и четыре схемы в <code>components.schemas</code> —
+      <code>Order</code>, <code>OrderCreate</code>, <code>OrderPage</code>, <code>ProblemDetails</code>.
+      Вот все операции — так выглядит «поверхность» API, которую увидит клиент:</p>
+    <table>
+      <thead><tr><th>Метод и путь</th><th><code>operationId</code></th><th>Ответы в документе</th></tr></thead>
+      <tbody>
+        <tr><td><code>GET /api/v1/orders</code></td><td><code>ListOrders</code></td><td>200, 400</td></tr>
+        <tr><td><code>POST /api/v1/orders</code></td><td><code>CreateOrder</code></td><td>201, 400, 409</td></tr>
+        <tr><td><code>DELETE /api/v1/orders/{id}</code></td><td><code>DeleteOrder</code></td><td>204, 404</td></tr>
+        <tr><td><code>GET /api/v1/orders/{id}</code></td><td>нет</td><td>200</td></tr>
+      </tbody>
+    </table>
+    <p>Последняя строка — «голый» эндпоинт без единой аннотации: документ для него формально корректен и
+      при этом почти бесполезен. К нему вернёмся отдельно.</p>
+
+    <div class="codewrap">
+      <p class="cap">Схема ответа: <code>components.schemas.Order</code></p>
+      <pre><code class="language-json">{
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "integer",
+      "format": "int32"
+    },
+    "total": {
+      "type": "number",
+      "format": "decimal"
+    },
+    "currency": {
+      "type": "string",
+      "nullable": true
+    },
+    "customerId": {
+      "type": "integer",
+      "format": "int32"
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": false
+}</code></pre>
+    </div>
+    <p><code>format</code> — подсказка генератору клиента, какой тип брать: <code>int32</code> →
+      <code>int</code>, <code>decimal</code> → <code>decimal</code>, <code>date-time</code> →
+      <code>DateTimeOffset</code>. <code>nullable: true</code> появился из <code>string? Currency</code> в
+      C#-записи. <code>additionalProperties: false</code> — закрытая схема: документ утверждает, что других
+      полей в ответе не будет.</p>
+
+    <div class="codewrap">
+      <p class="cap">Схема тела запроса: <code>components.schemas.OrderCreate</code></p>
+      <pre><code class="language-json">{
+  "required": [
+    "customerId"
+  ],
+  "type": "object",
+  "properties": {
+    "customerId": {
+      "type": "integer",
+      "format": "int32"
+    },
+    "total": {
+      "maximum": 1000000,
+      "minimum": 0.01,
+      "type": "number",
+      "format": "decimal"
+    },
+    "currency": {
+
+    <div class="codewrap">
+      <p class="cap">Операция <code>POST /api/v1/orders</code> — фрагмент без блока <code>tags</code></p>
+      <pre><code class="language-json">{
+  "operationId": "CreateOrder",
+  "summary": "Создаёт заказ",
+  "requestBody": {
+    "content": {
+      "application/json": {
+        "schema": {
+          "$ref": "#/components/schemas/OrderCreate"
+        }
+      }
+    },
+    "required": true
+  },
+  "responses": {
+    "201": {
+      "description": "Created",
+      "content": {
+        "application/json": {
+          "schema": {
+            "$ref": "#/components/schemas/Order"
+          }
+        }
+      }
+    },
+    "409": {
+      "description": "Conflict",
+      "content": {
+        "application/problem+json": {
+          "schema": {
+            "$ref": "#/components/schemas/ProblemDetails"
+          }
+        }
+      }
+    }
+  }
+}</code></pre>
+    </div>
+    <p>Три вещи, которые дают клиенту больше всего: <code>$ref</code> вместо копии схемы (одна схема — один
+      сгенерированный класс), <code>requestBody.required: true</code> (тело обязательно) и <code>409</code> с
+      типом <code>application/problem+json</code> (клиент знает, что ошибку надо разбирать как
+      <code>ProblemDetails</code>, а не как строку). Тот же <code>ProblemDetails</code> мы разбирали в
+      главе 29 — здесь он становится частью контракта.</p>
+
+    <div class="codewrap">
+      <p class="cap">«Голый» эндпоинт <code>GET /api/v1/orders/{id}</code> целиком</p>
+      <pre><code class="language-json">{
+  "tags": [
+    "Api"
+  ],
+  "parameters": [
+    {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+        "type": "integer",
+        "format": "int32"
+      }
+    }
+  ],
+  "responses": {
+    "200": {
+      "description": "OK",
+      "content": {
+        "application/json": {
+          "schema": {
+            "$ref": "#/components/schemas/Order"
+          }
+        }
+      }
+    }
+  }
+}</code></pre>
+    </div>
+    <p>Ни <code>operationId</code>, ни <code>summary</code>: генератор клиента назовёт метод по последнему
+      сегменту пути (<code>OrdersAsync</code>), а в UI не будет ни описания, ни примера. И главное — документ
+      утверждает «200 + <code>Order</code>», хотя сервер умеет отвечать иначе. Это проверим прямо сейчас.</p>
+
+      "type": "string",
+      "nullable": true
+    }
+  },
+  "additionalProperties": false
+}</code></pre>
+    </div>
+    <p>Здесь видно, что в документ попали не только типы, но и <strong>правила валидации</strong>:
+      <code>required</code> пришёл из <code>[Required]</code> на <code>CustomerId</code>, а
+      <code>minimum: 0.01</code> / <code>maximum: 1000000</code> — из <code>[Range(0.01, 1_000_000)]</code>.
+      Клиент сможет проверить их до отправки запроса, а не узнать о них из <code>400</code>. Обратная
+      сторона: документ теперь <em>обещает</em> эти границы — и это обещание придётся держать.</p>
+
+
+    <h2>Откуда он берётся</h2>
+    <p>Документ не пишется — он <strong>собирается</strong>. Цепочка такая: каждый <code>Map*</code> кладёт в
+      <code>EndpointDataSource</code> эндпоинт вместе с метаданными (маршрут, делегат, типы, атрибуты);
+      <code>AddEndpointsApiExplorer()</code> добавляет сервисы, которые превращают эти метаданные в
+      <code>ApiDescription</code>; <code>AddSwaggerGen()</code> регистрирует генератор, который из
+      <code>ApiDescription</code> строит документ OpenAPI; <code>UseSwagger()</code> отдаёт результат по
+      адресу <code>/swagger/{имя}/swagger.json</code>. Для контроллеров источник тот же самый — атрибуты
+      <code>[HttpGet]</code>, <code>[ProducesResponseType]</code> и XML-комментарии.</p>
+    <div class="codewrap">
+      <p class="cap">Program.cs: регистрация генератора и раздача документа</p>
+      <pre><code class="language-csharp">using Microsoft.OpenApi.Models;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// собираем метаданные эндпоинтов: из них потом строится документ
+builder.Services.AddEndpointsApiExplorer();
+// генератор OpenAPI-документа; версия и заголовок попадают в блок info
+builder.Services.AddSwaggerGen(c =&gt;
+{
+    c.SwaggerDoc("v1", new OpenApiInfo { Title = "Orders API", Version = "v1" });
+    // decimal по умолчанию уходит в документ как double — это потеря точности в контракте
+    c.MapType&lt;decimal&gt;(() =&gt; new OpenApiSchema { Type = "number", Format = "decimal" });
+    // схема авторизации: попадёт в components.securitySchemes
+    c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    {
+        Type = SecuritySchemeType.Http,
+        Scheme = "bearer",
+        BearerFormat = "JWT"
+    });
+});
+
+var app = builder.Build();
+// JSON-документ по адресу /swagger/v1/swagger.json
+app.UseSwagger();
+// и отдельно — интерактивный UI на /swagger: сам он документ не генерирует
+app.UseSwaggerUI();</code></pre>
+    </div>
+    <p>Вот код эндпоинтов, из которого получился документ выше: обработчик с аннотациями и «голый» обработчик
+      без них.</p>
+    <div class="codewrap">
+      <p class="cap">Program.cs: два эндпоинта — с аннотациями и без</p>
+      <pre><code class="language-csharp">// создание: тело, 201 и две ошибки — всё должно быть в документе
+app.MapPost("/api/v1/orders", (OrderCreate req) =&gt;
+    {
+        // дубликат по customerId+total — конфликт
+        if (orders.Any(o =&gt; o.CustomerId == req.CustomerId &amp;&amp; o.Total == req.Total))
+            return Results.Problem(statusCode: 409, title: "Заказ уже есть");
+        var order = new Order(orders.Count + 1, req.Total, req.Currency ?? "RUB", req.CustomerId,
+            DateTime.UtcNow);
+        orders.Add(order);
+        return Results.Created($"/api/v1/orders/{order.Id}", order);
+    })
+    .WithName("CreateOrder")                 // → operationId и имя метода в клиенте
+    .WithSummary("Создаёт заказ")            // → summary
+    .Accepts&lt;OrderCreate&gt;("application/json")   // → requestBody
+    .Produces&lt;Order&gt;(201)                    // → responses["201"]
+    .ProducesProblem(400)                    // → 400 + application/problem+json
+    .ProducesProblem(409);                   // → 409 + application/problem+json
+
+// «голый» эндпоинт: ни аннотаций, ни типизированного результата
+app.MapGet("/api/v1/orders/{id:int}", (int id) =&gt; orders.FirstOrDefault(o =&gt; o.Id == id));</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Проверяем, что отдаёт стенд</p>
+      <pre><code class="language-bash"># сам документ: JSON, размер 6419 байт
+$ curl -s -o swagger.json -w '%{http_code} %{size_download}\n' http://127.0.0.1:5086/swagger/v1/swagger.json
+200 6419
+# интерактивный UI — это отдельная статика
+$ curl -s -o /dev/null -w '%{http_code} %{content_type}\n' http://127.0.0.1:5086/swagger/index.html
+200 text/html;charset=utf-8</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Четыре вызова — четыре разные роли</span>
+      <p><code>AddEndpointsApiExplorer()</code> — данные (метаданные эндпоинтов в виде <code>ApiDescription</code>).
+        <code>AddSwaggerGen()</code> — генератор документа. <code>UseSwagger()</code> — эндпоинт, который отдаёт
+        JSON. <code>UseSwaggerUI()</code> — статика UI. Проверено: если убрать только <code>UseSwaggerUI()</code>,
+        документ по <code>/swagger/v1/swagger.json</code> продолжает отдаваться (<code>200</code>), а
+        <code>/swagger/index.html</code> начинает отвечать <code>404</code>. Поэтому «у нас есть сваггер» и
+        «у нас есть документация» — не одно и то же.</p>
+    </div>
+    <div class="box note">
+      <span class="t">В .NET 9 это уже в коробке</span>
+      <p>Начиная с .NET 9 генератор документа встроен: <code>builder.Services.AddOpenApi()</code> и
+        <code>app.MapOpenApi()</code>, документ отдаётся по <code>/openapi/v1.json</code> — отдельный пакет
+        Swashbuckle для этого не нужен. Swashbuckle при этом не умирает: его берут ради UI и фильтров. Логика
+        главы от смены инструмента не меняется — важно, что документ <em>генерируется</em> и что он
+        <em>проверяется</em>.</p>
+    </div>
+
+
+    <h2>Документ и реальность: где они расходятся</h2>
+    <p>Документ собирается из метаданных, а метаданные — это то, что вы <em>объявили</em>, а не то, что код
+      <em>делает</em>. Три расхождения, которые встречаются чаще всего, — все воспроизведены на стенде.</p>
+
+    <h3>Расхождение 1: код ответа и тело</h3>
+    <p>Документ утверждает: «<code>200</code> + <code>Order</code>». Реальность для несуществующего заказа:</p>
+    <div class="codewrap">
+      <p class="cap">Запрос заказа, которого нет</p>
+      <pre><code class="language-bash"># документ обещает 200 + объект Order
+$ curl -s -w ' [%{http_code}]\n' http://127.0.0.1:5086/api/v1/orders/99
+null [200]
+# а вот существующий заказ
+$ curl -s -w ' [%{http_code}]\n' http://127.0.0.1:5086/api/v1/orders/1
+{"id":1,"total":1500,"currency":"RUB","customerId":42,"createdAt":"2026-01-15T00:00:00Z"} [200]</code></pre>
+    </div>
+    <p>Причина в одной строке обработчика: <code>orders.FirstOrDefault(o =&gt; o.Id == id)</code> возвращает
+      <code>null</code> для отсутствующего заказа, minimal API сериализует это как <code>null</code> с кодом
+      <code>200</code>. Ни <code>404</code>, ни <code>nullable</code> в документе нет — значит, клиент,
+      сгенерированный по такому документу, к пустому ответу не готов. Лечится двумя штрихами:</p>
+    <div class="codewrap">
+      <p class="cap">Тот же эндпоинт, но с описанным поведением</p>
+      <pre><code class="language-csharp">app.MapGet("/api/v1/orders/{id:int}", (int id) =&gt;
+        orders.FirstOrDefault(o =&gt; o.Id == id) is { } order
+            ? Results.Ok(order)              // 200 + Order
+            : Results.NotFound())             // 404: заказа нет
+    .WithName("GetOrder")
+    .WithSummary("Заказ по идентификатору")
+    .Produces&lt;Order&gt;(200)
+    .ProducesProblem(404);                    // ← без этой строки 404 не попадёт в документ</code></pre>
+    </div>
+    <p>Проверено на стенде: с этим кодом в документе появляются <code>operationId: GetOrder</code> и
+      <code>responses</code> из <code>200</code> и <code>404</code>, а запрос несуществующего заказа отвечает
+      <code>404</code> — <strong>но с пустым телом</strong>: <code>Results.NotFound()</code> без аргументов не
+      генерирует <code>ProblemDetails</code> (в отличие от <code>Results.Problem</code>, который отдал тело для
+      <code>409</code> ниже). Если клиент ждёт <code>problem+json</code> и на <code>404</code>, нужен
+      <code>Results.Problem(statusCode: 404, title: "Заказа нет")</code>.</p>
+    <p>Правило простое: <strong>каждый код, который обработчик может вернуть, должен быть объявлен</strong>.
+      Документ не выводит коды из тела метода — <code>Results.NotFound()</code> сам по себе в
+      <code>responses</code> не появится.</p>
+
+    <h3>Расхождение 2: <code>decimal</code> превращается в <code>double</code></h3>
+    <p>Убираем из регистрации одну строку — <code>MapType&lt;decimal&gt;</code> — и пересобираем документ:</p>
+    <div class="codewrap">
+      <p class="cap">Фрагмент документа без <code>MapType&lt;decimal&gt;</code> (размер вырос до 6 445 байт)</p>
+      <pre><code class="language-json">{
+  "total": {
+    "maximum": 1000000,
+    "minimum": 0.01,
+    "type": "number",
+    "format": "double"
+  }
+}</code></pre>
+    </div>
+    <p>Сервер по-прежнему работает с <code>decimal</code>, но контракт говорит <code>double</code> — и клиент,
+      сгенерированный по этому контракту, получает поле типа <code>double</code>:</p>
+    <div class="codewrap">
+      <p class="cap">Фрагмент сгенерированного клиента: деньги как <code>double</code></p>
+      <pre><code class="language-csharp">// так выглядит свойство в клиенте, собранном по документу с "format": "double"
+public double Total { get; set; }</code></pre>
+    </div>
+    <p>Для сумм это прямая потеря точности на стороне клиента: <code>0.1 + 0.2</code> перестаёт быть
+      <code>0.3</code>, а сравнение «оплачено ровно столько» ломается на округлении. Одна строка в регистрации
+      генератора — и в документе <code>"format": "decimal"</code>, а в клиенте <code>public decimal Total</code>
+      (проверено: клиент, собранный по документу с <code>decimal</code>, работает с реальным API и печатает
+      <code>total=99.90</code>).</p>
+
+    <h3>Расхождение 3: документ обещает проверки, которых нет</h3>
+    <p>В схеме <code>OrderCreate</code> написано: <code>required: [customerId]</code>,
+      <code>minimum: 0.01</code>, <code>maximum: 1000000</code>. Минимальный API эти правила
+      <strong>не проверяет</strong> — атрибуты данных попали в документ как метаданные, но обработчик их не
+      валидирует:</p>
+    <div class="codewrap">
+      <p class="cap">Два заведомо некорректных запроса приняты</p>
+      <pre><code class="language-bash"># total ниже минимума из документа (0.01) — всё равно 201
+$ curl -s -w ' [%{http_code}]\n' -X POST -H 'Content-Type: application/json' \
+    -d '{"customerId":7,"total":0.005}' http://127.0.0.1:5086/api/v1/orders
+{"id":2,"total":0.005,"currency":"RUB","customerId":7,"createdAt":"2026-11-30T19:26:54.6070649Z"} [201]
+# обязательного customerId нет вовсе — и снова 201, поле стало нулём
+$ curl -s -w ' [%{http_code}]\n' -X POST -H 'Content-Type: application/json' \
+    -d '{"total":10}' http://127.0.0.1:5086/api/v1/orders
+{"id":3,"total":10,"currency":"RUB","customerId":0,"createdAt":"2026-11-30T19:26:54.6225107Z"} [201]</code></pre>
+    </div>
+    <p>Зато объявленный <code>409</code> работает как обещано — потому что это <em>логика</em> обработчика, а не
+      атрибут:</p>
+    <div class="codewrap">
+      <p class="cap">Конфликт: то, что действительно реализовано</p>
+      <pre><code class="language-bash">$ curl -s -w ' [%{http_code}]\n' -X POST -H 'Content-Type: application/json' \
+    -d '{"customerId":7,"total":0.005}' http://127.0.0.1:5086/api/v1/orders
+{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.10","title":"Заказ уже есть","status":409} [409]</code></pre>
+    </div>
+    <div class="box danger">
+      <span class="t">Документ — не проверка входа</span>
+      <p>Отсутствие <code>404</code>, <code>double</code> вместо <code>decimal</code> и неработающие
+        <code>minimum</code>/<code>required</code> — три разных вида «контракт врёт». Первые два лечатся
+        аннотациями, третий — кодом: в минимальном API атрибуты данных <strong>не валидируются
+        автоматически</strong> (в контроллерах с <code>[ApiController]</code> — валидируются). Что и как
+        проверять — глава 31.</p>
+    </div>
+
+
+    <h2>Что в коде превращается в что в документе</h2>
+    <p>Аннотации стоит знать наизусть: это единственный «язык», которым разработчик разговаривает с
+      генератором. Таблица собрана по нашему стенду — каждая строка проверена в <code>swagger.json</code>.</p>
+    <table>
+      <thead><tr><th>В коде</th><th>В документе</th></tr></thead>
+      <tbody>
+        <tr><td><code>.WithName("CreateOrder")</code></td>
+          <td><code>operationId</code> (и имя метода в сгенерированном клиенте)</td></tr>
+        <tr><td><code>.WithSummary(...)</code> / <code>.WithDescription(...)</code></td>
+          <td><code>summary</code> / <code>description</code></td></tr>
+        <tr><td><code>.Accepts&lt;OrderCreate&gt;("application/json")</code></td>
+          <td><code>requestBody.content["application/json"].schema</code></td></tr>
+        <tr><td><code>.Produces&lt;Order&gt;(201)</code></td>
+          <td><code>responses["201"].content["application/json"].schema</code></td></tr>
+        <tr><td><code>.ProducesProblem(409)</code></td>
+          <td><code>responses["409"]</code> с типом <code>application/problem+json</code></td></tr>
+        <tr><td><code>.Produces(204)</code></td><td><code>responses["204"]</code> без тела</td></tr>
+        <tr><td><code>{id:int}</code> в шаблоне маршрута</td>
+          <td><code>parameters</code>: <code>in: path</code>, <code>required: true</code>,
+            <code>type: integer</code></td></tr>
+        <tr><td><code>(int page = 1, int size = 20)</code></td>
+          <td><code>parameters</code>: <code>in: query</code>, <code>default: 1</code> / <code>default: 20</code>,
+            поле <code>required</code> отсутствует — параметр необязательный</td></tr>
+        <tr><td><code>[Required]</code> на свойстве DTO</td>
+          <td>имя свойства в <code>required</code> схемы</td></tr>
+        <tr><td><code>[Range(0.01, 1_000_000)]</code></td><td><code>minimum</code> / <code>maximum</code></td></tr>
+        <tr><td><code>string?</code>, <code>int?</code></td><td><code>nullable: true</code></td></tr>
+        <tr><td><code>record Order(...)</code></td>
+          <td><code>components.schemas.Order</code> + <code>additionalProperties: false</code></td></tr>
+        <tr><td><code>c.MapType&lt;decimal&gt;(...)</code></td>
+          <td><code>format: decimal</code> вместо <code>double</code></td></tr>
+        <tr><td><code>c.AddSecurityDefinition("Bearer", ...)</code></td>
+          <td><code>components.securitySchemes.Bearer</code></td></tr>
+        <tr><td><code>c.OperationFilter&lt;T&gt;()</code></td>
+          <td>любая правка готовой операции: <code>deprecated</code>, примеры, общие заголовки</td></tr>
+      </tbody>
+    </table>
+    <p>Из этого списка чаще всего забывают про <code>.Produces*</code>: в минимальном API нет аналога
+      <code>[ProducesResponseType]</code> «на автомате» — если ответ не объявлен, в документе останется только
+      автоматический <code>200</code> (так и получился «голый» эндпоинт выше). А значения по умолчанию, наоборот,
+      попадают в документ сами: <code>default: 1</code> и <code>default: 20</code> выведены из сигнатуры
+      <code>(int page = 1, int size = 20)</code>.</p>
+
+    <h3>Устаревание операции: <code>deprecated</code> руками</h3>
+    <p>Прежде чем убирать операцию из API, её положено помечать устаревшей. Логичное на вид решение —
+      положить в метаданные эндпоинта <code>ObsoleteAttribute</code> — <strong>не работает</strong>:</p>
+    <div class="codewrap">
+      <p class="cap">Проверка: пометили DELETE как устаревший через метаданные</p>
+      <pre><code class="language-csharp">app.MapDelete("/api/v1/orders/{id:int}", (int id) =&gt;
+        orders.RemoveAll(o =&gt; o.Id == id) &gt; 0 ? Results.NoContent() : Results.NotFound())
+    .WithMetadata(new ObsoleteAttribute("удалим в v2"))   // ← в документ это не попадёт
+    .WithName("DeleteOrder")
+    .Produces(204)
+    .ProducesProblem(404);</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">В документе операции <code>DELETE</code> поля <code>deprecated</code> нет</p>
+      <pre><code class="language-json">{
+  "tags": ["Api"],
+  "operationId": "DeleteOrder",
+  "parameters": [
+    { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int32" } }
+  ],
+  "responses": {
+    "204": { "description": "No Content" },
+    "404": {
+      "description": "Not Found",
+      "content": {
+        "application/problem+json": { "schema": { "$ref": "#/components/schemas/ProblemDetails" } }
+      }
+    }
+  }
+}</code></pre>
+    </div>
+    <p>В документе поля не появилось: <code>Swashbuckle</code> не читает <code>ObsoleteAttribute</code> из
+      метаданных минимального API. Работающий способ — свой маркер и свой фильтр:</p>
+    <div class="codewrap">
+      <p class="cap">Свой маркер и <code>IOperationFilter</code>, который выставляет <code>deprecated</code></p>
+      <pre><code class="language-csharp">// маркер: сам по себе ничего не делает, его читает фильтр ниже
+public sealed class DeprecatedAttribute(string reason) : Attribute
+{
+    public string Reason { get; } = reason;
+}
+
+// фильтр вызывается для каждой операции при построении документа
+public sealed class DeprecatedFilter : IOperationFilter
+{
+    public void Apply(OpenApiOperation operation, OperationFilterContext context)
+    {
+        // ищем маркер в метаданных конкретного эндпоинта
+        operation.Deprecated = context.ApiDescription.ActionDescriptor.EndpointMetadata
+            .OfType&lt;DeprecatedAttribute&gt;().Any();
+    }
+}
+
+// регистрация фильтра — там же, где остальные настройки генератора
+builder.Services.AddSwaggerGen(c =&gt;
+{
+    c.SwaggerDoc("v1", new OpenApiInfo { Title = "Orders API", Version = "v1" });
+    c.MapType&lt;decimal&gt;(() =&gt; new OpenApiSchema { Type = "number", Format = "decimal" });
+    // свой фильтр: помечает операцию deprecated по маркеру в метаданных эндпоинта
+    c.OperationFilter&lt;DeprecatedFilter&gt;();
+    // схема авторизации: попадёт в components.securitySchemes
+    c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    {
+        Type = SecuritySchemeType.Http,
+        Scheme = "bearer",
+        BearerFormat = "JWT"
+    });
+});</code></pre>
+
+    <h2>Проверка совместимости в CI</h2>
+    <p>Какие изменения ломают клиентов, а какие нет, мы разобрали в главе 29. Задача этой главы —
+      <strong>передать проверку роботу</strong>, чтобы она не зависела от внимательности ревьюера.</p>
+    <p>Сценарий: выходит версия 2. Поле <code>currency</code> переименовали в <code>currencyCode</code> (так
+      честнее — там код ISO 4217, а не название), а операцию <code>DELETE</code> убрали. Документ новой версии
+      занимает <strong>5 684 байта</strong> вместо 6 419 — он «меньше», и это первый признак, что что-то
+      потеряли.</p>
+    <div class="codewrap">
+      <p class="cap">Сравниваем два документа утилитой oasdiff 1.41.0</p>
+      <pre><code class="language-bash"># «старый» документ — тот, что закоммичен; «новый» — только что сгенерированный из кода
+$ ./oasdiff breaking old/swagger.json new/swagger.json --fail-on ERR
+1 changes: 1 error, 0 warning, 0 info
+error   [api-removed-without-deprecation] at old/swagger.json
+        in API DELETE /api/v1/orders/{id}
+                API removed without deprecation
+
+$ echo $?
+1</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Без <code>--fail-on</code> шаг CI останется зелёным</span>
+      <p>Проверено на той же паре документов: <code>oasdiff breaking</code> без флага печатает ошибку и
+        возвращает <strong><code>0</code></strong>; с <code>--fail-on ERR</code> — <strong><code>1</code></strong>;
+        на одинаковых документах — <code>0</code>. Это классическая ловушка: шаг «выполнился успешно», а
+        сообщение об ошибке никто не читает. В пайплайне нужен именно <code>--fail-on ERR</code> (или
+        <code>WARN</code>, если хотите падать и на предупреждениях).</p>
+    </div>
+    <p>Полный список изменений показывает <code>changelog</code> — здесь 7 позиций, из них одна ошибка и шесть
+      информационных:</p>
+    <div class="codewrap">
+      <p class="cap">oasdiff changelog: что именно изменилось</p>
+      <pre><code class="language-text">7 changes: 1 error, 0 warning, 6 info
+error   [api-removed-without-deprecation] at old/swagger.json
+        in API DELETE /api/v1/orders/{id}
+                API removed without deprecation
+
+info    [response-optional-property-removed] at old/swagger.json
+        in API GET /api/v1/orders
+                removed the optional property `items/items/currency` from the response with the `200` status
+info    [response-optional-property-added] at new/swagger.json
+        in API GET /api/v1/orders
+                added the optional property `items/items/currencyCode` to the response with the `200` status</code></pre>
+    </div>
+    <p>Обратите внимание на вторую пару строк: <strong>переименование необязательного поля инструмент считает
+      совместимым</strong> — формально он прав, для JSON-клиента «лишнее поле в ответе» и «отсутствующее
+      необязательное поле» допустимы. Но для строго типизированного клиента это удаление свойства, и мы это
+      увидим буквально в следующем разделе. Вывод: гейт ловит грубые поломки, а тонкие — только ревью
+      документа.</p>
+
+    </div>
+    <p>После этого в операции появляется <code>"deprecated": true</code>, а документ вырастает с 6 419 до
+      <strong>6 447 байт</strong>. Зачем это нужно — видно в следующем разделе: метка «устарело» меняет
+      вердикт проверки совместимости.</p>
+
+
+    <p>Теперь тот же <code>DELETE</code>, но помеченный <code>deprecated</code> (как в предыдущем разделе):</p>
+    <div class="codewrap">
+      <p class="cap">Удаление устаревшей операции гейт пропускает</p>
+      <pre><code class="language-bash">$ ./oasdiff breaking old-deprecated/swagger.json new/swagger.json --fail-on ERR
+No breaking changes to report, but the specs are different.
+Run 'oasdiff diff' to see structural differences.
+$ echo $?
+0</code></pre>
+    </div>
+    <p>В <code>changelog</code> для этой пары уже <code>7 changes: 0 error, 0 warning, 7 info</code>. Смысл
+      метки <code>deprecated</code> именно в этом: клиенты получили релиз с предупреждением, успели
+      переехать — и удаление перестало быть ломающим. Порядок «сначала <code>deprecated</code>, через релиз
+      удаление» — это и есть управление контрактом, а не бюрократия.</p>
+    <table>
+      <thead><tr><th>Изменение в документе</th><th>Вердикт <code>oasdiff</code></th><th>Что чувствует клиент</th></tr></thead>
+      <tbody>
+        <tr><td>Операция удалена</td><td><code>error</code></td><td>Метод исчез — код не компилируется</td></tr>
+        <tr><td>То же, но операция была <code>deprecated</code></td><td>ничего (<code>info</code>)</td>
+          <td>Ничего, если клиент успел переехать</td></tr>
+        <tr><td>Необязательное поле ответа переименовано</td><td><code>info</code> (совместимо)</td>
+          <td>Свойство исчезло — код не компилируется</td></tr>
+      </tbody>
+    </table>
+    <p>Минимальный шаг пайплайна: поднять сервис, забрать из него документ, сравнить с закоммиченным и, если
+      проверка прошла, обновить закоммиченный файл — в том же pull request.</p>
+    <div class="codewrap">
+      <p class="cap">.github/workflows/ci.yml — шаг проверки контракта</p>
+      <pre><code class="language-yaml">- name: OpenAPI contract check
+  run: |
+    # 1. поднимаем сервис: документ всегда генерируется из текущего кода
+    ASPNETCORE_URLS=http://127.0.0.1:5086 dotnet run --project src/OrdersApi &amp;
+    # 2. ждём готовности и забираем документ (не дольше 30 секунд)
+    for i in $(seq 1 30); do
+      curl -sf http://127.0.0.1:5086/swagger/v1/swagger.json -o /tmp/new.json &amp;&amp; break
+      sleep 1
+    done
+    # 3. сравниваем с контрактом, который лежит в репозитории
+    ./tools/oasdiff breaking docs/openapi/swagger.json /tmp/new.json --fail-on ERR
+    # 4. проверка прошла — фиксируем новый документ в том же PR
+    cp /tmp/new.json docs/openapi/swagger.json</code></pre>
+    </div>
+    <div class="box tip">
+      <span class="t">Документ живёт в репозитории</span>
+      <p>Файл <code>docs/openapi/swagger.json</code> коммитится вместе с кодом. Тогда любое изменение API
+        видно в diff pull request как изменение контракта — и ревьюер обсуждает не «кажется, тут поменялся
+        ответ», а конкретные строки. Этот же файл отдают партнёрам и из него генерируют клиентов.</p>
+    </div>
+
+
+    <h2>Клиент из документа</h2>
+    <p>Вторая роль документа — вход для генерации. Берём NSwag (он же умеет генерировать и серверный код) и
+      одну команду:</p>
+    <div class="codewrap">
+      <p class="cap">Генерация C#-клиента по скачанному документу</p>
+      <pre><code class="language-bash"># openapi2csclient: документ → классы и методы
+$ nswag openapi2csclient /input:swagger.json /classname:OrdersClient /namespace:OrdersApi \
+    /output:gen1/OrdersClient.cs
+$ wc -l gen1/OrdersClient.cs
+727 gen1/OrdersClient.cs</code></pre>
+    </div>
+    <p>727 строк на четыре операции. Что внутри:</p>
+    <ul>
+      <li><strong>один класс на схему</strong> — <code>Order</code>, <code>OrderCreate</code>,
+        <code>OrderPage</code>; атрибуты <code>[JsonProperty("currency")]</code> жёстко привязывают свойство к
+        имени в JSON, так что переименование в C# ничего не сломает, а переименование в контракте — сломает;</li>
+      <li><strong>по два метода на операцию</strong> — без токена отмены и с <code>CancellationToken</code>:
+        <code>CreateOrderAsync(OrderCreate body)</code>, <code>ListOrdersAsync(int? page, int? size)</code>,
+        <code>OrdersAsync(int id)</code>, <code>DeleteOrderAsync(int id)</code>;</li>
+      <li><strong>правила из документа в виде атрибутов</strong> — <code>minimum</code>/<code>maximum</code>
+        из схемы стали <code>[Range]</code>, то есть клиент может проверить данные до отправки.</li>
+    </ul>
+    <div class="codewrap">
+      <p class="cap">Фрагмент сгенерированного класса <code>Order</code></p>
+      <pre><code class="language-csharp">public partial class Order
+{
+    [Newtonsoft.Json.JsonProperty("id", Required = Newtonsoft.Json.Required.DisallowNull,
+        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public int Id { get; set; }
+
+    [Newtonsoft.Json.JsonProperty("total", Required = Newtonsoft.Json.Required.DisallowNull,
+        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public decimal Total { get; set; }            // "format": "decimal" → decimal, а не double
+
+    [Newtonsoft.Json.JsonProperty("currency", Required = Newtonsoft.Json.Required.Default,
+        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public string Currency { get; set; }          // "nullable": true → string без NRT-аннотаций
+
+    [Newtonsoft.Json.JsonProperty("createdAt", Required = Newtonsoft.Json.Required.DisallowNull,
+        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public System.DateTimeOffset CreatedAt { get; set; }   // "format": "date-time" → DateTimeOffset
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Тело запроса: границы из контракта превратились в <code>[Range]</code></p>
+      <pre><code class="language-csharp">[Newtonsoft.Json.JsonProperty("total", Required = Newtonsoft.Json.Required.DisallowNull,
+    NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+[System.ComponentModel.DataAnnotations.Range(typeof(decimal), "0.01", "1000000")]
+public decimal Total { get; set; }</code></pre>
+    </div>
+    <p>Теперь код, который этим клиентом пользуется. Ни одного URL, ни одного имени поля:</p>
+    <div class="codewrap">
+      <p class="cap">Потребитель клиента (Program.cs консольного приложения)</p>
+      <pre><code class="language-csharp">using OrdersApi;
+
+// клиент, сгенерированный из документа: ни одного URL и JSON-поля руками
+var http = new HttpClient();
+var client = new OrdersClient("http://127.0.0.1:5086", http);
+
+// создаём заказ: тело — сгенерированный класс OrderCreate из схемы документа
+var order = await client.CreateOrderAsync(new OrderCreate { CustomerId = 7, Total = 99.90m });
+// читаем поле ответа: в документе v1 оно называлось currency
+Console.WriteLine($"created id={order.Id} total={order.Total} currency={order.Currency}");
+// удаляем заказ: метод появился в клиенте из операции DELETE
+await client.DeleteOrderAsync(order.Id);
+Console.WriteLine($"deleted id={order.Id}");</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Запуск против живого стенда</p>
+      <pre><code class="language-text">created id=2 total=99.90 currency=RUB
+deleted id=2</code></pre>
+    </div>
+    <p>Обратите внимание на <code>total=99.90</code>: деньги прошли через JSON без потерь именно потому, что в
+      документе стоит <code>format: decimal</code>. Без <code>MapType&lt;decimal&gt;</code> в клиенте было бы
+      <code>double</code> — со всеми последствиями двоичной плавающей точки для сумм и их сравнения.</p>
+
+
+    <h3>Тот же генератор по документу v2</h3>
+    <p>Прогоняем ту же команду по новому документу:</p>
+    <div class="codewrap">
+      <p class="cap">Клиент по контракту v2 — заметно короче</p>
+      <pre><code class="language-bash">$ nswag openapi2csclient /input:swagger-v2.json /classname:OrdersClient /namespace:OrdersApi \
+    /output:gen2/OrdersClient.cs
+$ wc -l gen1/OrdersClient.cs gen2/OrdersClient.cs
+ 727 gen1/OrdersClient.cs
+ 641 gen2/OrdersClient.cs</code></pre>
+    </div>
+    <p>Вот <em>весь</em> diff, который относится к делу: 86 строк метода исчезли вместе с операцией, и одна
+      пара строк изменилась вместе с переименованием поля.</p>
+    <div class="codewrap">
+      <p class="cap">diff gen1/OrdersClient.cs gen2/OrdersClient.cs (сокращённо: первый блок — 86 строк)</p>
+      <pre><code class="language-text">296,381d295
+&lt;         /// &lt;returns&gt;No Content&lt;/returns&gt;
+&lt;         /// &lt;exception cref="ApiException"&gt;A server side error occurred.&lt;/exception&gt;
+&lt;         public virtual System.Threading.Tasks.Task DeleteOrderAsync(int id)
+&lt;         ...
+&lt;         public virtual async System.Threading.Tasks.Task DeleteOrderAsync(int id,
+&lt;             System.Threading.CancellationToken cancellationToken)
+606,607c520,521
+&lt;         [Newtonsoft.Json.JsonProperty("currency", Required = Newtonsoft.Json.Required.Default,
+&lt;             NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+&lt;         public string Currency { get; set; }
+---
+&gt;         [Newtonsoft.Json.JsonProperty("currencyCode", Required = Newtonsoft.Json.Required.Default,
+&gt;             NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+&gt;         public string CurrencyCode { get; set; }</code></pre>
+    </div>
+    <p>Переименование затронуло <strong>две</strong> строки, а не одну: и имя JSON-свойства в атрибуте, и имя
+      C#-свойства. Генератор делает это сам — человеку тут делать нечего, а значит, и ошибиться негде.</p>
+    <p>Теперь пересоберём потребителя с новым клиентом:</p>
+    <div class="codewrap">
+      <p class="cap">Сборка потребителя с клиентом v2</p>
+      <pre><code class="language-bash">$ dotnet build -p:GenerateFullPaths=false        # ключ печатает короткие пути к файлам
+Program.cs(10,79): error CS1061: 'Order' does not contain a definition for 'Currency' and no accessible
+extension method 'Currency' accepting a first argument of type 'Order' could be found (are you missing a
+using directive or an assembly reference?)
+Program.cs(12,14): error CS1061: 'OrdersClient' does not contain a definition for 'DeleteOrderAsync' and no
+accessible extension method 'DeleteOrderAsync' accepting a first argument of type 'OrdersClient' could be
+found (are you missing a using directive or an assembly reference?)</code></pre>
+    </div>
+    <p>Обе ошибки — про контракт, а не про сеть и не про JSON: свойства <code>Currency</code> больше нет (оно
+      теперь <code>CurrencyCode</code>), метода <code>DeleteOrderAsync</code> больше нет. <strong>Несовместимое
+      изменение контракта превратилось в ошибку компиляции</strong> — это лучший вид поломки, который бывает:
+      он случается на сборке, а не у пользователя.</p>
+    <div class="box gold">
+      <span class="t">Зачем генерировать клиента в CI потребителя</span>
+      <p>Пока клиент обновляют «когда что-то сломалось в рантайме», ошибка всплывает в проде. Если
+        генерация и сборка клиента стоят в CI, тот же <code>CS1061</code> появляется в pull request сразу
+        после того, как сервис выпустил новый контракт. Побочный эффект приятный: клиент сжимается с 727 до
+        641 строки — поддерживать меньше кода.</p>
+    </div>
+    <p>И запомните противоречие из предыдущего раздела: <code>oasdiff</code> назвал это переименование
+      совместимым (<code>info</code>), а сборка потребителя упала. Автоматическая проверка не отменяет
+      ревью — она лишь снимает с ревьюера рутину.</p>
+
+
+    <h2>Ревью контракта: что смотреть в диффе</h2>
+    <p>Дифф документа в pull request — это место, где ловятся вещи, которых не видит ни компилятор, ни
+      <code>oasdiff</code>. Ниже список, с которого стоит начинать ревью любого изменения API.</p>
+    <ul>
+      <li><strong>Коды ответов.</strong> У каждой ветки «нельзя» — свой код и тело ошибки. Если обработчик
+        может вернуть <code>404</code>, <code>409</code> или <code>422</code>, это должно быть в
+        <code>responses</code>.</li>
+      <li><strong>Имена полей.</strong> <code>currency</code> — это что, код или название? <code>currencyCode</code>
+        отвечает на вопрос без чтения кода. Время — в UTC с суффиксом <code>Z</code>, деньги — число с
+        <code>format: decimal</code>, а не строка.</li>
+      <li><strong>Обязательность.</strong> Новое поле в ответе — только необязательное. Расширять
+        <code>required</code> в запросе можно лишь в мажорной версии, иначе старый клиент начнёт получать
+        <code>400</code>.</li>
+      <li><strong>Единицы измерения.</strong> <code>total</code> в рублях, копейках или центах? Если это не
+        очевидно из имени, клиент ошибётся на множителе 100.</li>
+      <li><strong>Пагинация и фильтры.</strong> Формат страницы (<code>items</code>/<code>total</code> или
+        курсор) — часть контракта: поменять его значит сломать всех.</li>
+      <li><strong>Идемпотентность.</strong> Если <code>POST</code> можно повторить, заголовок
+        <code>Idempotency-Key</code> — тоже контракт (глава 32).</li>
+      <li><strong>Устаревание.</strong> Сначала <code>deprecated</code> и предупреждение в описании, через
+        релиз — удаление. Порядок проверяется тем же <code>oasdiff</code>.</li>
+    </ul>
+    <div class="box gold">
+      <span class="t">★ Чек-лист: контракт готов к публикации</span>
+      <ul>
+        <li>Документ генерируется из кода, а не пишется руками; файл лежит в репозитории.</li>
+        <li>У каждой операции есть <code>operationId</code>, <code>summary</code> и все возможные коды ответов.</li>
+        <li>Тела ошибок — <code>application/problem+json</code>, а не строка и не HTML.</li>
+        <li>Деньги — <code>decimal</code>, даты — <code>date-time</code> в UTC, идентификаторы не «превращаются»
+          в числа там, где могут быть строками.</li>
+        <li>Правила валидации из DTO попали в схему и <em>реально проверяются</em> в коде.</li>
+        <li>В CI есть шаг сравнения с закоммиченным документом (<code>--fail-on ERR</code>), а у клиентов —
+          генерация и сборка.</li>
+        <li>Устаревшие операции помечены <code>deprecated</code> до удаления.</li>
+        <li>Документ и UI закрыты в проде, если API не публичный.</li>
+      </ul>
+    </div>
+
+    <h2>Документ, прод и безопасность</h2>
+    <p>Документ — это точная карта вашего API, включая всё, что вы не хотели бы афишировать. Открытый
+      <code>/swagger</code> в проде — подарок тому, кто ищет входные точки: там видно и внутренние эндпоинты,
+      и параметры, и модели. Типовое решение — включать документ и UI только в тех окружениях, где он нужен:</p>
+    <div class="codewrap">
+      <p class="cap">Документ и UI — по окружению (в стенде выше <code>UseSwagger()</code> вызван безусловно)</p>
+      <pre><code class="language-csharp">// документ и UI — только в разработке: в проде это карта для атакующего
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI();
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Проверка: одно и то же приложение в двух окружениях</p>
+      <pre><code class="language-bash"># ASPNETCORE_ENVIRONMENT=Production — документа нет, API работает
+$ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5086/swagger/v1/swagger.json
+404
+$ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5086/api/v1/orders
+200
+# ASPNETCORE_ENVIRONMENT=Development — документ на месте
+$ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5086/swagger/v1/swagger.json
+200</code></pre>
+    </div>
+    <p>Вторая часть — схема авторизации. <code>AddSecurityDefinition</code> кладёт описание в
+      <code>components.securitySchemes</code>:</p>
+    <div class="codewrap">
+      <p class="cap">components.securitySchemes — реальный фрагмент документа</p>
+      <pre><code class="language-json">{
+  "Bearer": {
+    "type": "http",
+    "scheme": "bearer",
+    "bearerFormat": "JWT"
+  }
+}</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Схема описана — но не требуется</span>
+      <p>Проверено в том же документе: <code>securitySchemes</code> содержит <code>Bearer</code>, при этом ни у
+        одной операции нет блока <code>security</code>, а на верхнем уровне его нет вообще. То есть документ
+        говорит «такой способ авторизации бывает», но не говорит «эти операции без него недоступны». Чтобы
+        операции помечались как защищённые, нужен <code>AddSecurityRequirement(...)</code> (или
+        <code>OperationFilter</code>): иначе сгенерированный клиент не будет знать, что токен надо
+        прикладывать. Сама аутентификация и авторизация — главы 35 и 36, типовые ошибки — глава 37.</p>
+    </div>
+
+
+    <h2>Чего документ не делает</h2>
+    <p>Короткий список разочарований, чтобы не было ложных ожиданий — каждый пункт мы видели своими глазами
+      на этом же стенде:</p>
+    <ul>
+      <li><strong>Не проверяет вход.</strong> Запрос без обязательного <code>customerId</code> и с
+        <code>total = 0.005</code> вернул <code>201</code>: <code>minimum</code> и <code>required</code> в
+        документе — обещание, а не проверка. Валидация — глава 31.</li>
+      <li><strong>Не гарантирует поведение.</strong> Документ обещал «200 + <code>Order</code>», сервер отдал
+        <code>null</code> с кодом <code>200</code>. Контракт описывает форму, а не смысл.</li>
+      <li><strong>Не заменяет тесты.</strong> Совместимые по схеме ответы могут быть семантически другими:
+        <code>total</code> теперь в копейках — типы те же, клиент сломан.</li>
+      <li><strong>Не описывает побочные эффекты.</strong> Что уходит в брокер, какие письма отправляются,
+        сколько живёт <code>Idempotency-Key</code> — ничего этого в OpenAPI нет.</li>
+    </ul>
+    <p>Итог одной фразой: <strong>документ — это контракт, но соблюдает контракт код</strong>. Генерация
+      гарантирует, что документ не отстал от кода; проверка в CI — что он не сломал клиентов; ревью — что он
+      не врёт по смыслу.</p>
+
+    <div class="box note">
+      <span class="t">Что сказать на интервью</span>
+      <p>«Документ OpenAPI у меня генерируется из кода — Swashbuckle, а в .NET 9 встроенный генератор,
+        <code>AddOpenApi</code>/<code>MapOpenApi</code>. Поэтому он не расходится с реализацией: я лишь
+        аннотирую эндпоинты — <code>WithName</code> даёт <code>operationId</code>,
+        <code>Produces</code>/<code>ProducesProblem</code> — коды ответов и <code>problem+json</code>,
+        <code>Accepts</code> — тело запроса; <code>decimal</code> прокидываю через <code>MapType</code>, иначе
+        в контракте окажется <code>double</code>. Документ коммитится в репозиторий, и в CI есть шаг
+        <code>oasdiff breaking --fail-on ERR</code>: несовместимое изменение ломает сборку, а не клиента.
+        Клиентов генерирую из того же документа (NSwag), так что переименование поля превращается в ошибку
+        компиляции у потребителя. Устаревшие операции помечаю <code>deprecated</code> и удаляю через релиз —
+        без метки <code>oasdiff</code> считает удаление ошибкой. При этом помню: документ описывает форму, но
+        не проверяет вход, и переименование необязательного поля авто-дифф считает совместимым, хотя клиент
+        ломается, — поэтому ревью диффа контракта обязательно».</p>
+    </div>
+
+    <div class="pager">
+      <a href="ch29-grpc-rest-brokers.html">← <span class="sp">Глава 29. REST, gRPC и брокеры сообщений: что когда выбирать</span></a>
+      <a href="ch31-validation.html"><span class="sp">Глава 31. Валидация входных данных в ASP.NET Core</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
+
