@@ -526,6 +526,24 @@ Foreign-key constraints:
       FK — если каскад не нужен, это указывают явно).</p>
 
     <h2>Что внутри миграции</h2>
+    <div class="box note">
+      <span class="t">Что из кода в этой главе нужно запоминать, а что — только читать</span>
+      <p>Ниже встречаются три вида кода, и требования к ним разные.</p>
+      <ul>
+        <li><strong>Ваш код</strong> — запросы LINQ, конфигурация модели, тело миграции, когда вы правите его руками:
+          приёмы из первой половины главы, команды <code>dotnet ef</code>, порядок операций в <code>Up</code> и
+          <code>Down</code>. Это пишут руками, это надо уметь.</li>
+        <li><strong>Код, который сгенерировал EF</strong> — <code>Up</code>/<code>Down</code> миграции, её
+          <code>.Designer.cs</code>, snapshot, классы после <code>dbcontext scaffold</code>. Заучивать не нужно: это
+          производное от модели или от схемы базы. Но <em>читать</em> обязательно — именно там видно, что миграция
+          сделает с данными (см. <a href="#typechange">раздел про смену типа</a>).</li>
+        <li><strong>Вывод инструментов и сгенерированный SQL</strong> — <code>ToQueryString()</code>,
+          <code>migrations script</code>, <code>\d</code>, <code>information_schema</code>. Тоже не для
+          запоминания: это единственный честный источник того, что реально уйдёт в базу.</li>
+      </ul>
+      <p>Короткое правило: <strong>знать</strong> — команды, порядок шагов и то, какие операции опасны;
+        <strong>уметь прочитать</strong> — всё, что напечатал инструмент.</p>
+    </div>
     <p>Команда <code>migrations add</code> создаёт три файла: саму миграцию (<code>Up</code>/<code>Down</code>),
       её <code>.Designer.cs</code> (снимок модели на момент миграции) и <code>AppDbModelSnapshot.cs</code> — снимок
       <em>текущей</em> модели. Именно по нему EF вычисляет разницу для следующей миграции, поэтому snapshot
@@ -561,6 +579,7 @@ protected override void Down(MigrationBuilder migrationBuilder)
     // затем таблицу, на которую он ссылался
     migrationBuilder.DropTable(name: "Customers");
 }</code></pre>
+      <p class="cap">Это сгенерировано EF из модели: запоминать не нужно — нужно уметь прочитать, что уйдёт в базу</p>
     </div>
     <p><code>Up</code>/<code>Down</code> — обычный C# с <code>MigrationBuilder</code>: можно добавить свои
       <code>migrationBuilder.Sql("...")</code>, но нельзя «подправить уже применённую» миграцию. Если миграция
@@ -617,11 +636,347 @@ Reverting migration '20261126183636_AddSku'.
 Done.
 # снова 4 колонки: Id, CustomerId, Total, CreatedAt
 $ psql -c '...'</code></pre>
+      <p class="cap">Миграция тоже сгенерирована; руками в ней правят ровно две вещи — приведение типов и перенос
+        данных</p>
     </div>
     <p>Откат сработал, потому что <code>Down</code> существует и написан вручную. <strong>Данные при этом
       теряются</strong>: <code>DropColumn</code> удаляет значения, а не «прячет» их. Для опасных изменений
       (переименование, сужение типа) в миграции пишут перенос данных явно и проверяют на копии прод-базы.</p>
+    <p>Смена типа колонки на базе, где уже есть данные, — отдельный разговор: что сгенерирует EF, где значения
+      теряются молча и как это проверить до прода, — в разделе
+      <a href="#typechange">«Смена типа колонки на живой базе»</a> ниже.</p>
 
+    <h2 id="typechange">Смена типа колонки на живой базе</h2>
+    <p>Самый частый вопрос по миграциям звучит так: «в базе уже есть данные, нужно поменять тип колонки —
+      <code>date</code> на <code>timestamp</code>; как не потерять строки?» Короткий ответ: EF генерирует
+      <code>ALTER COLUMN ... TYPE</code>, а не <code>DROP</code>+<code>ADD</code>, поэтому данные остаются — ровно в тех
+      случаях, когда PostgreSQL умеет привести тип сам. Где не умеет, миграция падает с ошибкой, и приведение
+      дописывают руками. А в двух случаях значения теряются <em>молча</em> — и то, и другое видно только в
+      сгенерированной миграции, поэтому её читают глазами до запуска.</p>
+    <table>
+      <thead><tr><th>Что меняем</th><th>Что сгенерирует EF</th><th>Что станет с данными</th></tr></thead>
+      <tbody>
+        <tr><td><code>date</code> → <code>timestamp</code> (тип шире)</td><td><code>AlterColumn</code></td>
+          <td>целы: дата станет полуночью</td></tr>
+        <tr><td><code>timestamp</code> → <code>date</code> (тип уже)</td><td><code>AlterColumn</code></td>
+          <td>время отбрасывается молча</td></tr>
+        <tr><td><code>text</code> → <code>integer</code></td><td><code>AlterColumn</code> без <code>USING</code></td>
+          <td>миграция падает с <code>42804</code></td></tr>
+        <tr><td>переименование + смена типа</td><td><code>DropColumn</code> + <code>AddColumn</code></td>
+          <td>теряются: новая колонка получает значение по умолчанию</td></tr>
+      </tbody>
+    </table>
+    <p>Случай «шире» — безопасный. В модели было <code>public DateOnly CreatedOn</code>, стало
+      <code>public DateTime CreatedOn</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Up миграции ToTimestamp: один AlterColumn — колонка не удаляется и не создаётся заново
+protected override void Up(MigrationBuilder migrationBuilder)
+{
+    // новый CLR-тип DateTime и новый тип колонки
+    migrationBuilder.AlterColumn&lt;DateTime&gt;(
+        // колонка, которую меняем
+        name: "CreatedOn",
+        // таблица, в которой она лежит
+        table: "Orders",
+        // тип, который должен стать в базе
+        type: "timestamp with time zone",
+        // not null сохраняется: значение есть у всех строк
+        nullable: false,
+        // старый CLR-тип: по нему EF понимает, что это изменение, а не новая колонка
+        oldClrType: typeof(DateOnly),
+        // старый тип колонки в базе
+        oldType: "date");
+}</code></pre>
+      <pre><code class="language-text">An operation was scaffolded that may result in the loss of data. Please review the migration for accuracy.</code></pre>
+      <p class="cap">Предупреждение появляется при смене типа: это повод прочитать миграцию, а не ошибка сборки</p>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- SQL этой миграции: dotnet ef migrations script Initial ToTimestamp
+ALTER TABLE "Orders" ALTER COLUMN "CreatedOn" TYPE timestamp with time zone;</code></pre>
+      <p class="cap">Одна команда и никакого <code>USING</code>: <code>date</code> к <code>timestamp</code>
+        PostgreSQL приводит сам</p>
+      <pre><code class="language-text"> Id | Total  | CreatedOn
+----+--------+------------
+  1 | 100.50 | 2026-01-15
+  2 | 200.00 | 2026-02-28</code></pre>
+      <p class="cap">до миграции: живая таблица с двумя заказами</p>
+      <pre><code class="language-text"> Id | Total  |     CreatedOn
+----+--------+------------------------
+  1 | 100.50 | 2026-01-15 00:00:00+00
+  2 | 200.00 | 2026-02-28 00:00:00+00</code></pre>
+      <p class="cap">после: те же строки и те же даты; время 00:00:00 — начало дня, а не потеря</p>
+    </div>
+    <p>Обратное направление — уже опасно. В таблицу заранее добавили строку со временем, а модель вернули к
+      <code>DateOnly</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Up миграции BackToDate: тот же AlterColumn, но тип уже — date
+protected override void Up(MigrationBuilder migrationBuilder)
+{
+    // новый тип колонки
+    migrationBuilder.AlterColumn&lt;DateOnly&gt;(
+        // та же колонка
+        name: "CreatedOn",
+        // та же таблица
+        table: "Orders",
+        // тип, который должен стать: сутки без времени
+        type: "date",
+        // not null сохраняется
+        nullable: false,
+        // старый CLR-тип
+        oldClrType: typeof(DateTime),
+        // старый тип колонки
+        oldType: "timestamp with time zone");
+}</code></pre>
+      <pre><code class="language-sql">-- SQL: приведение делает PostgreSQL, но по правилам усечения
+ALTER TABLE "Orders" ALTER COLUMN "CreatedOn" TYPE date;</code></pre>
+      <pre><code class="language-text"> Id |         CreatedOn
+----+------------------------
+  3 | 2026-03-10 12:34:56+00</code></pre>
+      <p class="cap">до миграции: у строки есть время</p>
+      <pre><code class="language-text"> Id | CreatedOn
+----+------------
+  3 | 2026-03-10</code></pre>
+      <p class="cap">после: 12:34:56 исчезло — без ошибок и без предупреждений в рантайме</p>
+    </div>
+    <p>Это и есть потеря, которую никто не заметит: не падение, а другой ответ на следующий день. Поэтому сужение
+      типа делают по плану — сначала считают, сколько строк пострадает:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- предпроверка на таблице в 300 000 строк: у скольких есть время
+SELECT count(*) AS lose_time FROM big WHERE d2 &lt;&gt; date_trunc('day', d2);</code></pre>
+      <pre><code class="language-text"> lose_time
+-----------
+     50000
+(1 row)</code></pre>
+      <p class="cap">50 000 из 300 000: если число не ноль, сужение типа — операция с потерей данных, а не
+        рефакторинг</p>
+    </div>
+    <p>Четвёртый случай — приведение, которого PostgreSQL не делает сам. Колонка <code>Code</code> была
+      <code>text</code>, в модели тип стал <code>int?</code>: EF генерирует обычный <code>AlterColumn</code>, и
+      миграция падает.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Up сгенерированной миграции CodeToInt
+protected override void Up(MigrationBuilder migrationBuilder)
+{
+    // EF меняет тип, но не пишет, как читать существующие значения
+    migrationBuilder.AlterColumn&lt;int&gt;(
+        // колонка
+        name: "Code",
+        // таблица
+        table: "Orders",
+        // новый тип
+        type: "integer",
+        // null допустим: колонка была nullable
+        nullable: true,
+        // старый CLR-тип
+        oldClrType: typeof(string),
+        // старый тип колонки
+        oldType: "text",
+        // и старая настройка nullable
+        oldNullable: true);
+}</code></pre>
+      <pre><code class="language-text">Applying migration '20261130113814_CodeToInt'.
+Failed executing DbCommand (11ms) [Parameters=[], CommandType='Text', CommandTimeout='30']
+ALTER TABLE "Orders" ALTER COLUMN "Code" TYPE integer;
+Npgsql.PostgresException (0x80004005): 42804: column "Code" cannot be cast automatically to type integer
+  Exception data:
+    Severity: ERROR
+    SqlState: 42804
+    MessageText: column "Code" cannot be cast automatically to type integer
+    Hint: You might need to specify "USING "Code"::integer".</code></pre>
+      <p class="cap">Стек-трейс Npgsql опущен. Колонка после падения осталась <code>text</code>: DDL в PostgreSQL
+        транзакционный, миграция откатилась целиком</p>
+    </div>
+    <p>Приведение пишут руками — <code>migrationBuilder.Sql</code> с <code>USING</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// переписанный Up: вместо AlterColumn — свой SQL с приведением
+protected override void Up(MigrationBuilder migrationBuilder)
+{
+    // USING объясняет базе, как читать текст при переводе в integer
+    migrationBuilder.Sql("ALTER TABLE \"Orders\" ALTER COLUMN \"Code\" TYPE integer USING \"Code\"::integer;");
+}</code></pre>
+      <pre><code class="language-text">Failed executing DbCommand (7ms) [Parameters=[], CommandType='Text', CommandTimeout='30']
+    MessageText: invalid input syntax for type integer: "x7"</code></pre>
+      <p class="cap">USING не «съедает» мусор: значение <code>x7</code> привести нельзя, миграция снова
+        откатилась</p>
+    </div>
+    <p>Значит, данные приводят в порядок <em>до</em> миграции, а не после:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- чистим только те значения, которые нельзя привести к числу
+UPDATE "Orders" SET "Code" = '0' WHERE "Code" = 'x7';</code></pre>
+      <pre><code class="language-text">Applying migration '20261130113814_CodeToInt'.
+Done.</code></pre>
+      <p class="cap">после чистки миграция применилась: значение <code>0</code> и <code>NULL</code> на месте,
+        ни одна строка не потеряна</p>
+      <pre><code class="language-text"> Id | Code | Qty
+----+------+-----
+  1 |    0 |
+  4 |      |  12
+  5 |      |   7
+  6 |      |   0</code></pre>
+      <p class="cap">строки 2 и 3 опущены: у них обе колонки <code>NULL</code>, они не менялись</p>
+    </div>
+    <p>Отдельный случай — переименование. Если у свойства меняется только имя, а тип и настройки остаются прежними,
+      EF 8 распознаёт переименование и генерирует <code>RenameColumn</code>: данные не трогаются.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Up миграции RenameToCreatedUtc: EF понял, что это переименование, а не удаление
+protected override void Up(MigrationBuilder migrationBuilder)
+{
+    // переименование колонки: значения остаются на месте
+    migrationBuilder.RenameColumn(
+        // прежнее имя
+        name: "CreatedOn",
+        // таблица
+        table: "Orders",
+        // новое имя
+        newName: "CreatedUtc");
+}</code></pre>
+      <pre><code class="language-sql">-- SQL: RENAME COLUMN, данные не копируются и не проверяются
+ALTER TABLE "Orders" RENAME COLUMN "CreatedOn" TO "CreatedUtc";</code></pre>
+      <pre><code class="language-text"> Id | CreatedUtc
+----+------------
+  1 | 2026-01-15
+  2 | 2026-02-28
+  3 | 2026-03-10</code></pre>
+      <p class="cap">после переименования: те же даты; строки 4–6 в выводе опущены</p>
+    </div>
+    <p>Но если вместе с именем меняется и тип, сопоставить свойства EF уже не может — и генерирует
+      <code>DROP</code>+<code>ADD</code> (в нашем прогоне именно так):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Up сгенерированной миграции RenameAndRetype — так применять нельзя
+protected override void Up(MigrationBuilder migrationBuilder)
+{
+    // старая колонка удаляется вместе с данными
+    migrationBuilder.DropColumn(
+        // имя, которого в модели больше нет
+        name: "CreatedUtc",
+        // таблица
+        table: "Orders");
+
+    // новая колонка создаётся пустой, со значением по умолчанию
+    migrationBuilder.AddColumn&lt;DateTime&gt;(
+        // новое имя
+        name: "PublishedOn",
+        // таблица
+        table: "Orders",
+        // новый тип
+        type: "timestamp with time zone",
+        // not null: значение обязано быть у всех строк
+        nullable: false,
+        // поэтому EF подставляет минимальную дату
+        defaultValue: new DateTime(1, 1, 1, 0, 0, 0, 0, DateTimeKind.Unspecified));
+}</code></pre>
+      <pre><code class="language-sql">-- вот что этот Up делает в базе: сначала удаление старой колонки
+ALTER TABLE "Orders" DROP COLUMN "CreatedUtc";
+-- затем новая колонка со значением по умолчанию вместо данных
+ALTER TABLE "Orders" ADD "PublishedOn" timestamp with time zone NOT NULL DEFAULT TIMESTAMPTZ '-infinity';</code></pre>
+      <pre><code class="language-text"> id |     d
+----+-----------
+  1 | -infinity
+  2 | -infinity</code></pre>
+      <p class="cap">эффект <code>DROP</code>+<code>ADD</code> проверен на копии таблицы: даты заменены значением по
+        умолчанию</p>
+    </div>
+    <p>Правильно — те же две операции, но в другом порядке и без удаления колонки: переименовать, затем сменить
+      тип. Для базы это одна и та же колонка, данные сохраняются:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Up, переписанный вручную: сначала имя, потом тип
+protected override void Up(MigrationBuilder migrationBuilder)
+{
+    // переименование: колонка остаётся той же
+    migrationBuilder.RenameColumn(
+        // имя в базе
+        name: "CreatedUtc",
+        // таблица
+        table: "Orders",
+        // новое имя
+        newName: "PublishedOn");
+
+    // после переименования меняем тип: date → timestamptz
+    migrationBuilder.AlterColumn&lt;DateTime&gt;(
+        // колонка уже под новым именем
+        name: "PublishedOn",
+        // таблица
+        table: "Orders",
+        // новый тип
+        type: "timestamp with time zone",
+        // not null сохраняется
+        nullable: false,
+        // старый CLR-тип
+        oldClrType: typeof(DateOnly),
+        // старый тип колонки
+        oldType: "date");
+}</code></pre>
+      <pre><code class="language-sql">-- SQL переписанной миграции: RENAME + ALTER, без DROP
+ALTER TABLE "Orders" RENAME COLUMN "CreatedUtc" TO "PublishedOn";
+-- тип меняется у той же колонки, значения сохраняются
+ALTER TABLE "Orders" ALTER COLUMN "PublishedOn" TYPE timestamp with time zone;</code></pre>
+      <pre><code class="language-text"> Id |     PublishedOn
+----+------------------------
+  1 | 2026-01-15 00:00:00+00
+  2 | 2026-02-28 00:00:00+00
+  3 | 2026-03-10 00:00:00+00</code></pre>
+      <p class="cap">после правильной миграции: те же даты у всех шести строк (в выводе — первые три)</p>
+    </div>
+
+    <h2>Сколько это стоит работающей системе</h2>
+    <p>Пока миграция выполняется, таблица заблокирована — и это главная причина не делать смену типа «просто в час
+      пик». Замер на таблице в 300 000 строк (10 MB):</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># смена типа date → timestamptz на 300 000 строк, с таймингом psql
+$ psql -c '\timing' -c 'ALTER TABLE big ALTER COLUMN d TYPE timestamptz;'
+Time: 291.029 ms</code></pre>
+      <p class="cap">291 мс — это перезапись всей таблицы, а не правка метаданных</p>
+      <pre><code class="language-sql">-- какая блокировка висит, пока транзакция миграции не закоммичена
+SELECT mode, granted FROM pg_locks WHERE relation = 'big'::regclass ORDER BY granted DESC;</code></pre>
+      <pre><code class="language-text">        mode         | granted
+---------------------+---------
+ AccessExclusiveLock | t
+ ShareLock           | t</code></pre>
+      <p class="cap"><code>AccessExclusiveLock</code>: ждут и читатели, и писатели</p>
+      <pre><code class="language-sql">-- читатель во время миграции: ждёт и падает по таймауту
+SET lock_timeout = '2s';
+-- обычный SELECT: он встанет в очередь за AccessExclusiveLock
+SELECT count(*) FROM big;</code></pre>
+      <pre><code class="language-text">ERROR:  canceling statement due to lock timeout
+LINE 1: SELECT count(*) FROM big;</code></pre>
+      <p class="cap">EF применяет миграцию одной транзакцией, поэтому блокировка держится до <code>COMMIT</code>, а
+        не только на время <code>ALTER</code></p>
+    </div>
+    <p>Отсюда приём для больших таблиц — <code>expand/contract</code>: тяжёлое изменение раскладывают на шаги, каждый
+      из которых держит блокировку недолго.</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- шаг 1: новая колонка с новым типом — только метаданные
+ALTER TABLE big ADD COLUMN d2 timestamptz;
+-- шаг 2: заполнение батчами, чтобы блокировка не держалась на всю таблицу
+UPDATE big SET d2 = d2 + interval '1 hour' WHERE id > 0 AND id <= 50000;</code></pre>
+      <pre><code class="language-bash"># те же шаги с таймингом: добавление колонки и заполнение
+$ psql -c '\timing' -c 'ALTER TABLE big ADD COLUMN d2 timestamptz;'
+Time: 1.394 ms
+# одним UPDATE на все 300 000 строк — блокировка на всё время работы
+$ psql -c '\timing' -c 'UPDATE big SET d2 = d;'
+UPDATE 300000
+Time: 1232.328 ms (00:01.232)
+# батчем по 50 000 — та же работа, но блокировка короче
+$ psql -c '\timing' -c "UPDATE big SET d2 = d2 + interval '1 hour' WHERE id > 0 AND id <= 50000;"
+UPDATE 50000
+Time: 241.557 ms</code></pre>
+      <p class="cap">шаг 3 — переключить код на новую колонку, и только следующей миграцией удалить старую</p>
+    </div>
+    <div class="box warn">
+      <span class="t">Смена типа на живой базе: порядок действий</span>
+      <ol>
+        <li>Прочитать сгенерированную миграцию: <code>AlterColumn</code> — норма,
+          <code>DropColumn</code>+<code>AddColumn</code> — стоп и переписать руками.</li>
+        <li>Проверить данные предпроверкой (<code>count(*)</code> по строкам, которые не приведутся) — на копии
+          прод-базы, не на проде.</li>
+        <li>Неавтоматическое приведение — <code>migrationBuilder.Sql(... USING ...)</code>; грязные значения
+          чистить <code>UPDATE</code>-ом в той же миграции <em>до</em> смены типа.</li>
+        <li>Сгенерировать SQL (<code>dotnet ef migrations script</code>) и посмотреть, что именно уйдёт в базу;
+          откат — предыдущей миграцией, но <code>Down</code> данные не вернёт.</li>
+        <li>Большая таблица — <code>expand/contract</code>: новая колонка, backfill батчами, переключение кода,
+          удаление старой колонки отдельной миграцией.</li>
+      </ol>
+    </div>
     <h2>Выкладка в прод: SQL-скрипт, а не «приложение само мигрирует»</h2>
     <p><code>dotnet ef migrations script --idempotent</code> выдаёт SQL, который можно применять сколько угодно раз:
       каждая миграция обёрнута в проверку по таблице истории.</p>
@@ -673,6 +1028,8 @@ BEGIN
 END $EF$;
 -- фиксируем транзакцию: применяются либо все шаги, либо ни один
 COMMIT;</code></pre>
+      <p class="cap">SQL собран из миграций: заучивать не нужно, читать — обязательно; здесь видно, что шаг
+        выполняется только там, где миграции ещё нет</p>
     </div>
     <table>
       <thead><tr><th>Способ</th><th>Плюсы</th><th>Минусы</th></tr></thead>
@@ -767,6 +1124,7 @@ public partial class ScaffoldedDb : DbContext
     // объявление partial-метода: реализацию можно написать в отдельном файле
     partial void OnModelCreatingPartial(ModelBuilder modelBuilder);
 }</code></pre>
+      <p class="cap">Класс сгенерирован из схемы БД: правки — в своём partial-файле, а не здесь</p>
     </div>
     <p>Детали, которые важно знать про scaffold:</p>
     <ul>
@@ -825,6 +1183,8 @@ Done.</code></pre>
         <li>В прод — идемпотентный скрипт или bundle отдельным шагом пайплайна, не <code>Migrate()</code> на
           каждой реплике.</li>
         <li>Изменения схемы совместимы со старой и новой версией кода (expand/contract).</li>
+        <li>Смена типа на живой базе: сгенерированная миграция прочитана, данные проверены предпроверкой,
+          блокировки замерены (<a href="#typechange">раздел про смену типа</a>).</li>
         <li>Опасные изменения проверены на копии прод-базы и с замером блокировок.</li>
         <li>В одном решении несколько контекстов — всегда <code>--context</code> и отдельные папки миграций.</li>
       </ol>
