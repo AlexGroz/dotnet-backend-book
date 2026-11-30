@@ -42,13 +42,150 @@
       важен: <code>UseAuthentication</code> обязан идти до <code>UseAuthorization</code>, иначе политики увидят
       анонимного пользователя.</p>
 
+    <h2>Как живёт токен: от логина до истечения</h2>
+    <p>Вводный раздел без кода: что происходит с токеном между «вошёл» и «сеанс закончился». Дальше в главе те
+      же шаги, но с запросами и ответами стенда; здесь — только суть.</p>
+
+    <h3>Шесть шагов</h3>
+    <table>
+      <thead><tr><th>Шаг</th><th>Кто</th><th>Что происходит</th></tr></thead>
+      <tbody>
+        <tr><td>1. Логин</td><td>клиент → сервер авторизации</td><td>пароль, код или вход через провайдера
+          проверяет сервер авторизации; токен выпускает он, а не API</td></tr>
+        <tr><td>2. Выдача</td><td>сервер авторизации</td><td>складывает header и payload, подписывает своим
+          ключом и отдаёт строку <code>header.payload.signature</code>; про сеанс не сохраняет ничего</td></tr>
+        <tr><td>3. Хранение</td><td>клиент</td><td>кладёт токен к себе (таблица ниже) и больше его пользователю
+          не показывает</td></tr>
+        <tr><td>4. Запрос</td><td>клиент → API</td><td>к каждому запросу добавляется заголовок
+          <code>Authorization: Bearer &lt;токен&gt;</code>; ни cookie, ни параметр в URL не нужны</td></tr>
+        <tr><td>5. Проверка</td><td>API</td><td>проверяет подпись, <code>iss</code>, <code>aud</code>,
+          <code>exp</code>/<code>nbf</code> и строит <code>ClaimsPrincipal</code>; в БД за «сеансом» не
+          ходит</td></tr>
+        <tr><td>6. Истечение</td><td>клиент</td><td>получает 401 с причиной, обменивает refresh token на новый
+          access token и повторяет запрос; если refresh нет — логинится заново</td></tr>
+      </tbody>
+    </table>
+    <p>Главное следствие: <strong>состояние сеанса живёт у клиента</strong>. API не помнит, кому что выдал,
+      поэтому «где лежит», «сколько живёт» и «можно ли отозвать» решается не в API, а в трёх местах: на клиенте,
+      в сроке <code>exp</code> и на сервере авторизации.</p>
+
+    <h3>Где лежит и сколько живёт</h3>
+    <table>
+      <thead><tr><th>Токен</th><th>Где лежит</th><th>Сколько живёт</th><th>Кто может прочитать</th></tr></thead>
+      <tbody>
+        <tr><td>Access token</td><td>в памяти клиента: переменная в SPA, поле в мобильном приложении, cookie на
+          стороне BFF</td><td>до <code>exp</code>, обычно 5–15 минут</td><td>клиент и любой, кто перехватил:
+          payload не шифруется</td></tr>
+        <tr><td>Refresh token</td><td>на сервере авторизации — запись о выдаче; у клиента — httpOnly cookie или
+          хранилище ОС</td><td>дни–недели, пока не отозван</td><td>тот, кто украл; поэтому нужна
+          ротация</td></tr>
+        <tr><td>ID token</td><td>у клиента</td><td>как access token</td><td>клиент: это данные о пользователе
+          для отображения, а не пропуск в API</td></tr>
+      </tbody>
+    </table>
+    <div class="box tip">
+      <span class="t">Что выбрать браузеру</span>
+      <p>В SPA access token держат в памяти вкладки, а не в <code>localStorage</code>: любой XSS-скрипт читает
+        <code>localStorage</code> одной строкой. Ещё надёжнее BFF: браузер получает только httpOnly cookie, а
+        токен хранит и подставляет сервер. Мобильному приложению — Keychain или Keystore, а не файл в
+        песочнице.</p>
+    </div>
+
+    <h3>Можно ли скопировать токен на другой компьютер</h3>
+    <p>Да. JWT — «предъявительский» токен (bearer): у кого строка, у того и доступ. Внутри нет ни идентификатора
+      устройства, ни ключа, привязанного к железу, — API проверяет только подпись и claims. Замер на стенде:
+      токен, полученный одним процессом, предъявил другой клиент (<code>curl</code>) и получил
+      <code>200</code> с телом <code>{"name":"alice","sub":"alice","role":"user"}</code>. Копия строки на
+      другой машине работает так же, пока не истёк <code>exp</code>.</p>
+    <div class="box warn">
+      <span class="t">Что из этого следует</span>
+      <ul>
+        <li>утечка токена = доступ: HTTPS везде, токен не в логах и не в URL;</li>
+        <li>срок жизни короткий, а «долгую» сессию держит refresh token с ротацией;</li>
+        <li>привязка к клиенту (сертификат устройства, ключ) — отдельный механизм вроде mTLS или DPoP;
+          в обычном JWT её нет и настройкой ASP.NET Core она не появляется.</li>
+      </ul>
+    </div>
+
+    <h3>Что токен защищает, а что нет</h3>
+    <table>
+      <thead><tr><th>Свойство</th><th>Защищает</th><th>Почему</th></tr></thead>
+      <tbody>
+        <tr><td>Целостность payload</td><td>да</td><td>подпись: изменили claim — она не сходится (замер ниже:
+          <code>подмена payload -&gt; HMAC совпадает: False</code>)</td></tr>
+        <tr><td>Срок действия</td><td>да</td><td><code>exp</code> и <code>nbf</code> плюс
+          <code>ClockSkew</code></td></tr>
+        <tr><td>Адресат</td><td>да</td><td><code>iss</code> и <code>aud</code>: токен соседнего сервиса не
+          подойдёт</td></tr>
+        <tr><td>Конфиденциальность</td><td>нет</td><td>payload — base64url, читается любым, у кого есть
+          строка</td></tr>
+        <tr><td>Отзыв токена</td><td>нет</td><td>API не хранит состояние: после logout токен живёт до
+          <code>exp</code></td></tr>
+        <tr><td>Привязка к устройству</td><td>нет</td><td>токен копируется и работает с другого клиента</td></tr>
+        <tr><td>Актуальность прав</td><td>нет</td><td>claims — снимок на момент выдачи: роль забрали, а в токене
+          она осталась до истечения</td></tr>
+      </tbody>
+    </table>
+
+    <h3>Время истекло, а клиент ещё работает</h3>
+    <p>Ничего не ломается: следующий запрос получает <code>401</code>, а в заголовке
+      <code>WWW-Authenticate</code> приходит причина. Ниже — реальный вывод стенда, где срок жизни access token
+      снижен до 4 секунд, а <code>ClockSkew</code> выставлен в ноль:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">1) /me без токена: 401
+   WWW-Authenticate: Bearer
+3) /me с токеном из другого процесса: 200
+   тело: {"name":"alice","sub":"alice","role":"user"}
+4) logout: 200
+5) /me тем же токеном сразу после logout: 200
+7) /me с истёкшим токеном: 401
+   WWW-Authenticate: Bearer error="invalid_token", error_description="The token expired at '11/30/2026 03:50:12'"
+8) refresh: 200, expires_in=4, новый access отличается: True
+10) повторно тот же refresh: 401
+   тело: {"error":"refresh_token неизвестен или уже использован"}
+12) /me с просроченным токеном при ClockSkew=300: 200</code></pre>
+      <p class="cap">Строки 4–5 — про «выход», 7 — про истечение, 8–10 — про обмен refresh, 12 — про запас
+        времени</p>
+    </div>
+    <p>Порядок действий клиента при 401 с <code>invalid_token</code>:</p>
+    <ol>
+      <li>не повторять запрос вслепую, а обменять refresh token на новый access token;</li>
+      <li>повторить исходный запрос один раз — уже с новым токеном;</li>
+      <li>если refresh отклонён или его нет — отправить пользователя логиниться заново.</li>
+    </ol>
+    <p>Приёмы, которые экономят нервы: <code>expires_in</code> из ответа логина позволяет обновить токен
+      <em>до</em> истечения; при десяти параллельных запросах обмен делает один, остальные ждут его результата —
+      иначе получится десять refresh-запросов и, при ротации, девять отказов.</p>
+    <p>Строки 4–5 — ответ на вопрос «а logout?»: серверу нечего забывать, поэтому после <code>/logout</code> тот
+      же токен продолжает работать до <code>exp</code>. Мгновенный отзыв делают списком <code>jti</code> в Redis
+      или версией сессии в claim (бокс ниже).</p>
+    <p>Строка 12 — про тихую настройку: по умолчанию <code>ClockSkew</code> равен пяти минутам, и просроченный
+      токен ещё принимается. Поэтому в тестах «токен истёк» без <code>TimeSpan.Zero</code> не воспроизводится
+      (подробнее — в боксе про <code>ClockSkew</code>).</p>
+
     <h2>Из чего состоит JWT</h2>
-    <p>Компактный токен — три части через точку: <code>header.payload.signature</code>. Ниже — реальный токен,
-      выпущенный тестовым эндпоинтом (261 символ):</p>
+    <p>Компактный токен — три части, разделённые двумя точками: <code>header.payload.signature</code>. Ниже —
+      реальный токен, выпущенный тестовым эндпоинтом (261 символ; подпись в конце обрезана — целиком она занимает
+      43 символа). Что в нём есть что:</p>
+    <table>
+      <thead><tr><th>Часть</th><th>Что это</th><th>В токене выше</th><th>Символов</th><th>Что с ней делает
+        API</th></tr></thead>
+      <tbody>
+        <tr><td>1. header</td><td>JSON с <code>alg</code> (алгоритм подписи) и <code>typ</code></td>
+          <td><code>eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9</code></td><td>36</td><td>по <code>alg</code> и
+          <code>kid</code> выбирает алгоритм и ключ проверки</td></tr>
+        <tr><td>2. payload</td><td>JSON с claims: кто это, что можно, до какого времени</td>
+          <td><code>eyJzdWIiOiJhbGljZSIs…</code></td><td>180</td><td>читает claims — но только после проверки
+          подписи</td></tr>
+        <tr><td>3. signature</td><td>HMAC-SHA256 от строки <code>header.payload</code> в base64url</td>
+          <td><code>9Z0m…</code> (обрезано)</td><td>43</td><td>пересчитывает и сравнивает; не сошлось —
+          401</td></tr>
+      </tbody>
+    </table>
     <div class="codewrap">
       <pre><code class="language-text">eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsInJvbGUiOiJ1c2VyIiwic2NvcGUiOiJvcmRlcnMucmVhZCIsIm5iZiI6MTc5NTcxMzM0MywiZXhwIjoxNzk1NzE3MDAzLCJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoib3JkZXJzLWFwaSJ9.9Z0m…</code></pre>
-      <p class="cap">Заголовок (<code>alg</code> — алгоритм подписи) и полезная нагрузка — это base64url, а не
-        шифрование</p>
+      <p class="cap">Две точки делят строку ровно на три части: первая и вторая — base64url от JSON, третья —
+        base64url от байтов HMAC</p>
       <pre><code class="language-text">{"alg":"HS256","typ":"JWT"}
 
 {
@@ -60,6 +197,32 @@
   "iss": "https://issuer.example",
   "aud": "orders-api"
 }</code></pre>
+    </div>
+    <p>Части разбираются одной строкой: <code>Split('.')</code> и base64url-декодирование первых двух. Третья
+      часть — не JSON, а байты подписи:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// token — строка из ответа логина (в примере выше 261 символ); две точки делят её на три части
+var parts = token.Split('.');
+// длина токена целиком: сумма частей плюс две точки
+Console.WriteLine($"длина токена: {token.Length}");
+// header: base64url от JSON с alg и typ
+Console.WriteLine($"header   [{parts[0].Length,3}] {parts[0]}");
+// payload: base64url от JSON с claims, его длина
+Console.WriteLine($"payload  [{parts[1].Length,3}] {parts[1]}");
+// signature: 32 байта HMAC в base64url — это 43 символа
+Console.WriteLine($"signature[{parts[2].Length,3}] {parts[2]}");
+// декодированный header — тот самый JSON с alg и typ
+Console.WriteLine($"header decoded : {Base64UrlEncoder.Decode(parts[0])}");
+// декодированный payload — claims как есть, без всякого ключа
+Console.WriteLine($"payload decoded: {Base64UrlEncoder.Decode(parts[1])}");</code></pre>
+      <pre><code class="language-text">длина токена: 261
+header   [ 36] eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+payload  [180] eyJzdWIiOiJhbGljZSIsInJvbGUiOiJ1c2VyIiwic2NvcGUiOiJvcmRlcnMucmVhZCIsIm5iZiI6MTc5NjAxMDA5NywiZXhwIjoxNzk2MDEzNjk3LCJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoib3JkZXJzLWFwaSJ9
+signature[ 43] xDyf2yB1yEM8D7z38mwxjBlyqcrbCyIXoTyImMwhR1w
+header decoded : {"alg":"HS256","typ":"JWT"}
+payload decoded: {"sub":"alice","role":"user","scope":"orders.read","nbf":1796010097,"exp":1796013697,"iss":"https://issuer.example","aud":"orders-api"}</code></pre>
+      <p class="cap">Вывод стенда для токена той же формы: длины частей и порядок claims совпадают с примером
+        выше, значения <code>nbf</code>/<code>exp</code> и сама подпись — свои</p>
     </div>
     <div class="box warn">
       <span class="t">Payload читается кем угодно</span>
@@ -79,6 +242,40 @@
         <tr><td><code>role</code>, <code>scope</code></td><td>права</td><td>политики авторизации (глава 35)</td></tr>
       </tbody>
     </table>
+
+    <h3>Как устроена подпись</h3>
+    <p>Подпись — не шифрование и не запись «в базе у сервера». Это HMAC: издатель считает
+      <code>HMACSHA256(key, header + "." + payload)</code>, кодирует 32 байта в base64url (получается 43 символа)
+      и дописывает третьей частью. API делает ровно то же самое своим ключом и сравнивает результат — понимать
+      смысл claims ему для этого не нужно.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// вход подписи — две первые части через точку; key — секрет издателя (32+ байта)
+var signingInput = parts[0] + "." + parts[1];
+// тот же HMAC-SHA256 тем же ключом, что у издателя
+var mac = HMACSHA256.HashData(key, Encoding.ASCII.GetBytes(signingInput));
+// сравнение за постоянное время: True — подпись к исходному payload подходит
+var signatureOk = CryptographicOperations.FixedTimeEquals(mac, Base64UrlEncoder.DecodeBytes(parts[2]));
+// печатаем вердикт для исходного токена
+Console.WriteLine($"HMAC совпадает с 3-й частью: {signatureOk}");
+// длина MAC: у SHA-256 всегда 32 байта
+Console.WriteLine($"длина MAC в байтах: {mac.Length}");
+// меняем claim в payload: декодируем, подменяем, кодируем обратно
+var tamperedJson = Base64UrlEncoder.Decode(parts[1]).Replace("\"alice\"", "\"root\"");
+// кодируем изменённый JSON обратно в base64url
+var tampered = Base64UrlEncoder.Encode(tamperedJson);
+// с изменённым payload HMAC уже не сходится
+var mac2 = HMACSHA256.HashData(key, Encoding.ASCII.GetBytes(parts[0] + "." + tampered));
+// сравнение с исходной подписью: False — подпись к новому payload не подходит
+var tamperedOk = CryptographicOperations.FixedTimeEquals(mac2, Base64UrlEncoder.DecodeBytes(parts[2]));
+// печатаем вердикт для подменённого payload
+Console.WriteLine($"подмена payload -> HMAC совпадает: {tamperedOk}");</code></pre>
+      <pre><code class="language-text">HMAC совпадает с 3-й частью: True
+длина MAC в байтах: 32
+подмена payload -> HMAC совпадает: False</code></pre>
+      <p class="cap">Из подписи ключ не восстанавливается: 32 байта MAC не содержат ни ключа, ни текста</p>
+    </div>
+    <p>У асимметричной подписи механика та же, но проверяют публичным ключом, а подпись длиннее: у RS256 это
+      256 байт — поэтому токен из таблицы ниже вырос с 261 символа до 535.</p>
 
     <h2>Подключение в ASP.NET Core</h2>
     <p>Минимум, который нужен API, чтобы принимать токены от известного издателя:</p>

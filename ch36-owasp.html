@@ -153,32 +153,108 @@ var good = db.Users.FromSqlInterpolated($"SELECT id, email, role FROM app_users 
    id=3 email=root@example.com role=admin
 EF FromSqlInterpolated: 0 строк</code></pre>
     </div>
+    <h3>Почему анализатор ругается на <code>FromSqlRaw</code></h3>
+    <p>Ругается не база данных и не EF во время выполнения, а <strong>Roslyn-анализатор на этапе сборки</strong>.
+      Правило называется <strong>EF1002</strong> и живёт в пакете
+      <code>Microsoft.EntityFrameworkCore.Analyzers</code>, который приходит транзитивно вместе с
+      <code>Microsoft.EntityFrameworkCore</code>: отдельно устанавливать и настраивать ничего не нужно.</p>
+    <p>Видно предупреждение в трёх местах: в выводе <code>dotnet build</code>, в списке проблем редактора
+      (VS Code — Problems, Visual Studio — Error List) с кодом <code>EF1002</code> и подчёркиванием самого
+      аргумента в коде. Строка выглядит так (EF Core 8.0.11, путь к файлу сокращён):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">Program.cs(14,23): warning EF1002: Method 'FromSqlRaw' inserts interpolated strings directly into the SQL, without any protection against SQL injection. Consider using 'FromSql' instead, which protects against SQL injection, or make sure that the value is sanitized and suppress the warning.
+Program.cs(21,26): warning EF1002: Method 'ExecuteSqlRaw' inserts interpolated strings directly into the SQL, without any protection against SQL injection. Consider using 'ExecuteSql' instead, which protects against SQL injection, or make sure that the value is sanitized and suppress the warning.</code></pre>
+      <p class="cap">Формат: файл(строка,столбец), код правила и текст; в квадратных скобках MSBuild пишет
+        проект</p>
+    </div>
+    <p>Причина одна: <code>$"..."</code> превращается в готовую строку <em>до</em> вызова метода. Когда EF
+      получает аргумент, от интерполяции не остаётся следов — это обычный <code>string</code>, и параметризовать
+      его уже нельзя. Поэтому анализатор ловит именно такую форму записи:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// A: интерполяция прямо в вызове — на этой строке EF1002
+var a = db.Users.FromSqlRaw($"SELECT id, email, role FROM app_users WHERE email = '{injected}'");
+// ToQueryString() возвращает SQL с переводом строки в конце — TrimEnd() его убирает
+Console.WriteLine($"A. склейка: {a.ToQueryString().TrimEnd()}");
+// B: строка константная, значение уходит позиционным параметром {0} — предупреждения нет
+var b = db.Users.FromSqlRaw("SELECT id, email, role FROM app_users WHERE email = {0}", injected);
+// в SQL значение подставлено параметром @p0, а не текстом
+Console.WriteLine($"B. параметр {{0}}: {b.ToQueryString().TrimEnd()}");
+// C: FromSqlInterpolated — то же, что B, но интерполяция остаётся в коде
+var c = db.Users.FromSqlInterpolated($"SELECT id, email, role FROM app_users WHERE email = {injected}");
+// результат тот же: значение ушло параметром, текст SQL не изменился
+Console.WriteLine($"C. Interpolated: {c.ToQueryString().TrimEnd()}");</code></pre>
+      <pre><code class="language-text">A. склейка: SELECT id, email, role FROM app_users WHERE email = '' OR '1'='1' --'
+B. параметр {0}: -- p0='' OR '1'='1' --'
+SELECT id, email, role FROM app_users WHERE email = @p0
+C. Interpolated: -- p0='' OR '1'='1' --'
+SELECT id, email, role FROM app_users WHERE email = @p0</code></pre>
+      <p class="cap"><code>ToQueryString()</code> показывает SQL без обращения к БД: в варианте A ввод вклеен в
+        текст запроса, в B и C — уходит параметром <code>@p0</code></p>
+    </div>
     <div class="box note">
-      <span class="t">Почему анализатор ругается на <code>FromSqlRaw</code></span>
-      <p><code>FromSqlRaw</code> принимает строку — если в неё попала интерполяция, она уже склеена до вызова, и EF
-        не может ничего параметризовать. Отсюда предупреждение <strong>EF1002</strong> («possible SQL injection»)
-        и правило: либо <code>FromSqlInterpolated</code>/<code>FromSql</code>, либо <code>FromSqlRaw</code> с
-        явными <code>NpgsqlParameter</code>. Динамические части — имена таблиц, направление сортировки, список
-        колонок — параметрами не передать: их сверяют с белым списком.</p>
+      <span class="t">Чего EF1002 не видит</span>
+      <p>Строку, собранную заранее (<code>var sql = $"..."; db.Users.FromSqlRaw(sql)</code>), анализатор не
+        проверяет — предупреждения не будет, а уязвимость останется. Имена таблиц, колонок и направление
+        сортировки параметрами не передать: их сверяют с белым списком. Поэтому «нет EF1002 — нет проблемы»
+        неверно, а подавление (<code>#pragma warning disable EF1002</code> или
+        <code>&lt;NoWarn&gt;EF1002&lt;/NoWarn&gt;</code>) уместно только там, где параметры уже переданы явно —
+        списком <code>NpgsqlParameter</code>.</p>
+    </div>
+    <p>Чтобы такой код не доехал до main, предупреждение превращают в ошибку сборки:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># сборка падает на EF1002 так же, как на обычной ошибке компиляции
+$ dotnet build -p:WarningsAsErrors=EF1002
+Program.cs(14,23): error EF1002: Method 'FromSqlRaw' inserts interpolated strings directly into the SQL, ...</code></pre>
+      <p class="cap">То же самое в проекте:
+        <code>&lt;WarningsAsErrors&gt;EF1002&lt;/WarningsAsErrors&gt;</code></p>
     </div>
 
     <h2>A03. Инъекции: HTML и XSS</h2>
     <p>Razor и <code>HtmlEncoder</code> экранируют по умолчанию — уязвимость появляется там, где экранирование
-      обошли руками (<code>Html.Raw</code>, <code>@((MarkupString)…)</code>, конкатенация HTML в
-      <code>ContentResult</code>). Вывод стенда с одной и той же строкой <code>&lt;script&gt;alert(1)&lt;/script&gt;</code>:</p>
+      обошли руками: <code>Html.Raw</code>, <code>MarkupString</code> в Blazor, конкатенация HTML в
+      <code>ContentResult</code>. Ниже — код трёх эндпоинтов стенда и то, что каждый из них вернул на одну и ту
+      же строку <code>&lt;script&gt;alert(1)&lt;/script&gt;</code>.</p>
     <div class="codewrap">
+      <pre><code class="language-csharp">// B2: значение из запроса склеено в HTML — экранирования нет (уязвимо)
+app.MapGet("/b2", (string name) =&gt; Results.Content($"&lt;p&gt;Привет, {name}&lt;/p&gt;", "text/html"));
+// B3: то же самое, но значение прогнано через HtmlEncoder
+app.MapGet("/b3", (string name) =&gt; Results.Content($"&lt;p&gt;Привет, {HtmlEncoder.Default.Encode(name)}&lt;/p&gt;", "text/html"));
+// B4: значение уходит данными в JSON, а не разметкой
+app.MapGet("/b4", (string name) =&gt; Results.Json(new { message = name }));</code></pre>
       <pre><code class="language-text">### B2: сырой HTML (уязвимо)
 &lt;p&gt;Привет, &lt;script&gt;alert(1)&lt;/script&gt;&lt;/p&gt;
 ### B3: HTML-кодирование
 &lt;p&gt;Привет, &amp;lt;script&amp;gt;alert(1)&amp;lt;/script&amp;gt;&lt;/p&gt;
-### B4: JSON (экранирование внутри JSON)
+### B4: JSON
 {"message":"&lt;script&gt;alert(1)&lt;/script&gt;"}</code></pre>
+      <p class="cap">Один и тот же ввод: в B2 он стал разметкой, в B3 — текстом, в B4 — данными</p>
     </div>
-    <p>JSON-ответ вернул строку как есть: <code>System.Text.Json</code> по умолчанию экранирует только то, что
-      обязательно для JSON (кавычки, управляющие символы), но не <code>&lt;</code>. Это нормально и правильно —
-      <strong>экранировать должен тот, кто вставляет данные в HTML</strong>; React это делает сам, а
-      <code>dangerouslySetInnerHTML</code> — нет. Отдельный риск — CSP и заголовки (ниже), которые ловят XSS, если
-      экранирование где-то пропустили.</p>
+    <p>В Razor Pages та же разница видна на двух строках: <code>@Model.Text</code> кодирует, <code>@Html.Raw</code>
+      — нет.</p>
+    <div class="codewrap">
+      <pre><code class="language-html">@* модель страницы содержит строку &lt;script&gt;alert(1)&lt;/script&gt; *@
+@* обычная вставка: Razor кодирует значение сам *@
+&lt;p&gt;encoded: @Model.Text&lt;/p&gt;
+@* Html.Raw отдаёт строку как разметку — здесь и появляется XSS *@
+&lt;p&gt;raw: @Html.Raw(Model.Text)&lt;/p&gt;</code></pre>
+      <pre><code class="language-text">&lt;p&gt;encoded: &amp;lt;script&amp;gt;alert(1)&amp;lt;/script&amp;gt;&lt;/p&gt;
+&lt;p&gt;raw: &lt;script&gt;alert(1)&lt;/script&gt;&lt;/p&gt;</code></pre>
+      <p class="cap">Вывод стенда: Razor экранирует сам, <code>Html.Raw</code> вставляет строку как разметку</p>
+    </div>
+    <p>Про B4 есть популярное заблуждение — «JSON сам экранирует, значит XSS не будет». Экранирование в JSON
+      зависит от настроек и к XSS отношения не имеет:</p>
+    <ul>
+      <li><code>JsonSerializer.Serialize</code> без настроек превращает <code>&lt;</code> в
+        <code>\u003C</code> — это защита от вставки JSON в HTML-страницу, а не от XSS;</li>
+      <li>minimal API ставит в настройках JSON <code>JavaScriptEncoder.UnsafeRelaxedJsonEscaping</code>,
+        поэтому <code>Results.Json</code> отдаёт <code>&lt;</code> как есть — это и есть B4 выше;</li>
+      <li><code>Newtonsoft.Json</code> по умолчанию ведёт себя так же.</li>
+    </ul>
+    <p>И это нормально: JSON — данные, а не разметка. Защищает <strong>тот, кто вставляет данные в HTML</strong>:
+      Razor и React экранируют сами, <code>Html.Raw</code>, <code>dangerouslySetInnerHTML</code> и
+      <code>innerHTML</code> — нет. Второй слой — CSP и заголовки (ниже): они ловят XSS там, где экранирование
+      где-то пропустили. Если HTML от пользователя всё же нужно рендерить, его прогоняют через санитайзер с
+      белым списком тегов, а не чистят регулярками.</p>
 
     <h2>CSRF: почему cookie-аутентификации нужен токен</h2>
     <p>Cookie браузер прикладывает к запросу автоматически, в том числе к запросу с чужого сайта. Защита —
