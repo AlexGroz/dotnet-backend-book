@@ -252,9 +252,9 @@ bidi &lt;- 30</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Сервер: server streaming и двунаправленный вызов</p>
-      <pre><code class="language-csharp">// переопределяем метод сгенерированного базового класса — это server streaming
+      <pre><code class="language-csharp">// переопределяем метод сгенерированного базового класса — это server streaming;
+// аргументы — запрос клиента, поток для ответов и контекст вызова (отмена, метаданные)
 public override async Task Subscribe(
-    // запрос клиента, поток для ответов и контекст вызова (отмена, метаданные)
     RangeRequest request, IServerStreamWriter&lt;Point&gt; responseStream, ServerCallContext context)
 {
     // ровно столько сообщений, сколько запросил клиент
@@ -267,11 +267,10 @@ public override async Task Subscribe(
     }
 }
 
-// bidi: читаем и пишем одновременно
+// bidi: читаем и пишем одновременно; аргументы — поток входящих, поток исходящих
+// и контекст вызова (в нём отмена, дедлайны, метаданные)
 public override async Task Duplex(
-    // потоки входящих и исходящих сообщений живут в одном вызове
     IAsyncStreamReader&lt;Point&gt; requestStream, IServerStreamWriter&lt;Point&gt; responseStream,
-    // контекст вызова: отмена, дедлайны, метаданные
     ServerCallContext context)
 {
     // читаем, пока клиент не закроет свой поток
@@ -296,6 +295,19 @@ HTTP/2 error code 'HTTP_1_1_REQUIRED' (0xd). (HttpProtocolError)")</code></pre>
       <code>WebSockets</code>), умеет переподключаться и даёт две модели — вызовы методов хаба и
       <strong>стриминг</strong> в обе стороны. Сервер:</p>
     <div class="codewrap">
+      <p class="cap">Сервер, часть 1: SignalR в DI и адрес хаба</p>
+      <pre><code class="language-csharp">// SignalR в DI: он добавляет свои сервисы и принимает соединения по протоколу хаба
+builder.Services.AddSignalR();
+
+// собираем приложение…
+var app = builder.Build();
+// …и публикуем хаб по адресу /hub — этот же путь клиент указывает в WithUrl
+app.MapHub&lt;TelemetryHub&gt;("/hub");</code></pre>
+      <p class="cap">Без <code>MapHub</code> класса хаба в приложении нет: клиент получит 404 на
+        <code>/hub/negotiate</code></p>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Сервер, часть 2: сам хаб</p>
       <pre><code class="language-csharp">// using Microsoft.AspNetCore.Http.Connections.Features;
 // хаб — класс на каждый вызов; состояние между вызовами не живёт
 public sealed class TelemetryHub : Hub
@@ -303,10 +315,10 @@ public sealed class TelemetryHub : Hub
     // обычный вызов клиент → сервер, ответ только вызвавшему
     public Task Push(string text)
     {
-        // узнаём, какой транспорт выбрал SignalR (в прогоне — WebSockets)
-        var t = Context.Features.Get&lt;IHttpTransportFeature&gt;();
-        // печатаем транспорт в лог сервера
-        Console.WriteLine($"  [hub] transport = {t?.TransportType}");
+        // транспорт текущего соединения: фича HTTP-соединения, а не объект SignalR
+        var transport = Context.Features.Get&lt;IHttpTransportFeature&gt;();
+        // печатаем в лог, что выбрал SignalR: WebSockets, ServerSentEvents или LongPolling
+        Console.WriteLine($"  [hub] transport = {transport?.TransportType}");
         // отвечаем только тому клиенту, который вызвал метод
         return Clients.Caller.SendAsync("tick", $"echo: {text}");
     }
@@ -326,7 +338,7 @@ public sealed class TelemetryHub : Hub
 }</code></pre>
     </div>
     <div class="codewrap">
-      <p class="cap">Клиент и его вывод</p>
+      <p class="cap">Клиент: соединение с <code>/hub</code>, вызов <code>Push</code> и стриминг <code>Counter</code></p>
       <pre><code class="language-csharp">// соединение с хабом по адресу 5301, где слушает SignalR
 var hub = new HubConnectionBuilder().WithUrl("http://127.0.0.1:5301/hub").Build();
 // подписываемся на сообщения "tick" от сервера
@@ -334,20 +346,38 @@ hub.On&lt;string&gt;("tick", m =&gt; Console.WriteLine($"signalr:          {m}")
 // устанавливаем соединение: здесь же согласуется транспорт
 await hub.StartAsync();
 
-// обычный вызов метода хаба и ожидание ответа
+// вызываем метод хаба по имени: "Push" ↔ public Task Push(string text)
 await hub.InvokeAsync("Push", "привет");
-// стриминг: сервер присылает поток значений, читаем его как IAsyncEnumerable
+// стриминг: "Counter" ↔ Counter(int count, …), тройка уходит в count
 await foreach (var n in hub.StreamAsync&lt;int&gt;("Counter", 3))
     // печатаем каждый пришедший кадр
     Console.WriteLine($"signalr stream:   {n}");</code></pre>
     </div>
     <div class="codewrap">
+      <p class="cap">Что напечатали клиент и сервер</p>
       <pre><code class="language-text">signalr:          echo: привет
 signalr stream:   1
 signalr stream:   2
 signalr stream:   3
   [hub] transport = WebSockets          ← строка из лога сервера</code></pre>
     </div>
+    <p>Связка «класс хаба ↔ клиент» держится на трёх строках, и все три — строки, а не символы:
+      <code>MapHub&lt;TelemetryHub&gt;("/hub")</code> ↔ <code>WithUrl("…/hub")</code>,
+      <code>InvokeAsync("Push", …)</code> ↔ <code>public Task Push(string text)</code>,
+      <code>StreamAsync&lt;int&gt;("Counter", 3)</code> ↔ <code>Counter(int count, …)</code>. Компилятор эти
+      имена не сверяет: опечатка в <code>"Push"</code> собирается молча и падает только в рантайме —
+      проверено, клиент получает
+      <code>HubException: Failed to invoke 'Psuh' due to an error on the server. Method does not exist.</code>
+      Поэтому вызовы хаба прячут за типизированной обёрткой (сгенерированный клиент или свой интерфейс):
+      тогда переименование метода ломает сборку, а не прод.</p>
+    <p>Строка <code>[hub] transport = WebSockets</code> — ответ на вопрос «какой транспорт выбрал SignalR»:
+      <code>Context.Features.Get&lt;IHttpTransportFeature&gt;()</code> отдаёт фичу HTTP-соединения, а её
+      <code>TransportType</code> — значение перечисления <code>HttpTransportType</code>
+      (<code>WebSockets</code>, <code>ServerSentEvents</code>, <code>LongPolling</code>); к API хаба оно
+      отношения не имеет. Переменная нужна ровно для этой строки лога: ответ
+      <code>Clients.Caller.SendAsync</code> от транспорта не зависит — в этом и смысл SignalR, один и тот же
+      код хаба работает поверх любого из транспортов. Если метод хаба начинает ветвиться по транспорту,
+      значит логика опирается на то, чего SignalR не гарантирует: у другого клиента транспорт будет иным.</p>
     <p>Обратите внимание на две вещи. Первая: на сервере стриминг — это обычный
       <code>IAsyncEnumerable&lt;T&gt;</code> с <code>[EnumeratorCancellation]</code>, то есть тот же приём,
       что и при отдаче данных в HTTP (глава 13). Вторая: <strong>хаб создаётся на каждый вызов</strong> —
