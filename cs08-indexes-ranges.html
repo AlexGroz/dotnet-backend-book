@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 8 · Индексы и диапазоны: ^, .. и срезы без копирования</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="csharp.html">← Оглавление</a>
+  <span class="booktitle">C#: язык и типы</span>
+  <a href="cs09-collections.html"><span class="sp">Глава 9. Коллекции: generic против non-generic</span> →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">C# · Часть I · Как устроена память</div>
+    <h1>Глава 8. Индексы и диапазоны: <code>^</code>, <code>..</code> и срезы без копирования</h1>
+    <p class="sublead">«Последний элемент», «кусок с третьего по пятый», «хвост строки» — три задачи, которые до
+      C# 8 решались арифметикой по <code>Length</code> и вызовами <code>Substring</code>/<code>Array.Copy</code>.
+      Здесь разбираем <code>Index</code> (<code>^</code>) и <code>Range</code> (<code>..</code>): что они значат,
+      где границы, что копируется, а что нет. Все выводы и замеры — с запуска на .NET 8 (Release).</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Зачем это, если <code>arr[arr.Length - 1]</code> и так работает</h2>
+    <p>Обе записи дают одно и то же значение — вопрос в том, чем за это платят. Слева ручная арифметика: её надо
+      прочитать, в ней легко ошибиться на единицу, и для каждой формы своя функция (<code>Array.Copy</code>,
+      <code>Substring</code>). Справа <code>^</code> и <code>..</code> — те же действия, но записаны там, где
+      происходит доступ к данным.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// исходные данные: пять сегментов пути
+var arr = new[] { "a", "b", "c", "d", "e" };
+// и строка, которую будем резать
+var s = "2026-11-30";
+// было: последний элемент — арифметика по Length
+var last1 = arr[arr.Length - 1];
+// было: предпоследний — тоже через Length
+var prev1 = arr[arr.Length - 2];
+// было: диапазон — сначала пустой массив под результат
+var oldSlice = new string[2];
+// было: копирование Array.Copy(источник, откуда, куда, сколько)
+Array.Copy(arr, 1, oldSlice, 0, 2);
+// было: часть строки — Substring(начало, длина)
+var oldPart = s.Substring(5, 2);
+// стало: последний элемент через ^ (с конца)
+var last2 = arr[^1];
+// стало: предпоследний элемент
+var prev2 = arr[^2];
+// стало: диапазон [1..3) — два элемента
+var newSlice = arr[1..3];
+// стало: часть строки как диапазон
+var newPart = s[5..7];
+// было: собираем строку из старых значений
+Console.WriteLine($"было: {last1} {prev1} [{string.Join(",", oldSlice)}] {oldPart}");
+// стало: то же самое из новых
+Console.WriteLine($"стало: {last2} {prev2} [{string.Join(",", newSlice)}] {newPart}");</code></pre>
+      <pre><code class="language-text">было: e d [b,c] 11
+стало: e d [b,c] 11</code></pre>
+      <p class="cap">Вывод стенда: четыре строки с <code>Array.Copy</code>/<code>Substring</code> дали то же, что
+        два выражения с <code>^</code> и <code>..</code></p>
+    </div>
+    <p>Что именно даёт новая запись:</p>
+    <ul>
+      <li><strong>Граница видна на месте доступа.</strong> <code>arr[1..3]</code> читается как «с первого по
+        третий, не включая третий», а не «<code>Copy</code> с индекса 1, два элемента» — второй вариант надо
+        держать в голове, чтобы понять, что попадёт в результат.</li>
+      <li><strong>Один набор операторов на все типы.</strong> Массив, <code>string</code>,
+        <code>Span&lt;T&gt;</code> и <code>List&lt;T&gt;</code> понимают <code>^</code> и <code>..</code>; с
+        ручными вызовами пришлось бы помнить <code>Array.Copy</code>, <code>Substring</code>,
+        <code>Slice</code> и <code>GetRange</code>.</li>
+      <li><strong>Ошибку видно раньше.</strong> <code>^0</code> и <code>arr[2..1]</code> — это исключение сразу,
+        а не «тихо пустой результат» (границы разобраны ниже).</li>
+      <li><strong>Можно вообще не копировать.</strong> Срез на <code>Span&lt;T&gt;</code> — это окно в те же
+        данные: 0 байт на миллион срезов против 64 МБ у массива (замер ниже).</li>
+    </ul>
+
+    <h2><code>Index</code>: <code>^1</code> — это <code>Length - 1</code>, а не «минус один»</h2>
+    <p><code>^n</code> означает «n-й с конца, считая с единицы»: <code>^1</code> — последний элемент,
+      <code>^2</code> — предпоследний. Внутри это вычитание: для массива длиной 5 выражение <code>^1</code>
+      превращается в индекс 4. Поэтому <code>^0</code> — не «последний», а «на один за концом»: 5 − 0 = 5.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// массив из пяти элементов
+var arr = new[] { "a", "b", "c", "d", "e" };
+// ^1 — последний элемент, ^2 — предпоследний
+Console.WriteLine($"arr[^1]={arr[^1]} arr[^2]={arr[^2]}");
+// ^0 — это Length - 0 = 5, то есть выход за границу
+try { _ = arr[^0]; } catch (Exception ex) { Console.WriteLine($"arr[^0]: {ex.GetType().Name}: {ex.Message}"); }
+// ^6 при длине 5 — тоже выход за границу
+try { _ = arr[^6]; } catch (Exception ex) { Console.WriteLine($"arr[^6]: {ex.GetType().Name}: {ex.Message}"); }
+// Index — структура: смещение можно посчитать вручную через GetOffset
+Index last = ^1;
+// печатаем сам Index и посчитанное смещение
+Console.WriteLine($"last={last}, GetOffset({arr.Length})={last.GetOffset(arr.Length)}");</code></pre>
+      <pre><code class="language-text">arr[^1]=e arr[^2]=d
+arr[^0]: IndexOutOfRangeException: Index was outside the bounds of the array.
+arr[^6]: IndexOutOfRangeException: Index was outside the bounds of the array.
+last=^1, GetOffset(5)=4</code></pre>
+      <p class="cap">Вывод стенда: <code>^1</code> — это индекс 4, <code>^0</code> — индекс 5 при длине 5</p>
+    </div>
+    <table>
+      <thead><tr><th>Запись</th><th>То же самое</th><th>При длине 5</th></tr></thead>
+      <tbody>
+        <tr><td><code>arr[^1]</code></td><td><code>arr[arr.Length - 1]</code></td><td>индекс 4, элемент
+          <code>e</code></td></tr>
+        <tr><td><code>arr[^2]</code></td><td><code>arr[arr.Length - 2]</code></td><td>индекс 3, элемент
+          <code>d</code></td></tr>
+        <tr><td><code>arr[^5]</code></td><td><code>arr[arr.Length - 5]</code></td><td>индекс 0, элемент
+          <code>a</code></td></tr>
+        <tr><td><code>arr[^0]</code></td><td><code>arr[arr.Length]</code></td><td><code>IndexOutOfRangeException</code></td></tr>
+        <tr><td><code>arr[-1]</code></td><td>—</td><td>компилируется, но падает:
+          <code>IndexOutOfRangeException</code> и предупреждение CS0251</td></tr>
+      </tbody>
+    </table>
+    <p>Три следствия, на которых спотыкаются:</p>
+    <ul>
+      <li><strong>Привычка из Python не работает.</strong> Там последний элемент — <code>a[-1]</code>; в C# минус
+        в индексаторе — обычное число: <code>arr[-1]</code> компилятор пропустит с предупреждением CS0251
+        («indexing an array with a negative index»), а в рантайме будет <code>IndexOutOfRangeException</code>.
+        С конца — только <code>^</code>.</li>
+      <li><strong><code>^0</code> — не «последний».</strong> Нумерация с конца начинается с единицы;
+        <code>^0</code> всегда за границей, и это самый частый <em>off-by-one</em> в новом синтаксисе.</li>
+      <li><strong><code>Index</code> работает не только с массивом.</strong> <code>s[^1]</code>,
+        <code>span[^1]</code> и <code>list[^1]</code> дают последний элемент так же: на стенде
+        <code>s[^1]=0</code> (последний символ даты), <code>span[^1]=0</code>, <code>list[^1]=4</code>.</li>
+    </ul>
+
+    <h2><code>Range</code>: <code>a..b</code> — это всегда <code>[a; b)</code></h2>
+    <p>Диапазон задаёт два конца, и правый конец <strong>не включается</strong>: <code>arr[1..3]</code> — элементы
+      с индексами 1 и 2, их 3 − 1 = 2. Любой конец можно опустить, а оба конца — задать через <code>^</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// массив из пяти элементов
+var arr = new[] { "a", "b", "c", "d", "e" };
+// [1..3): элементы с индексами 1 и 2, третий не входит
+Console.WriteLine($"arr[1..3]={string.Join(",", arr[1..3])}");
+// начало опущено: первые два элемента
+Console.WriteLine($"arr[..2]={string.Join(",", arr[..2])}");
+// конец опущен: с третьего до конца
+Console.WriteLine($"arr[3..]={string.Join(",", arr[3..])}");
+// оба опущены: весь массив целиком
+Console.WriteLine($"arr[..].Length={arr[..].Length}");
+// конец и начало заданы через ^: последние два элемента
+Console.WriteLine($"arr[^2..]={string.Join(",", arr[^2..])}");
+// оба конца с конца: с третьего с конца по второй с конца
+Console.WriteLine($"arr[^3..^1]={string.Join(",", arr[^3..^1])}");
+// Range — значение: у него есть ToString и GetOffsetAndLength
+Range middle = 1..3;
+// печатаем Range: ToString даёт «1..3»
+Console.WriteLine($"Range: {middle}");
+// (начало, длина) считаются от длины коллекции: для 5 элементов это (1, 2)
+var (offset, length) = middle.GetOffsetAndLength(arr.Length);
+// печатаем пересчёт в пару «смещение, длина»
+Console.WriteLine($"GetOffsetAndLength(5)=({offset},{length})");</code></pre>
+      <pre><code class="language-text">arr[1..3]=b,c
+arr[..2]=a,b
+arr[3..]=d,e
+arr[..].Length=5
+arr[^2..]=d,e
+arr[^3..^1]=c,d
+Range: 1..3
+GetOffsetAndLength(5)=(1,2)</code></pre>
+      <p class="cap">Вывод стенда: полуинтервал, открытые концы и <code>^</code> внутри диапазона</p>
+    </div>
+    <table>
+      <thead><tr><th>Форма</th><th>Что означает</th><th>Длина при <code>Length = 5</code></th></tr></thead>
+      <tbody>
+        <tr><td><code>arr[a..b]</code></td><td>с индекса <code>a</code> по <code>b − 1</code></td><td><code>b − a</code></td></tr>
+        <tr><td><code>arr[..b]</code></td><td>первые <code>b</code> элементов</td><td><code>b</code></td></tr>
+        <tr><td><code>arr[a..]</code></td><td>с индекса <code>a</code> до конца</td><td><code>Length − a</code></td></tr>
+        <tr><td><code>arr[..]</code></td><td>всё содержимое</td><td><code>Length</code></td></tr>
+        <tr><td><code>arr[^k..]</code></td><td>последние <code>k</code> элементов</td><td><code>k</code></td></tr>
+        <tr><td><code>arr[^a..^b]</code></td><td>от <code>Length − a</code> до <code>Length − b − 1</code></td><td><code>a − b</code></td></tr>
+      </tbody>
+    </table>
+
+    <h2>Границы: пустой диапазон можно, перевёрнутый — нет</h2>
+    <p>Диапазон проверяется целиком, до всякого доступа к элементам. Пустой допустим только один — когда начало
+      равно концу. Если начало правее конца, длина получается отрицательной, и это исключение, а не пустой
+      результат.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// массив из пяти элементов
+var arr = new[] { "a", "b", "c", "d", "e" };
+// начало равно концу: пустой диапазон, длина 0
+try { Console.WriteLine($"arr[3..3].Length={arr[3..3].Length}"); } catch (Exception ex) { Console.WriteLine($"arr[3..3]: {ex.GetType().Name}"); }
+// перевёрнутый диапазон: длина -1, поэтому исключение
+try { Console.WriteLine($"arr[2..1].Length={arr[2..1].Length}"); } catch (Exception ex) { Console.WriteLine($"arr[2..1]: {ex.GetType().Name}: {ex.Message}"); }
+// выход за правую границу массива
+try { Console.WriteLine($"arr[..10].Length={arr[..10].Length}"); } catch (Exception ex) { Console.WriteLine($"arr[..10]: {ex.GetType().Name}: {ex.Message}"); }
+// выход за границу, заданный через ^
+try { Console.WriteLine($"arr[^6..].Length={arr[^6..].Length}"); } catch (Exception ex) { Console.WriteLine($"arr[^6..]: {ex.GetType().Name}: {ex.Message}"); }</code></pre>
+      <pre><code class="language-text">arr[3..3].Length=0
+arr[2..1]: ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'length')
+arr[..10]: ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'length')
+arr[^6..]: ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'length')</code></pre>
+      <p class="cap">Вывод стенда: пустой диапазон даёт 0, «наоборот» и выход за конец —
+        <code>ArgumentOutOfRangeException</code></p>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// тот же перевёрнутый диапазон, но получатели другие: Span и строка
+var data = new int[1000];
+// строка для проверки границ
+var s = "2026-11-30";
+// Span: тип исключения тот же, текст — без имени параметра
+try { _ = data.AsSpan()[2..1]; } catch (Exception ex) { Console.WriteLine($"span[2..1]: {ex.GetType().Name}: {ex.Message}"); }
+// string: своё сообщение про отрицательную длину, перевод строки заменён на пробел
+try { _ = s[2..1]; } catch (Exception ex) { Console.WriteLine($"s[2..1]: {ex.GetType().Name}: {ex.Message.Replace(Environment.NewLine, " ")}"); }
+// string: выход за конец строки — третье по счёту сообщение
+try { _ = s[..11]; } catch (Exception ex) { Console.WriteLine($"s[..11]: {ex.GetType().Name}: {ex.Message}"); }</code></pre>
+      <pre><code class="language-text">span[2..1]: ArgumentOutOfRangeException: Specified argument was out of the range of valid values.
+s[2..1]: ArgumentOutOfRangeException: length ('-1') must be a non-negative value. (Parameter 'length') Actual value was -1.
+s[..11]: ArgumentOutOfRangeException: Index and length must refer to a location within the string. (Parameter 'length')</code></pre>
+      <p class="cap">Вывод стенда: тип один — <code>ArgumentOutOfRangeException</code>, а текст зависит от того,
+        кто режет</p>
+    </div>
+    <p>Практические следствия:</p>
+    <ul>
+      <li><strong>Тип исключения другой, чем у индекса.</strong> <code>arr[10]</code> — это
+        <code>IndexOutOfRangeException</code>, а <code>arr[..10]</code> — <code>ArgumentOutOfRangeException</code>.
+        <code>catch</code>, написанный под первое, второе не поймает.</li>
+      <li><strong>Границы проверяются до копирования.</strong> Копия не создаётся: <code>arr[..10]</code> упал
+        раньше, чем что-то выделилось.</li>
+      <li><strong>Правило одно: длина = <code>b − a</code>.</strong> Пустой диапазон (<code>a == b</code>) даёт
+        длину 0, <code>a &gt; b</code> — отрицательную длину и исключение; проверять «а не наоборот ли» руками
+        не нужно.</li>
+    </ul>
+
+    <h2>Копия или окно: массив, строка, List и Span</h2>
+    <p>Синтаксис один, а поведение у получателей разное. Массив, строка и <code>List&lt;T&gt;</code> при срезе
+      <strong>выделяют новый объект</strong> и копируют в него данные; <code>Span&lt;T&gt;</code> и
+      <code>ReadOnlySpan&lt;T&gt;</code> возвращают <strong>окно</strong> в те же данные — без единой аллокации.
+      Замер на одном и том же срезе в цикле на миллион итераций:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// тысяча int — данные, которые будем резать
+var data = new int[1000];
+// миллион повторов: на такой разнице аллокации видно сразу
+const int N = 1_000_000;
+// sink не даёт компилятору выбросить цикл как бесполезный
+long sink = 0;
+// счётчик выделенной памяти до цикла по массиву
+var a0 = GC.GetAllocatedBytesForCurrentThread();
+// массив: каждый срез — новый массив из десяти int
+for (var i = 0; i < N; i++) sink += data[10..20].Length;
+// сколько байт выделил миллион срезов массива
+var allocArray = GC.GetAllocatedBytesForCurrentThread() - a0;
+// Span: окно над теми же данными, без копирования
+var span = data.AsSpan();
+// счётчик памяти до цикла по Span
+var a1 = GC.GetAllocatedBytesForCurrentThread();
+// Span: срез — это смещение и длина, данные остаются на месте
+for (var i = 0; i < N; i++) sink += span[10..20].Length;
+// сколько байт выделил миллион срезов Span (ожидаем ноль)
+var allocSpan = GC.GetAllocatedBytesForCurrentThread() - a1;
+// sink нужен, чтобы цикл не выбросили как бесполезный
+Console.WriteLine($"массив: {allocArray} Б, span: {allocSpan} Б, sink={sink}");</code></pre>
+      <pre><code class="language-text">массив: 64000000 Б, span: 0 Б, sink=20000000</code></pre>
+      <p class="cap">Вывод стенда: 64 МБ против нуля на одних и тех же срезах</p>
+    </div>
+    <p>64 000 000 байт на 1 000 000 вызовов — это 64 байта за срез, ровно новый <code>int[10]</code>: 24 байта
+      заголовка объекта плюс 40 байт данных (4 байта на элемент). Срез на <code>Span</code> не выделяет ничего:
+      <code>Span&lt;T&gt;</code> — <code>ref struct</code> из двух полей (ссылка на данные и длина), он живёт на
+      стеке, и «срез» — это те же два поля с другими значениями (подробности — глава 7).</p>
+    <p>Отсюда правило: там, где срез нужен только для чтения и живёт недолго (разбор строки, путь запроса, парсинг
+      протокола), берут <code>Span</code>; там, где результат возвращают наружу как обычный объект, — массив или
+      строку, и платят за копию.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// строка даты и миллион срезов по ней
+var s = "2026-11-30";
+// миллион повторов, чтобы аллокации стали заметны
+const int N = 1_000_000;
+// sink не даёт выбросить циклы как бесполезные
+long sink = 0;
+// счётчик памяти до цикла с Substring
+var t0 = GC.GetAllocatedBytesForCurrentThread();
+// Substring(начало, длина) — новая строка на каждый вызов
+for (var i = 0; i < N; i++) sink += s.Substring(5, 2).Length;
+// сколько байт выделил цикл с Substring
+var allocSubstring = GC.GetAllocatedBytesForCurrentThread() - t0;
+// счётчик памяти до цикла с диапазоном
+var t1 = GC.GetAllocatedBytesForCurrentThread();
+// s[5..7] — тоже новая строка: тот же результат, что у Substring
+for (var i = 0; i < N; i++) sink += s[5..7].Length;
+// сколько байт выделил цикл с s[5..7]
+var allocRange = GC.GetAllocatedBytesForCurrentThread() - t1;
+// счётчик памяти до цикла со Span
+var t2 = GC.GetAllocatedBytesForCurrentThread();
+// AsSpan()[5..7] — окно по символам, строки не создаётся
+for (var i = 0; i < N; i++) sink += s.AsSpan()[5..7].Length;
+// сколько байт выделил цикл со срезом Span (ожидаем ноль)
+var allocSpan = GC.GetAllocatedBytesForCurrentThread() - t2;
+// вывод: два первых способа копируют одинаково, третий — не копирует
+Console.WriteLine($"Substring={allocSubstring} Б, s[5..7]={allocRange} Б, AsSpan()[5..7]={allocSpan} Б, sink={sink}");</code></pre>
+      <pre><code class="language-text">Substring=32000000 Б, s[5..7]=32000000 Б, AsSpan()[5..7]=0 Б, sink=6000000</code></pre>
+      <p class="cap">Вывод стенда: 32 байта за двухсимвольную строку — и ноль у среза на
+        <code>ReadOnlySpan&lt;char&gt;</code></p>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// массив: срез — копия
+var arr = new[] { "a", "b", "c", "d", "e" };
+// берём копию двух элементов
+var slice = arr[1..3];
+// правим копию — исходный массив не меняется
+slice[0] = "X";
+// Span: срез — окно в тот же массив
+var buffer = new[] { 1, 2, 3, 4, 5 };
+// окно на те же данные — без копирования
+var window = buffer.AsSpan()[1..3];
+// правим окно — меняется исходный массив
+window[0] = 99;
+// вывод: копия живёт отдельно, окно смотрит в те же байты
+Console.WriteLine($"slice={string.Join(",", slice)}, arr={string.Join(",", arr)}");
+// печатаем буфер и окно: запись через окно видна в буфере
+Console.WriteLine($"buffer={string.Join(",", buffer)}, window={string.Join(",", window.ToArray())}");</code></pre>
+      <pre><code class="language-text">slice=X,c, arr=a,b,c,d,e
+buffer=1,99,3,4,5, window=99,3</code></pre>
+      <p class="cap">Вывод стенда: запись в срез массива не видна, запись в срез <code>Span</code> — видна</p>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// у List&lt;T&gt; диапазон поддержан методом Slice(int, int) — компилятор вызывает его
+var list = new List&lt;int&gt; { 1, 2, 3, 4 };
+// срез списка — новый List из двух элементов, а не окно
+var part = list[1..3];
+// печатаем тип, количество и элементы среза
+Console.WriteLine($"part: {part.GetType().Name}, Count={part.Count}, {string.Join(",", part)}");
+// правка среза не меняет исходный список: это копия
+part[0] = 99;
+// печатаем срез и исходный список после правки
+Console.WriteLine($"после part[0]=99: part={string.Join(",", part)}, list={string.Join(",", list)}");</code></pre>
+      <pre><code class="language-text">part: List`1, Count=2, 2,3
+после part[0]=99: part=99,3, list=1,2,3,4</code></pre>
+      <p class="cap">Вывод стенда: у <code>List&lt;T&gt;</code> срез тоже копия, хотя синтаксис тот же</p>
+    </div>
+    <p>А эти три случая не соберутся — и это полезно знать, чтобы не искать ошибку в рантайме:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Dictionary: индексатор принимает ключ int, а не диапазон
+var dict = new Dictionary&lt;int, int&gt;();
+// ошибка: Range в индексатор словаря не подходит
+_ = dict[1..2];
+// IList&lt;int&gt;: индексатор объявлен как this[int] — Range к нему не подходит
+IList&lt;int&gt; asIList = new List&lt;int&gt; { 1, 2, 3 };
+// ошибка: интерфейс знает только this[int]
+_ = asIList[1..2];
+// Queue&lt;T&gt;: индексатора нет вовсе
+var queue = new Queue&lt;int&gt;();
+// ошибка: у очереди индексатора нет вовсе
+_ = queue[1..2];</code></pre>
+      <pre><code class="language-text">error CS1503: Argument 1: cannot convert from 'System.Range' to 'int'
+error CS1503: Argument 1: cannot convert from 'System.Range' to 'int'
+error CS0021: Cannot apply indexing with [] to an expression of type 'Queue&lt;int&gt;'</code></pre>
+      <p class="cap">Вывод компилятора (путь к файлу сокращён): диапазон работает только у типов, у которых есть
+        <code>Slice</code> или индексатор с <code>Range</code></p>
+    </div>
+    <table>
+      <thead><tr><th>Получатель</th><th>Что делает <code>[a..b]</code></th><th>Цена (по замеру)</th></tr></thead>
+      <tbody>
+        <tr><td><code>T[]</code></td><td>новый массив, копия элементов</td><td>64 Б на <code>int[10]</code></td></tr>
+        <tr><td><code>string</code></td><td>новая строка (тот же результат, что у <code>Substring</code>)</td>
+          <td>32 Б на два символа</td></tr>
+        <tr><td><code>Span&lt;T&gt;</code>, <code>ReadOnlySpan&lt;T&gt;</code></td><td>окно: смещение и длина</td>
+          <td>0 Б</td></tr>
+        <tr><td><code>List&lt;T&gt;</code></td><td>новый <code>List&lt;T&gt;</code> через
+          <code>Slice(int, int)</code></td><td>копия элементов</td></tr>
+        <tr><td><code>Dictionary&lt;TKey,TValue&gt;</code>, <code>IList&lt;T&gt;</code>, <code>Queue&lt;T&gt;</code></td>
+          <td>не компилируется: <code>CS1503</code> или <code>CS0021</code></td><td>—</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Где ещё встречаются две точки</h2>
+    <p>В C# у <code>..</code> два разных смысла, и путаница между ними — частая ошибка при чтении чужого кода:</p>
+    <table>
+      <thead><tr><th>Где</th><th>Что значит <code>..</code></th><th>Глава</th></tr></thead>
+      <tbody>
+        <tr><td><code>arr[1..3]</code></td><td>диапазон: пара «начало и конец», значение типа
+          <code>Range</code></td><td>эта</td></tr>
+        <tr><td><code>["orders", .. var rest]</code></td><td>list-паттерн: «здесь любой остаток
+          последовательности»</td><td>глава 26</td></tr>
+      </tbody>
+    </table>
+    <p>В list-паттерне <code>..</code> ничего не режет: он говорит «на этом месте ноль или больше элементов».
+      Синтаксис похож, смысл другой — в первом случае создаётся значение <code>System.Range</code>, во втором
+      появляется переменная с остатком.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Range — обычное значение: сохранили в переменную и применили к массиву
+var lastTwo = ^2..;
+// массив, к которому применим сохранённый Range
+var arr = new[] { "a", "b", "c", "d", "e" };
+// печатаем Range и результат его применения
+Console.WriteLine($"lastTwo={lastTwo}, arr[lastTwo]={string.Join(",", arr[lastTwo])}");
+// GetOffsetAndLength переводит Range в пару «смещение, длина» для конкретной длины
+var (offset, length) = lastTwo.GetOffsetAndLength(arr.Length);
+// печатаем пару, которую получили для пяти элементов
+Console.WriteLine($"offset={offset}, length={length}");</code></pre>
+      <pre><code class="language-text">lastTwo=^2..^0, arr[lastTwo]=d,e
+offset=3, length=2</code></pre>
+      <p class="cap">Вывод стенда: открытый конец печатается как <code>^0</code>, а для массива из пяти элементов
+        пара получается (3, 2)</p>
+    </div>
+
+    <div class="box warn">
+      <span class="t">Три ловушки</span>
+      <ul>
+        <li><strong><code>^0</code> — не последний элемент.</strong> Нумерация с конца начинается с единицы:
+          <code>^1</code> — последний, <code>^0</code> — всегда за границей. И <code>arr[-1]</code> не спасёт:
+          это обычный индекс, компилятор даст CS0251, рантайм — <code>IndexOutOfRangeException</code>.</li>
+        <li><strong>Срез массива и строки — копия на каждом вызове.</strong> В цикле по строке
+          <code>s[..4]</code> или <code>Substring</code> дают 32 байта на вызов: 32 МБ на миллион итераций. В
+          горячем пути — <code>s.AsSpan()[..4]</code>.</li>
+        <li><strong>List-паттерн — не диапазон.</strong> <code>[.., "health"]</code> из главы 26 означает «перед
+          <code>health</code> может быть что угодно», а не «срез до health»; тип и поведение другие.</li>
+      </ul>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Чек-лист</span>
+      <ol>
+        <li>Последний элемент — <code>arr[^1]</code>; <code>arr[-1]</code> и <code>arr[^0]</code> падают.</li>
+        <li>Диапазон — полуинтервал: длина <code>b − a</code>, правый конец не входит.</li>
+        <li>Пустой диапазон только при <code>a == b</code>; при <code>a &gt; b</code> —
+          <code>ArgumentOutOfRangeException</code> (не <code>IndexOutOfRangeException</code>).</li>
+        <li>Массив, строка и <code>List&lt;T&gt;</code> копируют; <code>Span</code> и
+          <code>ReadOnlySpan</code> — окно.</li>
+        <li>Часть строки в цикле — <code>AsSpan()[a..b]</code>, а не <code>s[a..b]</code>.</li>
+        <li>Увидели <code>..</code> в паттерне — это глава 26 и «остаток», а не диапазон.</li>
+      </ol>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Что спросят и как отвечать</span>
+      <ol>
+        <li><strong>«Что вернёт <code>arr[^1]</code> и чем это отличается от <code>arr[-1]</code>?»</strong> —
+          последний элемент; <code>arr[-1]</code> компилируется как обычный <code>int</code>-индекс, даёт
+          предупреждение CS0251 и падает <code>IndexOutOfRangeException</code>.</li>
+        <li><strong>«Почему <code>arr[2..1]</code> — исключение, а не пустой массив?»</strong> — длина
+          <code>b − a</code> получается −1; пустой диапазон только при равных концах.</li>
+        <li><strong>«Срез копирует данные?»</strong> — массив, строка и <code>List</code> — да (64 Б и 32 Б на
+          вызов по замеру), <code>Span</code> — нет (0 Б).</li>
+        <li><strong>«Что такое <code>Range</code> внутри?»</strong> — структура из двух <code>Index</code>;
+          <code>GetOffsetAndLength</code> переводит её в пару «смещение, длина».</li>
+        <li><strong>«Где ещё встречается <code>..</code>?»</strong> — в list-паттернах (глава 26), но там это
+          «остаток», а не диапазон.</li>
+      </ol>
+    </div>
+
+    <div class="pager">
+      <a href="cs07-ref-struct-span.html">← <span class="sp">Глава 7. ref struct и Span: окно в память без аллокаций</span></a>
+      <a href="cs09-collections.html"><span class="sp">Глава 9. Коллекции: generic против non-generic</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>

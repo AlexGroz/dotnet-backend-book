@@ -1,0 +1,699 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 26 · Паттерны сопоставления: switch-выражения, property и list-паттерны</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="csharp.html">← Оглавление</a>
+  <span class="booktitle">C#: язык и типы</span>
+  <a href="cs27-nullable-reference-types.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">C# · Часть IV · Современный C#: паттерны и nullability</div>
+    <h1>Глава 26. Паттерны сопоставления: switch-выражения, property и list-паттерны</h1>
+    <p class="sublead">Паттерн — это проверка формы значения вместе с извлечением данных из него. Разбираем
+      реляционные, логические, property-, type- и list-паттерны, порядок ветвей и то, что всё это стоит в рантайме.
+      Все выводы и замеры — с запуска на .NET 8 (Release).</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Что умеет паттерн</h2>
+    <table>
+      <thead><tr><th>Паттерн</th><th>Пример</th><th>Что делает</th></tr></thead>
+      <tbody>
+        <tr><td>Константа</td><td><code>0</code>, <code>"orders"</code>, <code>null</code></td><td>сравнение с
+          константой; для <code>null</code> — без вызова перегруженного <code>==</code></td></tr>
+        <tr><td>Тип</td><td><code>int n</code></td><td>проверка типа и сразу приведение в переменную</td></tr>
+        <tr><td>Реляционный</td><td><code>&gt; 1000</code>, <code>&lt;= 0</code></td><td>сравнение значения</td></tr>
+        <tr><td>Логический</td><td><code>&gt; 0 and &lt;= 1000</code>, <code>not null</code></td><td>комбинирование
+          паттернов</td></tr>
+        <tr><td>Свойства</td><td><code>{ Total: &gt; 100_000, Lines: &gt; 5 }</code></td><td>проверка свойств без
+          ручных <code>if</code></td></tr>
+        <tr><td>Позиционный</td><td><code>Point(var x, var y)</code></td><td>деконструкция через
+          <code>Deconstruct</code> (глава 6)</td></tr>
+        <tr><td><code>var</code> / discard</td><td><code>var rest</code>, <code>_</code></td><td>захват значения или
+          «мне не важно»</td></tr>
+        <tr><td>Список и срез</td><td><code>["orders", var id, .. var rest]</code></td><td>форма массива или
+          <code>Span</code>: длина, элементы, хвост</td></tr>
+      </tbody>
+    </table>
+    <p>Один и тот же паттерн работает в <code>is</code>, в <code>switch</code>-выражении и в
+      <code>switch</code>-инструкции; разница — в том, что выражение возвращает значение, а инструкция допускает
+      <code>break</code> и <code>goto case</code>.</p>
+
+    <h2>Зачем паттерны, если есть <code>if</code> и <code>switch</code></h2>
+    <p>Паттерны не заменяют <code>if</code> и <code>switch</code> — они меняют то, <em>что</em> вы в них пишете.
+      Обычная ветка отвечает на вопрос «истинно ли условие», ветвь с паттерном — «какой формы значение и что из него
+      можно достать». Разница видна на одной задаче: проверить тип и сразу работать со значением.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// без паттернов: проверка типа отдельно, приведение отдельно
+var value = (object)42;
+// проверка типа без паттерна: value остаётся object
+if (value is int)
+{
+    // приведение повторяет проверку и может разойтись с ней при правке
+    var n = (int)value;
+    // печатаем уже приведённую переменную
+    Console.WriteLine($"число {n}");
+}
+
+// с паттерном: проверка и приведение — одно действие, n уже int
+if (value is int number)
+{
+    // переменная существует только внутри ветви, где проверка прошла
+    Console.WriteLine($"число {number}");
+}</code></pre>
+      <pre><code class="language-text">число 42
+число 42</code></pre>
+      <p class="cap">Одно и то же, но во втором случае невозможно «проверить один тип, а привести к другому»</p>
+    </div>
+    <p>Что паттерны дают по сравнению с лестницей <code>if</code>/<code>else if</code> и обычным
+      <code>switch</code>:</p>
+    <ul>
+      <li><strong>Проверка и извлечение данных — одна конструкция.</strong> <code>o is int n</code>,
+        <code>order is { IsPaid: false } unpaid</code>, <code>path is ["orders", var id]</code>: то, что раньше
+        было «проверить, потом привести, потом разложить по переменным», теперь записывается одним условием.</li>
+      <li><strong>Компилятор проверяет полноту.</strong> Для <code>switch</code>-выражения он предупреждает
+        CS8509, если какое-то значение не покрыто, и CS8510, если ветвь недостижима (раздел о порядке ветвей).
+        Лестницу <code>if</code> он не проверяет никак: забытое условие — это тихо неверное поведение.</li>
+      <li><strong>Ветви — это правила, а не порядок вычислений.</strong> В <code>switch</code>-выражении нет
+        <code>return</code> в каждой ветви и нет забытого <code>break</code>: результат выражения нельзя
+        «не вернуть», а ветви читаются сверху вниз как список приоритетов.</li>
+      <li><strong>Код говорит о форме данных.</strong> <code>{ Total: &gt; 100_000 }</code> и
+        <code>["orders", var id, "items", ..]</code> читаются без промежуточных переменных: видно, какая форма
+        значения обрабатывается, а не какие поля и индексы дергать.</li>
+      <li><strong>Один синтаксис на все виды проверок.</strong> Тип, значение, свойства, форма последовательности —
+        всё это ветви одного <code>switch</code>, а не разные приёмы в разных местах файла.</li>
+    </ul>
+    <p>Границы применимости тоже стоит знать: на двух-трёх простых условиях обычный <code>if</code> короче и
+      понятнее, а паттерн, у которого в конце стоит <code>_</code>, ничего не проверяет — он просто обрабатывает
+      «всё остальное». Паттерны не валидируют входные данные и не заменяют проверки в домене; об этом — в конце
+      главы.</p>
+
+    <h2>Реляционные и логические паттерны вместо лестницы if</h2>
+    <p>Раньше такая задача писалась лестницей сравнений: <code>if (weight &lt; 0)</code>, потом
+      <code>else if (weight == 0)</code>, потом <code>else if (weight &gt; 0 &amp;&amp; weight &lt;= 1000)</code>.
+      В лестнице переменная повторяется в каждом условии, границы диапазона разъезжаются по разным строкам, а
+      «последний <code>else</code>» легко забыть — и тогда часть значений просто не обрабатывается. Реляционный
+      паттерн (<code>&gt; 0</code>, <code>&lt;= 1000</code>) и логический (<code>and</code>, <code>or</code>,
+      <code>not</code>) позволяют записать то же самое как список интервалов, где вход указан один раз.</p>
+    <p>Что это даёт по сравнению с лестницей:</p>
+    <ul>
+      <li><strong>Диапазон — одна строка.</strong> <code>&gt; 0 and &lt;= 1000</code> нельзя «потерять половину»:
+        обе границы стоят рядом, и видно, включительны ли они (<code>&gt;</code> против <code>&gt;=</code>).</li>
+      <li><strong>Полнота проверяется.</strong> У <code>switch</code>-выражения без <code>_</code> компилятор
+        скажет, что покрыты не все значения (CS8509), и напомнит про забытый интервал. Лестницу <code>if</code>
+        он не проверяет: забытое условие — тихо неверный результат.</li>
+      <li><strong>Порядок ветвей = приоритет правил.</strong> Проверки идут сверху вниз, и это видно глазами; в
+        лестнице приоритет спрятан в порядке <code>else if</code> среди прочего кода.</li>
+      <li><strong>Результат нельзя «не вернуть».</strong> <code>switch</code>-выражение обязано дать значение на
+        каждой ветви — забытый <code>return</code> в <code>if</code>-ветви становится ошибкой компиляции, а не
+        <code>null</code> в рантайме.</li>
+    </ul>
+    <p>Ограничение: паттерны сравнивают <em>одно</em> значение. Если условия независимы (флаг из конфигурации,
+      длина списка и признак авторизации), это обычный <code>if</code> с <code>&amp;&amp;</code>; паттерн там только
+      помешает.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// метод возвращает стоимость доставки по весу в граммах
+static decimal Shipping(int weight) =&gt; weight switch
+{
+    // реляционный паттерн: отрицательный вес — ошибка вызывающего кода
+    &lt; 0 =&gt; throw new ArgumentOutOfRangeException(nameof(weight)),
+    // ровно ноль грамм — доставка бесплатная
+    0 =&gt; 0m,
+    // логический паттерн: и больше нуля, и не больше 1000 — обе границы включительны
+    &gt; 0 and &lt;= 1000 =&gt; 350m,
+    // следующая ступень: от 1001 до 5000 грамм
+    &gt; 1000 and &lt;= 5000 =&gt; 700m,
+    // discard: всё, что не совпало выше, то есть вес больше 5000
+    _ =&gt; 1500m
+};
+
+// веса на границах диапазонов: проверяем каждую ветвь
+foreach (var w in new[] { 0, 500, 1000, 1001, 5000, 5001 })
+    // печатаем вес в поле шириной 5 и стоимость доставки
+    Console.WriteLine($"вес {w,5} г -&gt; доставка {Shipping(w)} руб.");</code></pre>
+      <pre><code class="language-text">вес     0 г -&gt; доставка 0 руб.
+вес   500 г -&gt; доставка 350 руб.
+вес  1000 г -&gt; доставка 350 руб.
+вес  1001 г -&gt; доставка 700 руб.
+вес  5000 г -&gt; доставка 700 руб.
+вес  5001 г -&gt; доставка 1500 руб.</code></pre>
+    </div>
+    <p>Границы включительны так, как написано: <code>1000</code> попадает в первую ветвь
+      (<code>&gt; 0 and &lt;= 1000</code>), <code>1001</code> — во вторую. Ошибка «на единицу» здесь видна сразу,
+      потому что условие одно, а не размазано по <code>if</code>/<code>else if</code>. Исключение в
+      <code>=&gt;</code> — обычное выражение, оно бросается только при совпадении ветви.</p>
+
+    <h2>Property-паттерны: правила вместо вложенных if</h2>
+    <p>Тот же выбор стоит и здесь, только условий становится больше одного. Вложенными <code>if</code> это
+      выглядело бы так: <code>if (order != null)</code>, внутри <code>if (!order.IsPaid)</code>, иначе
+      <code>if (order.Total == 0)</code>, иначе <code>if (order.Total &gt; 100_000)</code>… Чем больше правил, тем
+      глубже вложенность, тем чаще повторяется <code>order.</code> и тем легче перепутать порядок проверок —
+      а порядок здесь и есть бизнес-логика: неоплаченный заказ не должен попасть в «пустой».</p>
+    <p>Property-паттерн описывает <em>форму объекта</em> в одной ветви: какие свойства и в каких пределах. Что это
+      даёт:</p>
+    <ul>
+      <li><strong>Плоский список правил вместо дерева.</strong> Каждое правило — одна строка, и все они на одном
+        уровне: видно и состав правил, и их приоритет.</li>
+      <li><strong>Несколько свойств — одна проверка.</strong> <code>{ Total: &gt; 10_000, Lines: &gt; 5 }</code>
+        выполняется как «оба условия одновременно», без <code>&amp;&amp;</code> и без промежуточных переменных.</li>
+      <li><strong>Объект можно захватить.</strong> Designator <code>o</code> в <code>{ Total: &gt; 100_000 } o</code>
+        даёт доступ к самому объекту в выражении ветви — без повторного приведения и без риска
+        <code>NullReferenceException</code>.</li>
+      <li><strong>Полнота снова проверяется.</strong> Для <code>Order?</code> компилятор требует ветвь
+        <code>null</code> (глава 27), а на закрытом наборе правил предупредит, если какое-то значение не покрыто.</li>
+    </ul>
+    <p>Обратная сторона — геттеры: паттерн вызывает их сам, по одному разу на проверяемое свойство в каждой
+      ветви. Если геттер дорогой (ходит в БД, считает), его значение лучше положить в переменную до
+      <code>switch</code> — об этом бокс ниже.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// позиционная запись Order объявлена в конце: типы идут после кода
+
+// описание заказа: порядок ветвей и задаёт приоритет правил
+static string Describe(Order? order) =&gt; order switch
+{
+    // константный паттерн null: параметр объявлен как Order?, поэтому ветвь обязательна
+    null =&gt; "нет заказа",
+    // property-паттерн по одному свойству: неоплаченный заказ, независимо от суммы
+    { IsPaid: false } =&gt; "не оплачен",
+    // сумма ровно ноль: стоит после оплаты, поэтому неоплаченный пустой заказ сюда не дойдёт
+    { Total: 0 } =&gt; "пустой заказ",
+    // два условия в одном паттерне и designator o: объект доступен внутри ветви
+    { Total: &gt; 100_000 } o =&gt; $"крупный заказ на {o.Total:N0}",
+    // комбинация свойств: дорогой заказ и больше пяти позиций
+    { Total: &gt; 10_000, Lines: &gt; 5 } o =&gt; $"средний заказ, много позиций ({o.Lines})",
+    // сюда попадают дорогие заказы, но с числом позиций не больше пяти
+    { Total: &gt; 10_000 } =&gt; "средний заказ",
+    // всё остальное: сумма не больше 10 000
+    _ =&gt; "мелкий заказ"
+};
+
+// пять заказов: null, неоплаченный, средний, крупный и оплаченный пустой
+Order?[] orders = [null, new Order("a", 500m, false, 2), new Order("b", 20_000m, true, 2), new Order("c", 250_000m, true, 4), new Order("d", 0m, true, 0)];
+// печатаем описание каждого заказа на своей строке
+foreach (var order in orders) Console.WriteLine(Describe(order));
+
+// позиционная запись: свойства Customer, Total, IsPaid, Lines
+record Order(string Customer, decimal Total, bool IsPaid, int Lines);</code></pre>
+      <pre><code class="language-text">нет заказа
+не оплачен
+средний заказ
+крупный заказ на 250,000
+пустой заказ</code></pre>
+    </div>
+    <p>Разбор по строкам вывода:</p>
+    <ul>
+      <li><code>null</code> — отдельная ветвь: компилятор с nullable-контекстом требует её, если параметр
+        <code>Order?</code> (глава 27).</li>
+      <li>Заказ <code>b</code> на 20 000 с двумя позициями попал в <code>{ Total: &gt; 10_000 }</code>:
+        ветвь с <code>Lines: &gt; 5</code> не совпала, и это правильно — <strong>порядок ветвей и есть
+        приоритет</strong>. Заказ <code>c</code> на 250 000 перехвачен более высокой ветвью
+        <code>{ Total: &gt; 100_000 }</code>.</li>
+      <li><code>{ Total: 0 }</code> стоит <em>после</em> проверки оплаты: неоплаченный пустой заказ будет назван
+        «не оплачен». Поменяете ветви местами — поменяется бизнес-смысл.</li>
+      <li><code>o</code> после паттерна — designator: совпавшую часть можно использовать в выражении ветви.</li>
+    </ul>
+    <div class="box note">
+      <span class="t">Геттеры вызываются на каждую проверяемую ветвь</span>
+      <p>Геттеры в property-паттерне вызываются по одному разу на проверяемое свойство в каждой ветви. Если
+        геттер дорогой (ходит в БД, считает), лучше сначала положить значение в локальную переменную — иначе
+        <code>{ Total: &gt; 100_000 }</code> и <code>{ Total: &gt; 10_000 }</code> вызовут его дважды.</p>
+    </div>
+
+    <h2>Порядок ветвей: две реакции компилятора</h2>
+    <p>Компилятор проверяет и «лишние», и «недостающие» ветви, но реагирует по-разному: недостижимая ветвь — это
+      ошибка сборки, неполное покрытие — предупреждение. Оба случая проверены на стенде.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// пример с недостижимой ветвью
+static string Describe(int x) =&gt; x switch
+{
+    // discard стоит первым и перехватывает вообще все значения
+    _ =&gt; "всё остальное",
+    // поэтому эта ветвь недостижима — компилятор выдаёт CS8510
+    &gt; 10 =&gt; "больше десяти"
+};</code></pre>
+      <pre><code class="language-text">error CS8510: The pattern is unreachable. It has already been handled by a previous arm of the switch expression or it is impossible to match.</code></pre>
+      <p class="cap">Недостижимая ветвь — ошибка: проект с таким кодом не соберётся</p>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// перебираем все три значения: последнее в ветвях не описано
+foreach (var mode in new[] { Mode.Fast, Mode.Safe, Mode.Custom })
+{
+    // печатаем описание, если ветвь нашлась
+    try { Console.WriteLine(Describe(mode)); }
+    // неполное покрытие видно только в рантайме — исключением
+    catch (Exception ex)
+    {
+        // печатаем тип исключения
+        Console.WriteLine($"исключение: {ex.GetType()}");
+        // и сообщение: в нём указано, какое значение не совпало
+        Console.WriteLine($"сообщение: {ex.Message}");
+    }
+}
+
+// switch-выражение без ветви для Mode.Custom
+static string Describe(Mode mode) =&gt; mode switch
+{
+    // покрытие неполное: значения Custom здесь нет
+    Mode.Fast =&gt; "быстро",
+    // из-за отсутствия Custom компилятор выдаст CS8509 — предупреждение, не ошибку
+    Mode.Safe =&gt; "безопасно"
+};
+
+// три значения перечисления, ни одно не объявлено «по умолчанию»
+enum Mode { Fast, Safe, Custom }</code></pre>
+      <pre><code class="language-text">быстро
+безопасно
+исключение: System.Runtime.CompilerServices.SwitchExpressionException
+сообщение: Non-exhaustive switch expression failed to match its input.
+Unmatched value was Custom.</code></pre>
+      <p class="cap">Сборка проходит, а третий вызов падает: предупреждение CS8509 — долг, который платится в рантайме</p>
+    </div>
+    <p>Само предупреждение выглядит так: <code>warning CS8509: The switch expression does not handle all possible
+      values of its input type (it is not exhaustive). For example, the pattern 'Mode.Custom' is not covered.</code>
+      Оно выдаётся на метод, а не на место вызова, поэтому искать забытую ветвь надо в самом
+      <code>switch</code>.</p>
+    <p>Отсюда практика: <code>_</code> ставят последним и осознанно; для enum и закрытых иерархий
+      <code>_</code> лучше не писать вовсе, чтобы добавление нового значения давало CS8509 на сборке, а не
+      <code>SwitchExpressionException</code> в проде. Если проект собирается с
+      <code>&lt;TreatWarningsAsErrors&gt;</code>, CS8509 становится ошибкой сборки — самый дешёвый способ поймать
+      забытую ветвь.</p>
+
+    <h2>List-паттерны: разбор пути без индексов</h2>
+    <p>«Список» здесь — не <code>List&lt;T&gt;</code>, а любая последовательность: массив, <code>Span</code>,
+      <code>ReadOnlySpan</code>. List-паттерн проверяет длину и элементы по позициям, поэтому им удобно разбирать
+      то, что приходит кусками: путь URL, набор сегментов, строку протокола. Индексы и срезы вида
+      <code>arr[1..3]</code> — отдельная тема, <a href="cs08-indexes-ranges.html">глава 8</a>.</p>
+    <p>Разберём пример по частям. <code>path</code> — массив сегментов URL: строка <code>/orders/42/items/1/2</code>,
+      разбитая по <code>/</code>, то есть <code>["orders", "42", "items", "1", "2"]</code>. Значения в кавычках
+      (<code>"orders"</code>, <code>"items"</code>, <code>"health"</code>) — не переменные, а
+      <strong>литералы</strong>: элемент совпадёт, только если он равен этой строке. <code>var id</code> — захват:
+      в переменную попадёт сегмент с этой позиции (в примере <code>"42"</code>; тип — <code>string</code>, в число
+      паттерн его не разбирает). <code>.. var rest</code> — остаток: все сегменты после <code>"items"</code>.
+      Ветвь <code>[.., "health"]</code> читается как «сколько угодно элементов, последний — <code>health</code>»,
+      поэтому <code>/internal/health</code> попадает в неё.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// маршрутизация по сегментам: массив строк разбирается list-паттернами
+static string Route(string[] path) =&gt; path switch
+{
+    // пустой массив — корень
+    [] =&gt; "корень",
+    // ровно один элемент, и он равен orders
+    ["orders"] =&gt; "список заказов",
+    // два элемента: первый orders, второй захватывается в id
+    ["orders", var id] =&gt; $"заказ {id}",
+    // четыре и больше: id захвачен, а хвост после items уходит в rest
+    ["orders", var id, "items", .. var rest] =&gt; $"заказ {id}, остаток пути: [{string.Join(", ", rest)}]",
+    // срез в начале: подходит любой путь, который заканчивается на health
+    [.., "health"] =&gt; "health в конце пути",
+    // ни одна форма не совпала
+    _ =&gt; "не найдено"
+};
+
+// шесть путей: корень, список, заказ, вложенный путь, health и неизвестный
+string[][] cases = [[], ["orders"], ["orders", "42"], ["orders", "42", "items", "1", "2"], ["internal", "health"], ["unknown", "x"]];
+// печатаем путь через / и результат разбора
+foreach (var path in cases) Console.WriteLine($"/{string.Join("/", path)} -&gt; {Route(path)}");</code></pre>
+      <pre><code class="language-text">/ -&gt; корень
+/orders -&gt; список заказов
+/orders/42 -&gt; заказ 42
+/orders/42/items/1/2 -&gt; заказ 42, остаток пути: [1, 2]
+/internal/health -&gt; health в конце пути
+/unknown/x -&gt; не найдено</code></pre>
+    </div>
+    <p><code>.. var rest</code> в паттерне — это «остаток последовательности», а не диапазон из
+      <a href="cs08-indexes-ranges.html">главы 8</a>: он забирает все элементы, которые остались после описанной
+      части. Забирает он их по-разному, и это видно замером (ниже): на <strong>массиве</strong> остаток — новый
+      массив, на <code>Span</code> — окно в те же данные.</p>
+    <p>Про порядок ветвей здесь есть деталь, которую проверяли стендом, и она не та, что кажется на первый взгляд.
+      Ветвь <code>[.., "health"]</code> «широкой» не является: она подходит только тем путям, у которых последний
+      сегмент — <code>health</code>. Если поставить её первой, <code>/orders</code>, <code>/orders/42</code> и
+      <code>/orders/42/items/1/2</code> всё равно попадут в свои ветви, а <code>/internal/health</code> — в неё.</p>
+    <p>А вот действительно широкая ветвь — <code>["orders", ..]</code>: она совпадает с любым путём, который
+      начинается с <code>orders</code>. Поставьте её выше конкретных — и компилятор поймает это ошибкой CS8510, а не
+      тихо неверным ответом:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// слишком общая ветвь поставлена выше конкретной
+static string Route(string[] path) =&gt; path switch
+{
+    // ["orders", ..] совпадает с любым путём, который начинается с orders
+    ["orders", ..] =&gt; "всё, что начинается с orders",
+    // поэтому эта ветвь недостижима — CS8510
+    ["orders", var id] =&gt; $"заказ {id}",
+    // сюда попадёт только то, что не начинается с orders
+    _ =&gt; "не найдено"
+};</code></pre>
+      <pre><code class="language-text">error CS8510: The pattern is unreachable. It has already been handled by a previous arm of the switch expression or it is impossible to match.</code></pre>
+      <p class="cap">Вывод компилятора: порядок ветвей проверяется, а не остаётся на совесть автора</p>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// путь из пяти сегментов — один и тот же для обоих вариантов
+var path = new[] { "orders", "42", "items", "1", "2" };
+// тот же путь как Span: окно над массивом, без копии
+var span = path.AsSpan();
+// миллион разборов: на такой разнице видно, что копируется
+const int N = 1_000_000;
+// сумма, чтобы компилятор не выбросил циклы как бесполезные
+long sink = 0;
+// счётчик памяти до разборов массива
+var a0 = GC.GetAllocatedBytesForCurrentThread();
+// разбор массива: миллион итераций одного и того же пути
+for (var i = 0; i < N; i++)
+    // на массиве rest — новый массив из двух элементов
+    if (path is ["orders", var id, "items", .. var rest]) sink += rest.Length + id.Length;
+// сколько байт выделил миллион разборов массива
+var allocArray = GC.GetAllocatedBytesForCurrentThread() - a0;
+// счётчик памяти до разборов Span
+var b0 = GC.GetAllocatedBytesForCurrentThread();
+// те же миллион итераций, но по Span
+for (var i = 0; i < N; i++)
+    // на Span rest — только смещение и длина, данные не копируются
+    if (span is ["orders", var id2, "items", .. var rest2]) sink += rest2.Length + id2.Length;
+// сколько байт выделил миллион разборов Span
+var allocSpan = GC.GetAllocatedBytesForCurrentThread() - b0;
+// печатаем оба счётчика и sink, чтобы циклы не выбросили
+Console.WriteLine($"массив: {allocArray} Б на {N} разборов, span: {allocSpan} Б, sink={sink}");</code></pre>
+      <pre><code class="language-text">массив: 40000000 Б на 1000000 разборов, span: 0 Б, sink=8000000</code></pre>
+      <p class="cap">Вывод стенда: 40 МБ против нуля — при том что результат разбора одинаковый</p>
+    </div>
+    <p>40 000 000 байт на миллион разборов — это 40 байт на вызов: ровно новый <code>string[2]</code> для
+      <code>rest</code> (24 байта заголовка и два по 8). С <code>ReadOnlySpan&lt;string&gt;</code> аллокаций ноль:
+      <code>rest</code> — это пара «смещение, длина» над тем же массивом. Поэтому в горячем пути (разбор пути
+      запроса, парсинг протокола) тот же паттерн применяют к <code>Span</code>: код ветвей не меняется, меняется тип,
+      который разбирают.</p>
+
+    <h2>Type-паттерны и null</h2>
+    <p>Type-паттерн — это проверка типа с одновременным приведением: <code>int n</code>, <code>string s</code>,
+      <code>Order o</code>. Без него диспетчеризация по типу пишется через <code>is</code> плюс приведение,
+      <code>as</code> плюс проверку на <code>null</code> или через <code>value.GetType() == typeof(...)</code> — и
+      каждый вариант легко расходится с проверкой при правке. Кроме того, в отличие от виртуального метода, такой
+      <code>switch</code> работает <em>снаружи</em> типа: он не требует менять сами классы и годится для чужих
+      типов, закрытых иерархий и значений из внешнего мира (<code>object</code> из JSON, кэша, очереди).</p>
+    <p>Что даёт эта форма:</p>
+    <ul>
+      <li><strong>Проверка и приведение — одно действие.</strong> В ветви уже есть переменная нужного типа; забыть
+        привести значение невозможно.</li>
+      <li><strong>Дополнительное условие — <code>when</code>.</strong> Оно нужно, когда проверка не выражается
+        паттерном: например, зависит от второго параметра (<code>int n when n &gt; limit</code>) или от состояния
+        (<code>Order o when o.Total == threshold</code>).</li>
+      <li><strong>Порядок ветвей задаёт приоритет типов.</strong> Конкретные типы идут выше интерфейсов,
+        <code>null</code> — первым; компилятор предупредит о недостижимой ветви (CS8510).</li>
+      <li><strong>Полнота видна компилятору.</strong> Для закрытой иерархии без <code>_</code> он подскажет
+        забытый тип — в отличие от цепочки <code>if (value is ...)</code>.</li>
+    </ul>
+    <p>Цена — та же, что у любой внешней диспетчеризации: список типов надо поддерживать руками, а добавление
+      нового типа не ломает сборку (если только не убрать <code>_</code>). Там, где типы ваши и поведение должно
+      быть полиморфным, правильнее виртуальный метод, а не <code>switch</code> по типу.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// определяем «форму» значения: тип, свойства и содержимое
+static string Show(object? value) => value switch
+{
+    // null проверяется раньше любых тип-паттернов
+    null => "null",
+    // тип-паттерн с условием when: только отрицательные int
+    int n when n &lt; 0 => $"отрицательное число {n}",
+    // все остальные int: и ноль, и положительные
+    int n => $"число {n}",
+    // тип плюс property-паттерн: строка нулевой длины
+    string { Length: 0 } => "пустая строка",
+    // любая другая строка: s — уже приведённое значение
+    string s => $"строка из {s.Length} символов",
+    // заказ с нулевой суммой: проверяется раньше общего Order
+    Order { Total: 0 } => "заказ без суммы",
+    // любой другой заказ: o — сам объект
+    Order o => $"заказ {o.Customer}",
+    // последовательность int: интерфейс стоит после конкретных типов
+    IEnumerable&lt;int&gt; seq => $"последовательность из {seq.Count()} элементов",
+    // discard: для double и всего остального возвращаем имя типа
+    _ => value.GetType().Name
+};
+
+// значения, на которых проверяются ветви
+var values = new object?[] { null, -5, 42, "", "hello", new Order("alice", 0m, false, 1), new[] { 1, 2, 3 }, 3.14 };
+// печатаем результат Show и справа — имя типа: это и есть второй столбец вывода
+foreach (var value in values) Console.WriteLine($"{Show(value),-28} | {value?.GetType().Name ?? "null"}");
+
+// запись из property-паттернов: в top-level statements типы объявляют после кода
+record Order(string Customer, decimal Total, bool IsPaid, int Lines);</code></pre>
+      <pre><code class="language-text">null                         | null
+отрицательное число -5       | Int32
+число 42                     | Int32
+пустая строка                | String
+строка из 5 символов         | String
+заказ без суммы              | Order
+последовательность из 3 элементов | Int32[]
+Double                       | Double</code></pre>
+    </div>
+    <p>Для <code>double</code> ветви не нашлось — сработал <code>_</code> и вернул имя типа. Порядок важен и здесь:
+      <code>Order</code> проверяется до <code>IEnumerable&lt;int&gt;</code>; если бы заказ сам реализовал этот
+      интерфейс, ветвь <code>Order</code> должна была бы стоять выше — иначе интерфейс перехватил бы её.</p>
+    <p>Что именно делает <code>when</code>: это <em>дополнительное условие поверх паттерна</em>, и нужно оно тогда,
+      когда проверка зависит не от самого значения, а от чего-то ещё — второго параметра, состояния, вызова метода.
+      Сравнения с константами выражает и сам паттерн: <code>int n and &lt; 0</code> и <code>int n when n &lt; 0</code>
+      компилируются и дают одинаковый результат (проверено). А вот <code>n &gt; limit</code> в паттерн не превратить —
+      <code>limit</code> не константа:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// насколько значение больше предела, переданного вторым параметром
+static string Above(int value, int limit) =&gt; value switch
+{
+    // ноль не зависит от предела — отдельная ветвь
+    0 =&gt; "ноль",
+    // limit — второй параметр, паттерном его не выразить, поэтому when
+    int n when n &gt; limit =&gt; $"больше {limit}",
+    // ещё одно условие того же вида: тоже требует when
+    int n when n &lt; 0 =&gt; $"минус: {n}",
+    // всё остальное — в пределах предела
+    _ =&gt; $"в пределах до {limit}"
+};
+
+// три значения при одном и том же пределе 10
+Console.WriteLine(Above(50, 10));
+// значение в пределах предела
+Console.WriteLine(Above(5, 10));
+// отрицательное значение: вторая ветвь с when
+Console.WriteLine(Above(-3, 10));</code></pre>
+      <pre><code class="language-text">больше 10
+в пределах до 10
+минус: -3</code></pre>
+    </div>
+    <p>Два следствия. Во-первых, одну и ту же проверку можно записать двумя способами — и если условие про
+      константы, лучше паттерн: тогда компилятор видит пересечения ветвей. Проверено: если над
+      <code>int m and &lt; 0</code> поставить <code>int m and &lt; -5</code>, он выдаёт CS8510 — «недостижимая
+      ветвь». С <code>when</code> такого контроля нет: это произвольный код, и компилятор не знает, что
+      <code>n &lt; -5</code> вложено в <code>n &lt; 0</code>. Во-вторых, <code>when</code> выполняется
+      <em>после</em> совпадения паттерна: сначала <code>int n</code> совпал с типом, и только потом проверяются
+      условия — по порядку ветвей.</p>
+
+    <h2><code>is null</code> против <code>== null</code></h2>
+    <p>Паттерн <code>null</code> не вызывает перегруженный <code>operator ==</code>: он проверяет саму ссылку.
+      Разница видна на классе, чей <code>==</code> всегда возвращает <code>true</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// экземпляр, который точно не null
+var v = new AlwaysEqual();
+// вызов перегруженного ==: True, хотя объект существует
+Console.WriteLine($"v == null: {v == null}");
+// паттерн null смотрит на ссылку и operator == не вызывает: False
+Console.WriteLine($"v is null: {v is null}");
+// отрицание того же паттерна: True
+Console.WriteLine($"v is not null: {v is not null}");
+// со статическим типом object? перегрузку выбрать нельзя — результат тот же: False
+Console.WriteLine($"(object?)v is null: {(object?)v is null}");
+
+// класс с перегруженным ==, который всегда возвращает true
+class AlwaysEqual
+{
+    // сравнение с чем угодно, включая null, объявлено истинным
+    public static bool operator ==(AlwaysEqual? a, AlwaysEqual? b) =&gt; true;
+    // != обязан быть парным к ==, иначе ошибка компиляции
+    public static bool operator !=(AlwaysEqual? a, AlwaysEqual? b) =&gt; false;
+    // Equals под ту же логику: true для любого аргумента
+    public override bool Equals(object? o) =&gt; true;
+    // хеш фиксирован, чтобы не нарушать контракт равенства
+    public override int GetHashCode() =&gt; 0;
+}</code></pre>
+      <pre><code class="language-text">v == null: True
+v is null: False
+v is not null: True
+(object?)v is null: False</code></pre>
+    </div>
+    <p>Отсюда правило: в проверках на <code>null</code> пишите <code>is null</code>/<code>is not null</code>. Это
+      единственный вариант, который гарантированно смотрит на ссылку, а не на чужую логику сравнения — и не падает
+      на перегрузке, которая сама разыменовывает аргумент. Тем же свойством обладает <code>Equals</code>: у этого
+      класса <code>v.Equals(null)</code> тоже вернёт <code>true</code>, поэтому ни <code>==</code>, ни
+      <code>Equals</code> для проверки на <code>null</code> не годятся.</p>
+
+    <h2>Сколько это стоит</h2>
+    <p>Паттерны не аллоцируют: это проверки типов и сравнения. Замер — 5 000 000 объектов четырёх видов в
+      случайном порядке, Release, один и тот же результат <code>sum</code> во всех трёх вариантах:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Stopwatch живёт в System.Diagnostics
+using System.Diagnostics;
+
+// набор из четырёх видов значений: int, string, double, Order
+var data = new object[] { 1, "abc", 2.5, new Order("a", 10m), 7, "de", 3.5, new Order("b", 20m) };
+// генератор с фиксированным зерном: прогон воспроизводим
+var rnd = new Random(42);
+// массив на 5 миллионов object: виды значений вперемешку
+var arr = new object[5_000_000];
+// заполняем, выбирая случайный элемент набора
+for (var i = 0; i &lt; arr.Length; i++) arr[i] = data[rnd.Next(data.Length)];
+
+// первый вариант: is-паттерны в цепочке if/else
+long sum1 = 0;
+// таймер создаётся до счётчика, иначе его 40 байт попадут в замер
+var sw = new Stopwatch();
+// счётчик выделенной памяти до замера
+var a0 = GC.GetAllocatedBytesForCurrentThread();
+// запускаем проход
+sw.Start();
+// проход по всем пяти миллионам
+foreach (var o in arr)
+{
+    // тип-паттерн int: n — уже приведённое значение
+    if (o is int n) sum1 += n;
+    // иначе проверяем string: s — уже строка
+    else if (o is string s) sum1 += s.Length;
+}
+// останавливаем таймер
+sw.Stop();
+// сколько байт выделил этот проход
+var alloc1 = GC.GetAllocatedBytesForCurrentThread() - a0;
+// печатаем время, сумму и аллокации
+Console.WriteLine($"is-паттерны:        {sw.ElapsedMilliseconds} мс, сумма {sum1}, выделено {alloc1} Б");
+
+// второй вариант: as плюс проверка на null
+long sum2 = 0;
+// счётчик до второго прохода
+var b0 = GC.GetAllocatedBytesForCurrentThread();
+// перезапускаем тот же таймер
+sw.Restart();
+// тот же проход по массиву
+foreach (var o in arr)
+{
+    // as даёт null, если тип не совпал: приведение без исключения
+    if (o as string is { } s2) sum2 += s2.Length;
+    // int проверяем паттерном: as со значимым типом всегда дал бы null
+    else if (o is int n2) sum2 += n2;
+}
+// останавливаем таймер
+sw.Stop();
+// сколько байт выделил второй проход
+var alloc2 = GC.GetAllocatedBytesForCurrentThread() - b0;
+// печатаем результат второго варианта
+Console.WriteLine($"as + null:          {sw.ElapsedMilliseconds} мс, сумма {sum2}, выделено {alloc2} Б");
+
+// третий вариант: switch-выражение в отдельном методе
+long sum3 = 0;
+// счётчик до третьего прохода
+var c0 = GC.GetAllocatedBytesForCurrentThread();
+// перезапускаем таймер
+sw.Restart();
+// проход с вызовом метода на каждый элемент
+foreach (var o in arr) sum3 += Score(o);
+// останавливаем таймер
+sw.Stop();
+// сколько байт выделил третий проход
+var alloc3 = GC.GetAllocatedBytesForCurrentThread() - c0;
+// печатаем результат третьего варианта
+Console.WriteLine($"switch expression:  {sw.ElapsedMilliseconds} мс, сумма {sum3}, выделено {alloc3} Б");
+
+// тот же разбор, но switch-выражением в отдельном методе
+static int Score(object o) =&gt; o switch
+{
+    // int: значение как есть
+    int n =&gt; n,
+    // string: длина
+    string s =&gt; s.Length,
+    // double и Order в сумму не входят
+    _ =&gt; 0
+};
+
+// запись — после кода: в top-level statements типы идут в конце
+record Order(string Customer, decimal Total);</code></pre>
+      <pre><code class="language-text">is-паттерны:        69 мс, сумма 8126755, выделено 0 Б
+as + null:          62 мс, сумма 8126755, выделено 0 Б
+switch expression:  74 мс, сумма 8126755, выделено 0 Б</code></pre>
+    </div>
+    <p>Выводы. (1) Ни один вариант не выделяет память: боксинга нет, потому что значения уже лежат в
+      <code>object</code>, а <code>is</code>/<code>as</code> только проверяют тип. (2) Суммы совпадают — варианты
+      эквивалентны по смыслу, различается только запись. (3) Разница во времени на этом стенде — шум: три прогона
+      подряд дали 59/53/60, 69/62/74 и 67/64/69 мс, то есть <code>switch</code>-выражение в отдельном методе либо
+      наравне с <code>if</code>, либо на несколько процентов медленнее (одна из причин — вызов, который не
+      заинлайнился, другого кода у паттернов нет). Стабильного «switch в четверть медленнее» здесь нет, и делать
+      вывод по одному прогону нельзя. В горячем коде порядок такой: сначала правильность и читаемость, затем
+      профилировщик, и только потом «переписать switch на if» — если он вообще окажется в профиле.</p>
+
+    <h2>Где паттерны действительно нужны</h2>
+    <ul>
+      <li><strong>Разбор внешних данных</strong> — форма JSON-узла, путь запроса, набор заголовков; в связке с
+        <code>JsonNode</code> и <code>Utf8JsonReader</code>.</li>
+      <li><strong>Отображение результатов</strong> — <code>Result</code>/<code>OneOf</code> в домене: один
+        <code>switch</code> вместо пачки <code>if (result.IsSuccess)</code>.</li>
+      <li><strong>Маппинг исключений и кодов</strong> — тип исключения и его свойства → HTTP-код и
+        <code>ProblemDetails</code>.</li>
+      <li><strong>Проверки в тестах</strong> — <code>Assert.That(x, Is.InstanceOf&lt;...&gt;())</code> часто
+        заменяется сравнением формы объекта.</li>
+      <li><strong>Горячие пути</strong> — только со спанами и с замером: см. аллокации среза выше.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Три ловушки</span>
+      <ul>
+        <li><strong>Порядок важнее полноты.</strong> CS8509 — предупреждение; забытая ветвь всплывёт в рантайме
+          как <code>SwitchExpressionException</code>. Не глушите его <code>_</code> ради «чтобы собралось».</li>
+        <li><strong>Побочные эффекты в паттернах.</strong> <code>when</code> и геттеры выполняются в момент
+          проверки ветви, а не «один раз». Логирование внутри геттера превратит матчинг в непредсказуемый лог.</li>
+        <li><strong>Паттерны не валидируют вход.</strong> Паттерн, совпавший «хоть с чем-то» через
+          <code>_</code>, — это не проверка; валидация живёт отдельно (глава 30 в разделе .NET).</li>
+      </ul>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Чек-лист</span>
+      <ol>
+        <li>Проверка на <code>null</code> — <code>is null</code>, не <code>== null</code>.</li>
+        <li>Для enum и закрытых иерархий — без <code>_</code>, чтобы CS8509 ловил новые значения.</li>
+        <li>Специфичные ветви — выше общих; <code>_</code> — последним.</li>
+        <li>Дорогие геттеры — в локальную переменную до <code>switch</code>.</li>
+        <li>Срез на массиве — аллокация; в горячем пути — <code>Span</code>.</li>
+        <li>Тесты на «форму» данных дешевле и читаемее, чем цепочки <code>Assert</code> по полям.</li>
+      </ol>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Что спросят и как отвечать</span>
+      <ol>
+        <li><strong>«Чем <code>switch</code>-выражение отличается от инструкции?»</strong> — выражение
+          возвращает значение и должно быть полным; инструкция допускает <code>break</code>/<code>goto</code> и
+          не требует полноты.</li>
+        <li><strong>«Что будет, если ветвь не совпала?»</strong> — <code>SwitchExpressionException</code> в
+          рантайме; компилятор предупредит CS8509, если видит неполноту.</li>
+        <li><strong>«Паттерны медленнее if?»</strong> — нет: на 5 млн объектов три прогона дали 59/53/60, 69/62/74
+          и 67/64/69 мс при нулевых аллокациях; разница между вариантами меньше разброса между прогонами.</li>
+        <li><strong>«Почему <code>is null</code> лучше?»</strong> — не вызывает перегруженный <code>==</code>;
+          на стенде объект с <code>==</code>, всегда возвращающим <code>true</code>, дал
+          <code>v == null: True</code> и <code>v is null: False</code>.</li>
+        <li><strong>«List-паттерны аллоцируют?»</strong> — сам матчинг нет, но срез на массиве создаёт новый
+          массив: 40 байт на разбор; на <code>Span</code> — ноль.</li>
+      </ol>
+    </div>
+
+    <div class="pager">
+      <a href="cs25-json-sourcegen-aot.html">← <span class="sp">Глава 25. Сериализация без рефлексии: System.Text.Json, source generators и AOT</span></a>
+      <a href="cs27-nullable-reference-types.html"><span class="sp">Глава 27. Nullable reference types: контракт, который проверяет компилятор</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
+
+
+
