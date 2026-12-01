@@ -101,10 +101,9 @@ class OrderOwnerRequirement : IAuthorizationRequirement { }
 // обработчик, который умеет проверять наше требование для заказа (Order)
 class OrderOwnerHandler : AuthorizationHandler&lt;OrderOwnerRequirement, Order&gt;
 {
-    // вызывается политикой, когда у неё есть и требование, и конкретный ресурс
-    protected override Task HandleRequirementAsync(AuthorizationHandlerContext context,
-        // само требование (здесь пустое) и заказ, к которому проверяется доступ
-        OrderOwnerRequirement requirement, Order resource)
+    // вызывается политикой: контекст, экземпляр требования из политики и заказ-ресурс
+    protected override Task HandleRequirementAsync(
+        AuthorizationHandlerContext context, OrderOwnerRequirement requirement, Order resource)
     {
         // админ проходит всегда — независимо от того, чей это заказ
         if (context.User.IsInRole("admin") ||
@@ -143,6 +142,13 @@ app.MapGet("/orders/{id:int}", async (int id, ClaimsPrincipal user, IAuthorizati
 ### A7: /orders/43 — admin не владелец, но админ
 {"id":43,"amount":900,"user":"root"}  [200]</code></pre>
     </div>
+    <p>Три параметра метода — три источника данных, из которых складывается решение: <code>context</code> —
+      пользователь (<code>context.User</code>, claims из токена) и способ вынести вердикт
+      (<code>context.Succeed(requirement)</code>); <code>requirement</code> — тот экземпляр требования, который
+      политика положила в свой список (здесь он пустой и служит меткой «проверяем владельца»);
+      <code>resource</code> — объект, переданный в <code>AuthorizeAsync(user, order, "owner-or-admin")</code>, то
+      есть уже загруженный заказ. Больше обработчику ничего не нужно: ни зависимостей из DI, ни
+      <code>HttpContext</code>.</p>
     <div class="box note">
       <span class="t">Почему handler, а не <code>if</code> в эндпоинте</span>
       <p>Логику «владелец или админ» можно написать прямо в обработчике — и она разъедется по пяти эндпоинтам с
@@ -152,6 +158,99 @@ app.MapGet("/orders/{id:int}", async (int id, ClaimsPrincipal user, IAuthorizati
         <code>Scoped</code>, если он ходит в БД), и он не должен бросать исключения — только
         <code>Succeed</code>/ничего.</p>
     </div>
+
+    <h3>Зачем требование без данных</h3>
+    <p>Класс <code>OrderOwnerRequirement</code> пустой: ни полей, ни свойств — вся логика в отдельном обработчике.
+      Это не недоделка. <code>IAuthorizationRequirement</code> — интерфейс-маркер без единого члена: у него ноль
+      членов (так и проверено рефлексией), а требование — <em>единица настройки политики</em>, а не контейнер
+      данных. Данные, нужные для решения, и так есть у обработчика: пользователь (<code>context.User</code>) и
+      объект (<code>resource</code>).</p>
+    <p>Механика — четыре шага:</p>
+    <ol>
+      <li><code>AddPolicy("owner-or-admin", p =&gt; p.AddRequirements(new OrderOwnerRequirement()))</code> кладёт
+        экземпляр в список <code>policy.Requirements</code>. Политика — это буквально «список того, что должно быть
+        выполнено», и требование в нём означает «здесь нужна проверка владельца».</li>
+      <li>Обработчик объявляет, что он умеет: базовый класс
+        <code>AuthorizationHandler&lt;OrderOwnerRequirement, Order&gt;</code> вызывает наш
+        <code>HandleRequirementAsync</code> только для требований этого типа и только если ресурс —
+        <code>Order</code>. Требования других типов в этой политике его не касаются.</li>
+      <li>Внутри — вердикт: <code>context.Succeed(requirement)</code> отмечает выполненным <em>этот</em> экземпляр
+        требования; передавать нужно именно тот объект, что пришёл в параметре — сравнение идёт по ссылке.</li>
+      <li>Политика выполнена, когда выполнены <strong>все</strong> её требования. Не отметили — отказ, без
+        исключений и без особых кодов.</li>
+    </ol>
+    <p>Всё это проверено на стенде — те же классы, вызовы <code>IAuthorizationService.AuthorizeAsync</code> без
+      HTTP:</p>
+    <table>
+      <thead><tr><th>Что проверяли</th><th>Результат</th></tr></thead>
+      <tbody>
+        <tr><td>политика из одного требования, заказ свой</td><td><code>Succeeded=True</code>, обработчик вызван
+          1 раз</td></tr>
+        <tr><td>то же, заказ чужой</td><td><code>Succeeded=False</code>, обработчик вызван 1 раз — он просто не
+          позвал <code>Succeed</code></td></tr>
+        <tr><td>в политике наше требование и <code>RequireClaim("role", "admin")</code>, пользователь — владелец без
+          роли</td><td><code>False</code>: маркер выполнен, второе требование — нет</td></tr>
+        <tr><td>та же политика, владелец с ролью <code>admin</code></td><td><code>True</code></td></tr>
+        <tr><td>в политике два экземпляра одного требования</td><td>обработчик вызван 2 раза — по разу на
+          экземпляр</td></tr>
+        <tr><td>в <code>AuthorizeAsync</code> передан ресурс другого типа (строка вместо <code>Order</code>)</td>
+          <td><code>False</code>, обработчик <strong>не вызван ни разу</strong></td></tr>
+        <tr><td><code>context.Succeed(new OrderOwnerRequirement())</code> — другой экземпляр того же типа</td>
+          <td><code>HasSucceeded=False</code>, требование осталось в <code>PendingRequirements</code></td></tr>
+      </tbody>
+    </table>
+    <p>Предпоследняя строка таблицы — самая дорогая на практике. Двухпараметрический обработчик получает
+      управление только если ресурс нужного типа, а при обычном <code>[Authorize(Policy = "owner-or-admin")]</code>
+      или <code>.RequireAuthorization("owner-or-admin")</code> ресурсом служит <code>HttpContext</code>, а не ваш
+      объект. Проверено на стенде: эндпоинт под <code>RequireAuthorization</code> с таким обработчиком отвечает
+      <strong>403 всегда</strong>, обработчик не вызывается ни разу (в контексте ресурс —
+      <code>DefaultHttpContext</code>). Поэтому ресурсные политики вызывают вручную через
+      <code>IAuthorizationService</code>, как в коде выше, а в атрибуте остаются политики без ресурса.</p>
+
+    <p>Насколько это типичный приём — видно по самому фреймворку: <code>RequireAuthenticatedUser()</code> добавляет
+      требование <code>DenyAnonymousAuthorizationRequirement</code>, у которого ноль полей и ноль свойств
+      (проверено рефлексией), — вся работа в его обработчике. А когда правилу нужны <em>параметры</em>, требование
+      становится данными: в <code>Microsoft.AspNetCore.Authorization</code> для этого есть
+      <code>OperationAuthorizationRequirement</code> с единственным свойством <code>Name</code>
+      (<code>"Read"</code>, <code>"Write"</code>) — одна политика обслуживает все операции над ресурсом, а
+      конкретную операцию передают при вызове. То же самое руками:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// то же требование, но с данными: порог задаёт сама политика
+class MinimumAmountRequirement : IAuthorizationRequirement
+{
+    // единственное отличие от маркера — параметр, который политика передаёт обработчику
+    public MinimumAmountRequirement(decimal amount) =&gt; Amount = amount;
+    // порог, с которым обработчик сравнит сумму заказа
+    public decimal Amount { get; }
+}
+
+// второй обработчик: тот же механизм, но сравнивает не владельца, а сумму
+class MinimumAmountHandler : AuthorizationHandler&lt;MinimumAmountRequirement, Order&gt;
+{
+    // вызывается политикой, если ресурс — Order; порог приходит в требовании
+    protected override Task HandleRequirementAsync(
+        AuthorizationHandlerContext context, MinimumAmountRequirement requirement, Order resource)
+    {
+        // порог берём из требования, заказ — из ресурса
+        if (resource.Amount &gt;= requirement.Amount) context.Succeed(requirement);
+        // ниже порога — молчим: отказ без исключения и без Succeed
+        return Task.CompletedTask;
+    }
+}
+
+// одна и та же проверка с разными порогами — две политики
+// политика big: заказы от 1000
+o.AddPolicy("big", p =&gt; p.AddRequirements(new MinimumAmountRequirement(1000m)));
+// политика small: заказы от 100
+o.AddPolicy("small", p =&gt; p.AddRequirements(new MinimumAmountRequirement(100m)));</code></pre>
+      <pre><code class="language-text">заказ на 900, политика "big"   (порог 1000) -> Succeeded=False
+заказ на 900, политика "small" (порог 100)  -> Succeeded=True</code></pre>
+      <p class="cap">Проверено на стенде: тип требования один, разница только в данных, которые передала
+        политика</p>
+    </div>
+    <p>Правило выбора простое: <strong>маркер</strong> — когда проверка зависит только от пользователя и объекта
+      («это его заказ», «это его тенант», «объект не в архиве»); <strong>требование с данными</strong> — когда
+      правило параметризуется политикой (порог суммы, требуемый scope, имя операции).</p>
 
     <h2>403 или 404: не рассказывать лишнего</h2>
     <p>403 на чужой объект сам по себе — утечка: он подтверждает, что заказ <code>43</code> существует (иначе был

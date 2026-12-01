@@ -171,9 +171,11 @@
       <thead><tr><th>Часть</th><th>Что это</th><th>В токене выше</th><th>Символов</th><th>Что с ней делает
         API</th></tr></thead>
       <tbody>
-        <tr><td>1. header</td><td>JSON с <code>alg</code> (алгоритм подписи) и <code>typ</code></td>
-          <td><code>eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9</code></td><td>36</td><td>по <code>alg</code> и
-          <code>kid</code> выбирает алгоритм и ключ проверки</td></tr>
+        <tr><td>1. header</td><td>JSON с <code>alg</code> (алгоритм подписи), <code>typ</code> (тип токена) и
+          <code>kid</code> (идентификатор ключа), если ключей несколько</td>
+          <td><code>eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9</code></td><td>36</td><td>по <code>alg</code> выбирает
+          алгоритм проверки подписи и <code>kid</code> — который из ключей брать; в нашем токене
+          <code>kid</code> нет, потому что ключ один</td></tr>
         <tr><td>2. payload</td><td>JSON с claims: кто это, что можно, до какого времени</td>
           <td><code>eyJzdWIiOiJhbGljZSIs…</code></td><td>180</td><td>читает claims — но только после проверки
           подписи</td></tr>
@@ -242,6 +244,92 @@ payload decoded: {"sub":"alice","role":"user","scope":"orders.read","nbf":179601
         <tr><td><code>role</code>, <code>scope</code></td><td>права</td><td>политики авторизации (глава 36)</td></tr>
       </tbody>
     </table>
+
+    <h3>Поля заголовка: <code>alg</code>, <code>typ</code>, <code>kid</code></h3>
+    <p>Заголовок — тоже JSON, и в нашем токене в нём всего два поля. Третье, <code>kid</code>, в нём
+      отсутствует, и это нормально:</p>
+    <table>
+      <thead><tr><th>Поле</th><th>Обязательно</th><th>Что означает</th><th>В нашем токене</th></tr></thead>
+      <tbody>
+        <tr><td><code>alg</code></td><td>да</td><td>каким алгоритмом посчитана подпись: <code>HS256</code> —
+          HMAC-SHA256, <code>RS256</code> — RSA-SHA256</td><td><code>"HS256"</code></td></tr>
+        <tr><td><code>typ</code></td><td>нет</td><td>тип содержимого: «это JWT». Метка для приложения, а не
+          команда проверки</td><td><code>"JWT"</code></td></tr>
+        <tr><td><code>kid</code></td><td>нет</td><td>подсказка, каким из ключей издателя подписан токен; нужна,
+          только когда ключей несколько</td><td>поля нет — ключ один</td></tr>
+      </tbody>
+    </table>
+    <p><strong><code>alg</code> — единственное поле заголовка, которое обязан обработать проверяющий.</strong>
+      RFC 7515 §4.1.1 говорит об этом прямо: «This Header Parameter MUST be present and MUST be understood and
+      processed by implementations». По <code>alg</code> выбирается алгоритм проверки, и если он неизвестен или
+      подпись ему не соответствует — 401. Проверено на стенде: токен с <code>"alg":"none"</code> и пустой третьей
+      частью отклонён, хотя claims в нём валидные:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">{"alg":"none","typ":"JWT"}.{…claims…}.
+-&gt; 401  WWW-Authenticate: Bearer error="invalid_token", error_description="The signature is invalid"</code></pre>
+      <p class="cap">Причина — параметр <code>RequireSignedTokens</code>: по умолчанию он <code>true</code>, то
+        есть неподписанный токен не принимается вообще. На стенде тот же токен с
+        <code>RequireSignedTokens = false</code> прошёл с кодом 200</p>
+    </div>
+
+    <p><strong><code>typ</code> — это метка, а не проверка.</strong> Он объявляет media type всего токена и нужен
+      там, где рядом с JWT может лежать что-то другое: во вложенных токенах (JWT внутри JWT), в контейнерах, где
+      вместе с токеном едет ещё один объект. RFC 7519 §5.1 не оставляет сомнений: «This parameter is ignored by
+      JWT implementations; any processing of this parameter is performed by the JWT application», а значение
+      <code>"JWT"</code> — лишь рекомендация (RECOMMENDED) на случай, если поле всё-таки есть.</p>
+    <p>Проверено на стенде: три токена — с <code>"typ":"JWT"</code>, с <code>"typ":"at+jwt"</code> и вообще без
+      <code>typ</code> — прошли проверку одинаково, все три получили 200. Значит, по умолчанию ASP.NET Core
+      <code>typ</code> не проверяет (<code>TokenValidationParameters.ValidTypes</code> по умолчанию
+      <code>null</code>). Проверять его начинают, когда важно <em>различить виды токенов</em>. Главный пример —
+      RFC 9068, профиль access token: там <code>"typ":"at+jwt"</code> обязателен, а ресурсный сервер
+      <em>обязан</em> отклонять токены с другим <code>typ</code> — иначе ID token, выписанный клиенту, можно
+      предъявить API вместо access token. В ASP.NET Core это включается одной строкой:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// те же параметры проверки, что и в примере подключения выше
+o.TokenValidationParameters = new TokenValidationParameters
+{
+    // остальные параметры (ValidIssuer, ValidAudience, ключи) не меняются
+    // принимаем только access token по RFC 9068: всё остальное получит 401
+    ValidTypes = new[] { "at+jwt" },
+};</code></pre>
+      <pre><code class="language-text">typ "JWT"                -&gt; 401  (WWW-Authenticate: Bearer error="invalid_token")
+typ "at+jwt"             -&gt; 200
+typ нет                  -&gt; 401
+typ "application/at+jwt" -&gt; 401  (сравнение точное: префикс application/ не снимается)</code></pre>
+      <p class="cap">Стенд с <code>ValidTypes = ["at+jwt"]</code>: одного <code>typ</code> достаточно, чтобы
+        отсечь чужие токены, — но только если список задан явно</p>
+    </div>
+
+    <p><strong><code>kid</code> — «каким ключом подписан».</strong> RFC 7515 §4.1.4: «a hint indicating which key
+      was used to secure the JWS… This parameter allows originators to explicitly signal a change of key to
+      recipients». Поле нужно, когда у издателя ключей несколько: провайдер публикует набор в
+      <code>jwks_uri</code>, у каждого ключа свой <code>kid</code>, и обработчик берёт тот, чей <code>kid</code>
+      совпал с заголовком («the "kid" value is used to match a JWK "kid" parameter value» — тот же параграф).
+      В нашем токене <code>kid</code> нет: ключ ровно один, выбирать не из чего.</p>
+    <p>Проверено на стенде с двумя ключами (<code>k1</code>, <code>k2</code>) и с одним:</p>
+    <table>
+      <thead><tr><th>Заголовок токена</th><th>Ключи в конфигурации</th><th>Результат</th></tr></thead>
+      <tbody>
+        <tr><td>без <code>kid</code></td><td><code>k1</code></td><td>200 — ключ один, проверяем им</td></tr>
+        <tr><td><code>kid: "k2"</code></td><td><code>k1</code></td><td>200 — единственный ключ берётся независимо
+          от <code>kid</code></td></tr>
+        <tr><td>без <code>kid</code></td><td><code>k1</code>, <code>k2</code></td><td>200 — перебраны все ключи,
+          подошёл <code>k1</code></td></tr>
+        <tr><td><code>kid: "k1"</code>, подпись ключом <code>k2</code></td>
+          <td><code>k1</code>, <code>k2</code></td><td>401 — выбран <code>k1</code>, подпись не сошлась</td></tr>
+        <tr><td><code>kid: "k2"</code>, подпись ключом <code>k2</code></td>
+          <td><code>k1</code>, <code>k2</code></td><td>200</td></tr>
+        <tr><td><code>kid: "k9"</code> (такого нет), подпись ключом <code>k1</code></td>
+          <td><code>k1</code>, <code>k2</code></td><td>200 — неизвестный <code>kid</code> игнорируется, ключи
+          перебираются</td></tr>
+      </tbody>
+    </table>
+    <p>Практический вывод: <strong><code>kid</code> — оптимизация выбора ключа, а не защита</strong>. Подставить в
+      заголовок любое значение может кто угодно, поэтому несовпадение <code>kid</code> ничего не «разрешает»:
+      подпись всё равно проверяется. Реальная польза другая — ротация: пока провайдер плавно меняет ключи,
+      <code>kid</code> говорит, каким именно проверять, и перебирать весь набор не нужно. С JWKS-провайдером это
+      работает автоматически: <code>JwtBearerOptions.RefreshOnIssuerKeyNotFound</code> включён по умолчанию — при
+      неизвестном ключе обработчик один раз перезагружает метаданные и повторяет проверку.</p>
 
     <h3>Как устроена подпись</h3>
     <p>Подпись — не шифрование и не запись «в базе у сервера». Это HMAC: издатель считает
@@ -440,6 +528,68 @@ HS256: проверяющая сторона знает секрет и може
       старый ключ убирают. Без <code>kid</code> смена ключа означает, что все выданные токены разом невалидны.</p>
 
     <h2>OAuth 2.0 и OpenID Connect: кто есть кто</h2>
+    <p>Три слова, которые в разговоре звучат как синонимы, отвечают на разные вопросы.
+      <strong>OAuth 2.0</strong> — протокол: как клиент получает право доступа к чужим данным.
+      <strong>OpenID Connect</strong> — слой аутентификации поверх OAuth 2.0: как узнать, кто пользователь.
+      <strong>JWT</strong> — формат токена: как упаковать и подписать данные. Сочетаться они могут почти
+      произвольно, и всю первую половину главы мы работали вообще без OAuth.</p>
+    <table>
+      <thead><tr><th>Технология</th><th>Что это</th><th>Какой вопрос решает</th><th>Где описана</th></tr></thead>
+      <tbody>
+        <tr><td><strong>OAuth 2.0</strong></td><td>протокол делегированной авторизации</td><td>«пустит ли
+          пользователь это приложение к своим данным и как приложение получит на это право»</td>
+          <td>RFC 6749</td></tr>
+        <tr><td><strong>OpenID Connect</strong></td><td>слой поверх OAuth 2.0</td><td>«кто этот пользователь»</td>
+          <td>OpenID Connect Core 1.0</td></tr>
+        <tr><td><strong>JWT</strong></td><td>формат токена — подписанный JSON</td><td>«как передать claims так,
+          чтобы их нельзя было подменить»</td><td>RFC 7519</td></tr>
+      </tbody>
+    </table>
+    <p><strong>OAuth 2.0</strong> вырос из задачи «дать приложению доступ к данным, не отдавая ему пароль».
+      RFC 6749 формулирует это так: «enables a third-party application to obtain limited access to an HTTP
+      service, either on behalf of a resource owner… or by allowing the third-party application to obtain access
+      on its own behalf». Протокол описывает роли, потоки и эндпоинты (<code>/authorize</code>,
+      <code>/token</code>), но <em>не формат токена</em>. §1.4 говорит прямо: «An access token is a string
+      representing an authorization issued to the client. The string is usually opaque to the client» — и дальше
+      уточняет, что токен может быть и ссылкой на запись об авторизации, и самодостаточной строкой с подписью.
+      Значит, access token в OAuth — <strong>не обязательно JWT</strong>: opaque-строка, которую API проверяет
+      через сервер авторизации (introspection, RFC 7662), — такой же законный вариант.</p>
+    <p><strong>OpenID Connect</strong> добавляет к этому аутентификацию. Его собственные слова: «a simple identity
+      layer on top of the OAuth 2.0 protocol… enables Clients to verify the identity of the End-User based on the
+      authentication performed by an Authorization Server». Механически это второй токен — <code>id_token</code>,
+      и вот он <em>всегда</em> JWT: «The ID Token is represented as a JSON Web Token (JWT)». Плюс
+      <code>/userinfo</code>, документ обнаружения <code>/.well-known/openid-configuration</code> и обязательный
+      scope <code>openid</code> в запросе («OpenID Connect requests MUST contain the openid scope value»).
+      <strong>OIDC без OAuth 2.0 не существует</strong>: он использует его потоки и эндпоинты, а не заменяет
+      их.</p>
+    <p><strong>JWT</strong> — не протокол, а контейнер: три base64url-части и подпись (RFC 7519). Кто и по какому
+      правилу его выпустил, формат не говорит: JWT можно сделать своим эндпоинтом логина, как в первой половине
+      этой главы, и никакого OAuth там нет.</p>
+
+    <h3>Как они комбинируются</h3>
+    <table>
+      <thead><tr><th>Комбинация</th><th>Встречается</th><th>Что получается</th></tr></thead>
+      <tbody>
+        <tr><td>OAuth 2.0 без OIDC</td><td>часто: сервис-сервис</td><td>client credentials — токен выписан клиенту,
+          пользователя в картине нет; API проверяет <code>scope</code></td></tr>
+        <tr><td>OIDC, access token — не JWT</td><td>бывает</td><td><code>id_token</code> — JWT (обязательно),
+          access token — opaque; API интроспектирует его у провайдера и claims сам не читает</td></tr>
+        <tr><td>OIDC + access token в виде JWT</td><td>типовой прод: Keycloak, Entra ID</td><td>оба токена — JWT;
+          API проверяет подпись по JWKS (<code>Authority</code>) и берёт <code>scope</code> из claims</td></tr>
+        <tr><td>OAuth и OIDC без JWT вообще</td><td>бывает</td><td>opaque-токены плюс introspection: API не
+          разбирает токен, а спрашивает провайдера, что в нём</td></tr>
+        <tr><td>JWT без OAuth и OIDC</td><td>первая половина этой главы</td><td>свой эндпоинт логина выпускает
+          токен HS256, API проверяет его тем же секретом</td></tr>
+      </tbody>
+    </table>
+    <p>Что это значит для нашего кода: пока токен выпускали мы сами, источником истины был наш ключ. С провайдером
+      роли меняются — токен выпускает <em>authorization server</em> по одному из OAuth-потоков, а наш сервис
+      становится <em>resource server</em>: он не участвует в выдаче, не знает, каким потоком получен токен, и не
+      должен этого предполагать. Его работа — проверить подпись по ключам провайдера, <code>iss</code>,
+      <code>aud</code>, срок и, если требуется, <code>typ</code>. Поэтому переход «свой HS256 →
+      Keycloak/Entra ID» — смена источника ключей, а не переписывание логики.</p>
+    <p>Кто участвует в потоке — роли из OAuth 2.0 (OIDC их не меняет, а добавляет к ним аутентификацию
+      пользователя):</p>
     <table>
       <thead><tr><th>Участник</th><th>Роль</th><th>Пример</th></tr></thead>
       <tbody>
@@ -450,11 +600,11 @@ HS256: проверяющая сторона знает секрет и може
         <tr><td>Resource server</td><td>API, который принимает access token</td><td>ваш ASP.NET Core сервис</td></tr>
       </tbody>
     </table>
-    <p><strong>OAuth 2.0</strong> — про <em>делегированный доступ</em> (access token: «этому клиенту можно читать
-      заказы»). <strong>OpenID Connect</strong> — надстройка над OAuth, которая добавляет <em>аутентификацию</em>:
-      <code>id_token</code> (JWT с данными о пользователе), эндпоинт <code>/userinfo</code> и документ
-      обнаружения <code>/.well-known/openid-configuration</code>, где перечислены все адреса, включая
-      <code>jwks_uri</code>.</p>
+    <p>Полезно запомнить связку, в которой эти роли работают: <em>access token</em> выдаётся клиенту и описывает
+      <em>права</em> («этому клиенту можно читать заказы»), а <em>id token</em> — это про <em>человека</em>. Наш
+      сервис проверяет первый и не принимает второй. Адреса всех эндпоинтов, включая <code>jwks_uri</code> с
+      ключами, клиент и API узнают из документа обнаружения
+      <code>/.well-known/openid-configuration</code>.</p>
     <table>
       <thead><tr><th>Поток</th><th>Кто использует</th><th>Особенность</th></tr></thead>
       <tbody>
