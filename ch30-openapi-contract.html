@@ -41,9 +41,23 @@
     <div class="box note">
       <span class="t">OpenAPI и Swagger — не одно и то же</span>
       <p>«Swagger» — прежнее название спецификации (версия 2.0) и название семейства инструментов;
-        «OpenAPI» — имя спецификации начиная с версии 3. Наш стенд отдаёт документ с полем
-        <code>"openapi": "3.0.1"</code>. Говорить «сваггер» про документ всё ещё привычно, но в резюме
-        лучше писать OpenAPI: это то, что ищут в вакансиях.</p>
+        «OpenAPI» — имя спецификации начиная с версии 3. Спецификация 3.0.3 приводит это в таблице версий:
+        «1.0 — First release of the Swagger Specification», «2.0 — Donation of Swagger 2.0 to the OpenAPI
+        Initiative», и там же: «OAS 2.0 documents contain a top-level version field named
+        <code>swagger</code> and value <code>"2.0"</code>». Наш стенд отдаёт документ с полем
+        <code>"openapi": "3.0.1"</code> — по этому полю и видно, что перед нами OpenAPI 3, а не Swagger 2.0.</p>
+      <p>Поэтому «нестыковка» в коде — <code>AddSwaggerGen</code>, <code>SwaggerDoc</code>,
+        <code>UseSwaggerUI</code>, путь <code>/swagger/v1/swagger.json</code> — не наследие, которое нужно
+        исправлять: это имена <em>инструмента</em> (Swashbuckle — из семейства Swagger), а не спецификации.
+        Типы, которые моделируют сам документ, приходят из другого пакета, <code>Microsoft.OpenApi</code>, и
+        называются по спецификации: <code>OpenApiInfo</code>, <code>OpenApiSchema</code>,
+        <code>OpenApiSecurityScheme</code>. Отсюда соседство <code>AddSwaggerGen(c =&gt; ... OpenApiInfo ...)</code>
+        в одном вызове: два слоя — инструмент и модель документа, а не разнобой в именах.</p>
+      <p>Даже формат вывода — настройка инструмента: <code>SerializeAsV2 = true</code> отдаёт документ в
+        формате 2.0 (с полем <code>swagger: "2.0"</code>), а <code>RouteTemplate</code> переименовывает путь к
+        JSON — так <code>/swagger/v1/swagger.json</code> превращается в <code>/openapi/v1.json</code>.
+        Говорить «сваггер» про документ всё ещё привычно, но в резюме лучше писать OpenAPI: это то, что ищут
+        в вакансиях.</p>
     </div>
 
     <h2>Что лежит в документе</h2>
@@ -232,7 +246,8 @@ builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(c =&gt;
 {
     c.SwaggerDoc("v1", new OpenApiInfo { Title = "Orders API", Version = "v1" });
-    // decimal по умолчанию уходит в документ как double — это потеря точности в контракте
+    // без этой строки Swashbuckle опишет decimal как {"type":"number","format":"double"},
+    // и клиент из документа получит double вместо decimal
     c.MapType&lt;decimal&gt;(() =&gt; new OpenApiSchema { Type = "number", Format = "decimal" });
     // схема авторизации: попадёт в components.securitySchemes
     c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
@@ -249,6 +264,41 @@ app.UseSwagger();
 // и отдельно — интерактивный UI на /swagger: сам он документ не генерирует
 app.UseSwaggerUI();</code></pre>
     </div>
+    <p>Про <code>MapType</code> отдельно, потому что из комментария это не очевидно: он <em>подменяет</em>
+      встроенное описание CLR-типа в документе. Без него Swashbuckle описывает <code>decimal</code> как
+      <code>{"type":"number","format":"double"}</code>; строка <code>MapType&lt;decimal&gt;</code> с
+      <code>Format = "decimal"</code> заменяет эту схему на <code>{"type":"number","format":"decimal"}</code>.
+      Читает это не человек, а генератор клиента: именно по <code>format</code> NSwag выбирает тип —
+      <code>decimal</code> вместо <code>double</code> (проверено в разделе «Клиент из документа»:
+      <code>total=99.90</code> доехал без потерь). На сам API <code>MapType</code> не влияет: сериализация,
+      валидация и ответы остаются прежними — меняется только контракт, то есть то, что увидит клиент. Что
+      происходит без этой строки — измерено в «Расхождении 2» ниже.</p>
+    <p>Вторая строка в том же блоке — описание авторизации. Три её поля отвечают на разные вопросы, и ни одно
+      из них не про транспорт:</p>
+    <table>
+      <thead><tr><th>Поле</th><th>Что задаёт</th><th>Допустимые значения</th></tr></thead>
+      <tbody>
+        <tr><td><code>Type = SecuritySchemeType.Http</code></td><td>тип схемы по OpenAPI: аутентификация
+          HTTP-заголовком <code>Authorization</code> (RFC 7235)</td><td>в спецификации — <code>apiKey</code>,
+          <code>http</code>, <code>oauth2</code>, <code>openIdConnect</code>; в enum
+          <code>SecuritySchemeType</code> ровно эти четыре члена</td></tr>
+        <tr><td><code>Scheme = "bearer"</code></td><td>какая именно HTTP-схема: «The name of the HTTP
+          Authorization scheme to be used in the Authorization header»</td><td><code>bearer</code>, а также
+          <code>basic</code>, <code>digest</code> и другие из реестра IANA</td></tr>
+        <tr><td><code>BearerFormat = "JWT"</code></td><td>подсказка потребителю, какого вида токен —
+          «primarily for documentation purposes»</td><td>любая строка; на проверку не влияет</td></tr>
+      </tbody>
+    </table>
+    <p>Отсюда ответ на вопрос «а может быть <code>Https</code>?»: нет, такого варианта не существует.
+      <code>Http</code> здесь — не про шифрование канала, а про <em>способ</em> аутентификации (заголовок
+      <code>Authorization</code>); <code>https</code> — это схема в адресе сервиса (<code>servers[].url</code>),
+      и к описанию авторизации она отношения не имеет. Выбор <code>Type</code> зависит от того, как API реально
+      проверяет клиента: токен в заголовке <code>Authorization</code> → <code>Http</code>; ключ в
+      заголовке/query/cookie → <code>ApiKey</code>; потоки OAuth 2.0 → <code>OAuth2</code>; discovery по
+      <code>openIdConnectUrl</code> → <code>OpenIdConnect</code>. Влияет это только на документ: Swashbuckle
+      запишет в <code>components.securitySchemes</code> ровно то, что здесь указано (фрагмент документа — в
+      разделе «Документ, прод и безопасность»), а саму проверку токена делает <code>JwtBearer</code> из главы 35 —
+      и включит её только <code>RequireAuthorization</code>, а не <code>AddSecurityDefinition</code>.</p>
     <p>Вот код эндпоинтов, из которого получился документ выше: обработчик с аннотациями и «голый» обработчик
       без них.</p>
     <div class="codewrap">
