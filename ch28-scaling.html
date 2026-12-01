@@ -157,10 +157,11 @@ startupProbe:                  # пока не прошла, liveness и readine
       придёт сразу, первые сотни запросов будут в разы медленнее — и попадут в p99.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// прогреваем пул, модель и Redis до того, как readiness станет true
+// l2 — тот же Redis, что в гл. 25; config — список горячих ключей (гл. 17)
 public sealed class WarmupService(
     IServiceScopeFactory scopes,
-    IDistributedCache l2,                   // тот же Redis, что в гл. 25
-    IConfiguration config,                  // список горячих ключей — из конфигурации (гл. 17)
+    IDistributedCache l2,
+    IConfiguration config,
     ILogger&lt;WarmupService&gt; log) : BackgroundService
 {
     public static volatile bool Ready;      // health-check «warmup» смотрит на этот флаг

@@ -98,9 +98,10 @@ public sealed class EfProductRepository(AppDbContext db) : IProductRepository
     }
 }
 
-// Декоратор: кэш, который ничего не знает про EF
+// Декоратор: кэш, который ничего не знает про EF.
+// Что подставить вместо inner, решает регистрация в DI (см. ниже) — сам декоратор этого не знает
 public sealed class CachedProductRepository(
-    IProductRepository inner,          // ← что это, решает регистрация в DI (см. ниже)
+    IProductRepository inner,
     IMemoryCache cache) : IProductRepository
 {
     public async Task&lt;Product?&gt; GetAsync(Guid id, CancellationToken ct)
@@ -175,9 +176,10 @@ builder.Services.AddScoped&lt;IProductRepository&gt;(sp =&gt;
     <h3>Кто именно станет <code>inner</code> — и почему не кэш</h3>
     <p>Всё решает <strong>порядок аргументов конструктора</strong> и их типы:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class CachedProductRepository(
-    IProductRepository inner,     // ← 1-й параметр: сюда попадёт ПЕРВЫЙ аргумент new
-    IMemoryCache cache)           // ← 2-й параметр: сюда — второй
+      <pre><code class="language-csharp">// порядок важен: 1-й параметр (inner) — то, что оборачиваем, 2-й (cache) — зависимость декоратора
+public sealed class CachedProductRepository(
+    IProductRepository inner,
+    IMemoryCache cache)
     : IProductRepository</code></pre>
     </div>
     <p>Тип первого параметра — <code>IProductRepository</code>, поэтому в него можно передать только объект,
