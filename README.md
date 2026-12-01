@@ -122,4 +122,30 @@ python3 scripts/bookcheck.py
 Проверяет все главы: баланс тегов, битые ссылки, соответствие оглавлений заголовкам `<h1>`, подписи
 пейджеров, «сырые» `&` и оставшиеся markdown-кавычки. При находках печатает список и выходит с кодом 1.
 
+Подсветка кода проверяется отдельно — highlight.js отдаёт список параметров метода одним span, и
+`//`-комментарий внутри него ломает подсветку всего блока:
+
+```bash
+node scripts/hljs-check.js                  # все главы
+node scripts/hljs-check.js ch36-authorization.html
+```
+
+Факты из глав, которые можно проверить машиной, лежат в стендах `scripts/probe/` — каждый сам сверяет
+поведение .NET с тем, что написано в тексте, и возвращает код 1 при расхождении:
+
+```bash
+dotnet run --project scripts/probe/JwtProbe     # alg / typ / kid, ValidTypes, RequireSignedTokens
+dotnet run --project scripts/probe/AuthzProbe   # требования-маркеры, обработчики, context.Resource
+```
+
+Дословные цитаты из спецификаций (чтобы не пересказывать по памяти):
+
+```bash
+python3 scripts/rfc_quote.py 7519 5.1           # «typ» в RFC 7519
+python3 scripts/rfc_quote.py 7515 4.1.4         # «kid» в RFC 7515
+```
+
+Подробности — в `scripts/probe/README.md`. Скачанные highlight.js и тексты RFC кэшируются в
+`scripts/.cache/` (в репозиторий не попадают).
+
 
