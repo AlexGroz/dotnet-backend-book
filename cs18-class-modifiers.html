@@ -217,8 +217,16 @@ Console.WriteLine(a == b);              // True: сравниваются зна
 Console.WriteLine(a);                   // OrderCreated { Id = …, Total = 100 }
 var c = a with { Total = 200m };        // копия с изменением — исходный не тронут</code></pre>
     </div>
+    <div class="box warn">
+      <span class="t">Равенство «по значениям» не спускается внутрь коллекции</span>
+      <p>Сгенерированный <code>Equals</code> сравнивает каждое поле через
+        <code>EqualityComparer&lt;T&gt;.Default</code>, а для <code>List&lt;T&gt;</code> и массива это сравнение
+        <em>ссылок</em>. Два <code>record</code> с одинаковым содержимым списков не равны: не совпадут ни
+        <code>==</code>, ни <code>Equals</code>, ни <code>GetHashCode</code>; равными они окажутся, только если
+        список — буквально один и тот же объект. Лечение — свой <code>Equals</code> с
+        <code>SequenceEqual</code>; подробный разбор — глава 3.</p>
+    </div>
     <table>
-      <thead><tr><th></th><th><code>class</code></th><th><code>record</code></th></tr></thead>
       <tbody>
         <tr><td>Равенство</td><td>По ссылке</td><td>По значениям полей</td></tr>
         <tr><td><code>ToString</code></td><td>Имя типа</td><td>Поля и значения — удобно для логов</td></tr>
@@ -228,18 +236,27 @@ var c = a with { Total = 200m };        // копия с изменением �
     </table>
     <div class="box tip">
       <span class="t"><code>record struct</code> и неизменяемость в DTO</span>
-      <p>Если DTO маленький и нужен без ссылочной семантики — <code>record struct</code>. Чтобы объект нельзя было
+      <p>Если DTO маленький и нужен без ссылочной семантики — <code>record struct</code>; <code>init</code> и
+        <code>required</code> работают в нём так же, как в <code>record</code>. Чтобы объект нельзя было
         изменить после создания, свойства объявляют <code>init</code> (задать можно только в инициализаторе) или
         <code>required</code> (обязательно задать при создании):</p>
       <div class="codewrap">
-        <pre><code class="language-csharp">public sealed record UserDto
+        <pre><code class="language-csharp">public sealed record UserDto                     // ссылочный DTO
 {
     public required int Id { get; init; }        // обязательно указать
     public required string Name { get; init; }
 }
 
-var dto = new UserDto { Id = 1, Name = "Аня" };   // ✔
-// var bad = new UserDto { Id = 1 };              // ✘ CS9035: Name не задан</code></pre>
+public readonly record struct MoneyDto           // значимый DTO: копируется, а не ссылается
+{
+    public required decimal Amount { get; init; }
+    public required string Currency { get; init; }
+}
+
+var dto = new UserDto { Id = 1, Name = "Аня" };                      // ✔
+var money = new MoneyDto { Amount = 100m, Currency = "RUB" };        // ✔
+var bigger = money with { Amount = 200m };                           // копия: 200, исходный — 100
+// var bad = new UserDto { Id = 1 };                                 // ✘ CS9035: Name не задан</code></pre>
       </div>
     </div>
 
