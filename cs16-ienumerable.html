@@ -123,8 +123,9 @@ foreach (var n in query) { }                // вот теперь пошли п
         <code>Count</code> (не метод), и оно возвращает число мгновенно.</li>
       <li><strong>Изменение коллекции во время перечисления</strong> — <code>InvalidOperationException</code>.
         Нужно менять — сначала соберите список изменений, потом применяйте.</li>
-      <li><strong><code>using</code> внутри итератора:</strong> ресурс освободится, когда вызывающий вызовет
-        <code>Dispose</code> у энумератора (то есть выйдет из <code>foreach</code> или прервёт перечисление).</li>
+      <li><strong><code>using</code> внутри итератора</strong> — ресурс живёт не в методе, а <em>в курсоре</em>:
+        открывается на первом <code>MoveNext()</code>, закрывается в <code>Dispose()</code>. Кто перечисляет —
+        тот и отвечает за это <code>Dispose</code>.</li>
     </ul>
     <div class="codewrap">
       <pre><code class="language-csharp">static IEnumerable&lt;string&gt; ReadLines(string path)
@@ -137,6 +138,27 @@ foreach (var n in query) { }                // вот теперь пошли п
 
 // ✔ foreach гарантирует Dispose — файл не «утечёт»
 foreach (var line in ReadLines("log.txt")) { … }</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Почему <code>using</code> в итераторе — ловушка</span>
+      <p>Потому что <code>using</code> привязывает освобождение к <code>Dispose()</code> <em>курсора</em>, а не к
+        концу метода. По шагам:</p>
+      <ul>
+        <li><code>var lines = ReadLines("log.txt")</code> — файл ещё не открыт: тело итератора не выполнялось
+          (ленивость). Откроется на первом <code>MoveNext()</code>.</li>
+        <li>Закроется в <code>Dispose()</code>. <code>foreach</code> вызывает его сам в <code>try/finally</code>,
+          поэтому обычный цикл безопасен — в том числе при <code>break</code> и при исключении.</li>
+        <li>Ручной перебор — уже нет: <code>var e = ReadLines("log.txt").GetEnumerator();</code> без
+          <code>Dispose</code> держит файл открытым до финализации, то есть до сборки мусора, — в непредсказуемый
+          момент. Метод при этом выглядит «самодостаточным»: <code>using</code> внутри виден, а его зависимость
+          от чужого <code>foreach</code> — нет.</li>
+        <li>Пока перебор идёт, файл открыт <em>итератором</em>, а не вами: перезаписать его изнутри цикла не
+          выйдет (на Windows — ошибка доступа к занятому файлу), а каждый новый перебор открывает его заново:
+          новый курсор — новый <code>StreamReader</code>.</li>
+      </ul>
+      <p>Вывод: такой метод <strong>не управляет временем жизни ресурса, а передаёт управление наружу</strong> —
+        тому, кто перечисляет. Либо это документируют («потребляйте через <code>foreach</code> или
+        <code>ToArray()</code>»), либо не держат файл в итераторе, когда освобождение нужно контролировать.</p>
     </div>
 
     <h2>IEnumerable, ICollection, IList: кто что умеет</h2>
