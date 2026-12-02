@@ -20,8 +20,8 @@
     <div class="part">C# · Часть III · Типы, делегаты и асинхронность</div>
     <h1>Глава 22. Исключения: try/catch/finally, фильтры when, свои исключения</h1>
     <p class="sublead"><code>try/catch</code> знают все, но <code>finally</code>, <code>throw;</code> против
-      <code>throw ex;</code>, фильтры <code>when (…)</code> и «когда своё исключение не нужно» — уже нет.
-      Разберём на реальных случаях из бэкенда.</p>
+      <code>throw ex;</code>, фильтры <code>when (…)</code>, «когда своё исключение не нужно» и куда именно
+      девается исключение из <code>async</code>-метода — уже нет. Разберём на реальных случаях из бэкенда.</p>
     <p><span class="tag core">основная глава</span></p>
 
     <h2>Что такое исключение и когда оно уместно</h2>
@@ -192,18 +192,275 @@ throw new PaymentFailedException("платёж отклонён", innerException
         в логах.</li>
     </ul>
 
-    <h2>Исключения и <code>async</code></h2>
+    <h2>Исключения в <code>async</code>/<code>Task</code>: как они туда попадают и где их ловить</h2>
+    <p>Два куска кода, которые обычно стоят рядом и выглядят не связанными:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// метод, который может упасть
+public async Task SendAsync(CancellationToken ct)
+{
+    await _client.PostAsync(url, ct);        // HttpRequestException случится где-то здесь
+}
+
+// вызывающий код
+try
+{
+    await sender.SendAsync(ct);              // ← здесь ошибка «всплывёт»
+}
+catch (HttpRequestException ex)
+{
+    _logger.LogError(ex, "не отправлено");    // обработали, сервис жив
+}</code></pre>
+    </div>
+    <p>Связь между ними одна: <code>SendAsync</code> ничего не выбрасывает через свой вызов — исключение
+      <strong>складывается в возвращённый <code>Task</code></strong>, а <code>await</code> в вызывающем коде
+      его оттуда <strong>перевыбрасывает</strong>. Отсюда правило: <code>try/catch</code> ставится вокруг
+      <code>await</code>, а не вокруг вызова метода. Ничего не происходит «автоматически»: если никто не ждёт
+      задачу, ошибка так и останется внутри неё и потеряется. Дальше — весь путь по шагам и все места, где
+      исключение можно потерять.</p>
+
+    <h3>Шаг 1. При вызове ничего не летит: исключение складывается в задачу</h3>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var t = sender.SendAsync(ct);       // try/catch вокруг этой строки не нужен и не поможет
+Console.WriteLine(t.IsFaulted);     // False — задача ещё выполняется</code></pre>
+    </div>
+    <p>Тело <code>async</code>-метода компилятор заворачивает в стейт-машину, и <code>throw</code> внутри неё
+      наружу не выходит: стейт-машина ловит исключение и кладёт его в задачу
+      (<code>SetException</code>; как это устроено — гл. 19). Задача переходит в состояние
+      <code>Faulted</code>, её свойство <code>Exception</code> содержит это исключение. Проверено:</p>
     <ul>
-      <li>Исключение внутри <code>async</code>-метода <strong>складывается в задачу</strong>, а не вылетает при
-        вызове: поймать его можно только через <code>await</code> (C# гл. 10).</li>
-      <li><code>await</code> пробрасывает <em>первое</em> исключение как есть; <code>AggregateException</code>
-        появляется при <code>Task.Wait()</code>/<code>Task.Result</code> — ещё одна причина их не
-        использовать (гл. 11).</li>
-      <li>При <code>Task.WhenAll</code> задача падает с первым исключением, остальные доступны через
-        <code>task.Exception</code> — если нужно, разбирайте их отдельно.</li>
-      <li><code>async void</code> — исключение некуда положить: оно уходит в контекст и роняет процесс
-        (гл. 11).</li>
+      <li><strong>исключение до первого <code>await</code></strong> — единственный случай, когда задача уже
+        упавшей <em>возвращается</em> из вызова (<code>IsFaulted == true</code> сразу), но и здесь ничего не
+        бросается: метод вернул задачу, а не исключение;</li>
+      <li><strong><code>Task.Exception</code> равен <code>null</code>, пока задача не завершилась</strong> —
+        «заглянуть в <code>t.Exception</code> сразу после вызова» бессмысленно: у незавершённой задачи там
+        пусто, и обращение к <code>.InnerExceptions</code> даст <code>NullReferenceException</code>;</li>
+      <li><strong>исключение из <em>не</em>-<code>async</code> метода</strong>, который лишь возвращает
+        <code>Task</code>, ведёт себя наоборот — оно синхронное, в задачу не попадает, и <code>try/catch</code>
+        вокруг вызова его поймает:</li>
     </ul>
+    <div class="codewrap">
+      <pre><code class="language-csharp">Task CreateAsync()                    // не async: тела-стейт-машины нет
+{
+    throw new ArgumentException("до return — задача не создана");
+}
+
+try
+{
+    var t = CreateAsync();            // ← исключение здесь, синхронно
+}
+catch (ArgumentException ex)
+{
+    // поймали вокруг вызова, а не вокруг await: await уже не будет
+}</code></pre>
+    </div>
+
+    <h3>Шаг 2. <code>await</code> перевыбрасывает исключение в ваш код</h3>
+    <div class="codewrap">
+      <pre><code class="language-csharp">try
+{
+    await sender.SendAsync(ct);              // здесь исключение «выходит» из задачи
+}
+catch (HttpRequestException ex)              // ← ловим именно его, не AggregateException
+{
+    _logger.LogError(ex, "не отправлено");    // обработали, сервис жив
+}</code></pre>
+      <p class="cap">Что окажется в <code>catch</code> при падении задачи</p>
+      <pre><code class="language-text">await   -&gt; HttpRequestException (это AggregateException? False)
+.Result -&gt; AggregateException, внутри: HttpRequestException</code></pre>
+    </div>
+    <p>Механика: <code>await</code> — это <code>GetAwaiter().GetResult()</code>, а у задачи в состоянии
+      <code>Faulted</code> <code>GetResult()</code> заново бросает сохранённое исключение. Отсюда три
+      следствия, которые стоит держать в голове:</p>
+    <ul>
+      <li><code>await</code> отдаёт <strong>исходный тип</strong> (<code>HttpRequestException</code>), без
+        обёртки <code>AggregateException</code> — поэтому <code>catch (HttpRequestException)</code> работает,
+        а <code>catch (AggregateException)</code> вокруг <code>await</code> не поймает ничего;</li>
+      <li>стек-трейс <strong>сохраняет место первого <code>throw</code></strong>: первым кадром идёт строка, где
+        случилась ошибка (даже если это было после <code>await</code> в другом методе), а вызывающий появляется
+        там строкой своего <code>await</code> — «где упало» и «где ждали» видно одновременно;</li>
+      <li>ожидание уже упавшей задачи бросает <strong>каждый раз</strong> (и после первого
+        <code>await</code>, и после второго): задача хранит исключение, пока её не соберут.</li>
+    </ul>
+
+    <h3>Шаг 3. Где ставить <code>try/catch</code>: три места и что каждое ловит</h3>
+    <table>
+      <tr><th>Куда поставить</th><th>Что поймает</th><th>Когда уместно</th></tr>
+      <tr><td>внутри <code>async</code>-метода, вокруг «опасного» <code>await</code></td>
+        <td>всё, что произойдёт внутри метода начиная с этого места</td>
+        <td>метод умеет восстановиться сам: retry, fallback, значение по умолчанию</td></tr>
+      <tr><td>вокруг <code>await</code> в вызывающем коде</td>
+        <td>всё, чем упала задача, — на любой глубине внутри метода, через сколько бы
+          <code>await</code> ни пришлось пройти</td>
+        <td>решение принимает вызывающий: вернуть 404, 502 или показать «не отправлено»</td></tr>
+      <tr><td>вокруг строки вызова <em>без</em> <code>await</code></td>
+        <td>ничего — кроме синхронного <code>throw</code> из <em>не</em>-<code>async</code> метода (см. шаг 1)</td>
+        <td>никогда: создаёт ложное чувство защиты</td></tr>
+    </table>
+    <p>И ещё два правила, которые работают и в async, и без него: <code>finally</code> и
+      <code>using</code>/<code>await using</code> <strong>выполняются при всплытии</strong> — до того, как
+      исключение дойдёт до <code>catch</code>; а исключение, брошенное <em>внутри</em> <code>catch</code> или
+      <code>finally</code>, подменяет исходное — если нужно сохранить и его, кладите его в
+      <code>innerException</code>.</p>
+
+    <h3>Шаг 4. Если задачу никто не ждёт, исключение теряется</h3>
+    <div class="codewrap">
+      <pre><code class="language-csharp">_ = sender.SendAsync(ct);      // задачу создали и выбросили — await нет ни здесь, ни выше</code></pre>
+      <p class="cap">Что происходит с упавшей задачей, которую никто не ожидал</p>
+      <pre><code class="language-text">сразу после вызова: UnobservedTaskException? False
+после GC.Collect + WaitForPendingFinalizers: UnobservedTaskException? True
+процесс жив, исключение никуда не всплыло</code></pre>
+    </div>
+    <p>Это самый частый способ потерять ошибку в <code>async</code>-коде: ни исключения, ни лога, ни 500 —
+      просто «отправка не произошла, и никто не заметил». Задача с исключением спокойно живёт, пока её не
+      соберёт GC; и даже тогда процесс не падает.</p>
+    <ul>
+      <li><strong><code>TaskScheduler.UnobservedTaskException</code></strong> — не обработка, а диагностика:
+        событие срабатывает только когда задача с необработанным исключением уже собрана сборщиком (в замере —
+        после <code>GC.Collect()</code> + <code>WaitForPendingFinalizers()</code>, не сразу после вызова). Годится,
+        чтобы увидеть такие ошибки в логах на стенде, но заменить <code>await</code> им нельзя.</li>
+      <li><strong>Если ждать действительно не нужно</strong> (fire-and-forget: метрики, прогрев кэша), единственное
+        надёжное место для <code>try/catch</code> — <em>внутри</em> самого метода: снаружи поймать нечем.
+        Практика: такой метод заканчивается своим <code>try/catch</code> с логированием либо принимает
+        <code>Task</code> и складывает его в очередь, которую кто-то разбирает.</li>
+    </ul>
+
+    <h3>Шаг 5. <code>async void</code> — единственный вариант, который роняет процесс</h3>
+    <div class="codewrap">
+      <pre><code class="language-text">asyncvoid: старт
+Unhandled exception. System.InvalidOperationException: из async void
+   at Program.&lt;&lt;Main&gt;$&gt;g__FireAndForget|0_10() in Program.cs:line 181
+   at System.Threading.Tasks.Task.&lt;&gt;c.&lt;ThrowAsync&gt;b__128_1(Object state)
+   at System.Threading.ThreadPoolWorkQueue.Dispatch()
+   at System.Threading.PortableThreadPool.WorkerThread.WorkerThreadStart()
+exit code 134</code></pre>
+    </div>
+    <p>У <code>void</code> нет задачи, значит, исключение некуда положить: стейт-машина перебрасывает его в
+      контекст вызова, а там никого нет — <code>Task.ThrowAsync</code> кидает его прямо в поток пула, и это
+      необработанное исключение. Итог в замере (Linux) — процесс аварийно завершён с кодом <strong>134</strong>. Отсюда: либо
+      <code>async Task</code>, либо <code>try/catch</code> внутри <code>async void</code> — третьего не дано.</p>
+
+    <h3>Несколько задач сразу: <code>WhenAll</code> и <code>WhenAny</code></h3>
+    <div class="codewrap">
+      <pre><code class="language-csharp">static async Task FailAsync(string who)
+{
+    await Task.Yield();
+    throw new HttpRequestException($"ошибка {who}");
+}
+
+var all = Task.WhenAll(FailAsync("A"), FailAsync("B"));
+
+try
+{
+    await all;                        // приходит ОДНО исключение — какое именно, не гарантировано
+}
+catch (HttpRequestException ex)
+{
+    // здесь одна из двух ошибок: та, что первой попала в AggregateException
+}
+
+Console.WriteLine(all.Exception!.InnerExceptions.Count);   // 2</code></pre>
+    </div>
+    <ul>
+      <li><strong><code>WhenAll</code></strong>: при <code>await</code> бросается <em>одно</em> исключение — им
+        оказывается не «первое по порядку аргументов», а то, что раньше всех попало в
+        <code>AggregateException</code> (порядок не гарантирован, в замере пришли «B», затем «A»); все остальные
+        лежат в <code>all.Exception.InnerExceptions</code> — только оттуда их и можно разобрать по одной.</li>
+      <li><strong>Отменённая задача своих исключений не добавляет</strong>: если одна задача упала, а другая была
+        отменена, итоговая задача всё равно <code>Faulted</code>, а в <code>InnerExceptions</code> одна запись —
+        ошибка (проверено).</li>
+      <li><strong><code>WhenAny</code></strong>: не бросает <em>никогда</em> — он возвращает первую
+        <em>завершившуюся</em> задачу, а не её результат. Упавшую нужно разбирать самому:
+        <code>var done = await Task.WhenAny(a, b);</code> → <code>done.IsFaulted</code>,
+        <code>done.Exception</code>, либо <code>await done</code> внутри <code>try</code>.</li>
+    </ul>
+
+    <h3>Отмена — это тоже исключение</h3>
+    <div class="codewrap">
+      <pre><code class="language-text">IsCanceled=True IsFaulted=False Status=Canceled
+await -&gt; TaskCanceledException, наследник OperationCanceledException
+повторный await -&gt; бросает снова</code></pre>
+    </div>
+    <ul>
+      <li>Отменённая задача — <strong>не</strong> упавшая: <code>IsCanceled</code>, а не <code>IsFaulted</code>.
+        Но <code>await</code> на ней всё равно бросает: <code>TaskCanceledException</code> (он же
+        <code>OperationCanceledException</code>) — поэтому ловят именно базовый тип.</li>
+      <li><code>catch (Exception)</code> ловит и отмену тоже. Это классическая ошибка: клиент ушёл, а вы пишете
+        ERROR в лог и увеличиваете счётчик сбоев. Разделяют фильтром
+        <code>when (!ct.IsCancellationRequested)</code> — он разобран выше в этой главе.</li>
+      <li>Отмена — <strong>штатный</strong> путь завершения, а не ошибка: <code>catch (OperationCanceledException)</code>
+        обычно не логируют как сбой, а отдают наружу как «клиент ушёл» (или молча завершают обработку).</li>
+    </ul>
+
+    <h3>Ловушки, которые кусают именно в async</h3>
+    <table>
+      <tr><th>Код</th><th>Что не так</th><th>Как правильно</th></tr>
+      <tr><td><code>task.Result</code>, <code>task.Wait()</code></td>
+        <td>блокируют поток <em>и</em> заворачивают исходное исключение в <code>AggregateException</code></td>
+        <td><code>await task</code> — тип исключения сохраняется</td></tr>
+      <tr><td><code>Task.Factory.StartNew(async () =&gt; …)</code></td>
+        <td>возвращает <code>Task&lt;Task&gt;</code>: внешняя задача успешна, ошибка лежит во внутренней и легко
+          теряется</td>
+        <td><code>Task.Run(async () =&gt; …)</code> (он разворачивает вложенные задачи сам) или
+          <code>.Unwrap()</code></td></tr>
+      <tr><td><code>catch (Exception ex) { throw ex; }</code></td>
+        <td>обнуляет стек: первым кадром станет строка <code>throw ex;</code>, а не место ошибки</td>
+        <td><code>throw;</code>; если нужен разрыв стека осознанно —
+          <code>ExceptionDispatchInfo.Capture(ex).Throw()</code> (исходные кадры сохраняются, между сегментами
+          появляется маркер <code>--- End of stack trace from previous location ---</code>)</td></tr>
+      <tr><td><code>tcs.SetException(ex)</code> на <code>TaskCompletionSource</code></td>
+        <td>— (это корректный способ «уронить» задачу, которую вы создаёте вручную)</td>
+        <td>просто помните: исключение выйдет не в момент <code>SetException</code>, а при <code>await tcs.Task</code></td></tr>
+    </table>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var outer = Task.Factory.StartNew(async () =&gt;
+{
+    await Task.Yield();
+    throw new InvalidOperationException("изнутри");
+});
+
+await outer;                                    // успешно: внешняя задача не падала
+Console.WriteLine(outer.IsFaulted);              // False
+await Task.Delay(200);
+Console.WriteLine(outer.Result.IsFaulted);       // True — ошибка во ВНУТРЕННЕЙ задаче
+
+// так ошибка снова становится «видимой» вызывающему
+var unwrapped = Task.Factory.StartNew(async () =&gt;
+{
+    await Task.Yield();
+    throw new InvalidOperationException("изнутри");
+}).Unwrap();
+
+try { await unwrapped; }
+catch (InvalidOperationException ex) { /* поймали */ }</code></pre>
+    </div>
+
+    <h3>Сводка: куда девается исключение</h3>
+    <table>
+      <tr><th>Что написано</th><th>При вызове</th><th>При <code>await</code></th><th>Если не ждать</th></tr>
+      <tr><td><code>async Task</code>, ошибка до первого <code>await</code></td>
+        <td>ничего; задача сразу <code>Faulted</code></td><td>бросает исходный тип</td>
+        <td rowspan="2">ошибка остаётся в задаче: ни лога, ни падения; <code>UnobservedTaskException</code> — после
+          GC</td></tr>
+      <tr><td><code>async Task</code>, ошибка после <code>await</code></td>
+        <td>ничего; задача ещё выполняется</td><td>бросает исходный тип</td></tr>
+      <tr><td>не-<code>async</code> метод, <code>throw</code> до <code>return Task</code></td>
+        <td><strong>бросает сразу</strong>, задачи нет</td><td>—</td><td>—</td></tr>
+      <tr><td><code>async void</code></td><td>ничего</td><td>нечего ждать</td>
+        <td><strong>процесс падает</strong> (необработанное исключение в пуле)</td></tr>
+      <tr><td><code>await</code> без <code>try/catch</code></td><td>—</td>
+        <td>пробрасывает выше по вашему коду</td>
+        <td>дойдёт до ближайшего <code>catch</code>, а если его нет — до границы приложения, где её один раз
+          логируют и превращают в ответ (в ASP.NET Core для этого есть <code>UseExceptionHandler</code>);
+          в консольном приложении — падение процесса</td></tr>
+    </table>
+    <div class="box note">
+      <span class="t">Правило, которое снимает весь вопрос</span>
+      <p><code>try/catch</code> нужен там, где вы <strong>умеете обработать</strong> ошибку, и ставится вокруг
+        <code>await</code>. Ошибку, которую обработать нечем, не ловят вовсе — дают ей дойти до границы
+        приложения, где её один раз логируют и превращают в ответ. А единственный способ гарантировать, что
+        ошибка вообще не потеряется, — не забывать <code>await</code> и возвращать <code>async Task</code>,
+        а не <code>async void</code>.</p>
+    </div>
 
     <h2>Что не делать</h2>
     <table>
@@ -229,8 +486,9 @@ throw new PaymentFailedException("платёж отклонён", innerException
           работает как обычный <code>catch</code>; так различают «отменил клиент» и «наш таймаут», 429 и 5xx.</li>
         <li>Своё исключение — когда вызывающий должен различать ситуации; имя — <code>…Exception</code>,
           причина — в <code>innerException</code>.</li>
-        <li>Исключение в <code>async</code> живёт в задаче и всплывает при <code>await</code>;
-          <code>async void</code> роняет процесс.</li>
+        <li>Исключение в <code>async</code> живёт в задаче и всплывает при <code>await</code>; <code>try/catch</code>
+          вокруг вызова его не ловит — только вокруг <code>await</code>; забытый <code>await</code> — молча
+          потерянная ошибка; <code>async void</code> роняет процесс.</li>
         <li>Не глотать, не дублировать логи, не использовать исключения как <code>if</code>.</li>
       </ul>
     </div>
