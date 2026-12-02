@@ -214,6 +214,19 @@ log("ещё");</code></pre>
         подписка когда-нибудь будет сниматься, обработчик хранят в поле или переменной
         (как <code>toError</code> выше). Именно на этом ломается отписка в <code>Dispose</code>.</p>
     </div>
+    <div class="box note">
+      <span class="t">Первая строка — уже подписка, а не «значение по умолчанию»</span>
+      <p><code>log = Console.WriteLine</code> не задаёт «обработчик по умолчанию»: это первая запись в списке.
+        В примере методы попали в него в таком порядке — <code>Console.WriteLine</code> (из <code>=</code>),
+        <code>toError</code>, <code>[file]</code>. Отсюда три строки на консоли, хотя <code>+=</code> всего два.
+        Проверено: <code>log.GetInvocationList().Length</code> до <code>-=</code> равно 3, после — 2.</p>
+      <p>Подписались дважды, а отписались трижды? <code>-=</code> снимает <em>последнее</em> вхождение того же
+        обработчика: две отписки снимут оба, третья ничего не найдёт и ничего не сделает — исключения не будет.
+        Но после снятия последнего подписчика переменная становится <code>null</code>, и вызов
+        <code>log("…")</code> падает с <code>NullReferenceException</code>. Проверено:
+        <code>count = 2 → 1 → null</code>, третья <code>-=</code> оставляет <code>null</code> — поэтому в событиях
+        и пишут <code>Paid?.Invoke(...)</code>.</p>
+    </div>
     <p>Две ловушки, которые сразу видно на этом примере:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// 1) возвращается значение ПОСЛЕДНЕГО делегата, остальные результаты теряются
@@ -233,6 +246,18 @@ Unhandled exception. System.InvalidOperationException: первый
    at Program.&lt;&lt;Main&gt;$&gt;b__0_0() in /app/Program.cs:line 7
    at System.Action.Invoke()
    at Program.&lt;Main&gt;$(String[] args) in /app/Program.cs:line 9</code></pre>
+    </div>
+    <p>Если нужны <em>все</em> результаты, единственный способ — обойти список самому: у делегата есть
+      <code>GetInvocationList()</code>, он возвращает по элементу на каждую подписку.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var all = f.GetInvocationList()              // Delegate[] — по элементу на каждую подписку
+           .Cast&lt;Func&lt;int&gt;&gt;()                 // приводим к нужному типу делегата
+           .Select(d =&gt; d())                  // вызываем каждого по очереди
+           .ToList();                         // 1, 2
+
+Console.WriteLine(string.Join(", ", all));       // 1, 2
+Console.WriteLine(all.Sum());                    // 3
+Console.WriteLine(f.GetInvocationList().Length); // 2 — столько подписок реально висит</code></pre>
     </div>
     <p>Поэтому мультикаст берут там, где нужен «веер уведомлений» (события), а не «вычислить результат»: для
       результата нужен один делегат.</p>
@@ -255,6 +280,25 @@ Unhandled exception. System.InvalidOperationException: первый
     }                                   // ?. — если подписчиков нет, ничего не падает
 }</code></pre>
     </div>
+    <p>Комментарий в объявлении относится к <strong>типу</strong>, а не к полю: он говорит, что
+      <code>EventHandler&lt;decimal&gt;</code> — делегат с сигнатурой <code>void (object? sender, decimal e)</code>.
+      Сама строка читается так: «событие <code>Paid</code> типа <code>EventHandler&lt;decimal&gt;</code>;
+      <code>?</code> — пока подписчиков нет, значение <code>null</code>». То есть это поле-делегат, к которому
+      снаружи приделаны только <code>+=</code> и <code>-=</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// короткая запись выше — это сахар для такой пары аксессоров (как get/set у свойства)
+private EventHandler&lt;decimal&gt;? _paid;        // здесь и хранятся подписчики
+public event EventHandler&lt;decimal&gt;? Paid
+{
+    add    =&gt; _paid += value;                // value — обработчик, пришедший из +=
+    remove =&gt; _paid -= value;                // он же приходит и в -=
+}
+
+// разница: в явной записи будить событие нужно через поле — _paid?.Invoke(this, Total)</code></pre>
+    </div>
+    <p>Такую запись пишут руками, когда в подписке нужна своя логика: например, не пускать повторную подписку
+      того же обработчика (это ловушка «повторная подписка» — ниже) или писать в лог, кто подписался. А почему у
+      обработчика ровно два параметра — в следующем разделе: их задаёт тип события, а не лямбда.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">var order = new Order { Total = 1500m };
 
@@ -439,14 +483,20 @@ Console.WriteLine(SumPositive(new List&lt;int&gt; { -2, 5, 0, 7 }));   // 12</co
     public PriceView(PriceCache cache)
     {
         _cache = cache;
-        _onInvalidated = (_, price) =&gt; Render(price);
-        _cache.Invalidated += _onInvalidated;
+        _onInvalidated = (_, price) =&gt; Render(price);          // = : поле заполняется, складывать не с чем
+        _cache.Invalidated += _onInvalidated;                  // а вот здесь — подписка (у события)
     }
 
     public void Dispose() =&gt; _cache.Invalidated -= _onInvalidated;   // без этой строки PriceView жив вечно
     private void Render(decimal price) { /* перерисовать цену */ }
 }</code></pre>
     </div>
+    <p>Про <code>=</code> и <code>+=</code> здесь: <code>_onInvalidated</code> — обычное поле, и <code>=</code>
+      его <em>заполняет</em>; подписка на событие — следующая строка, где <code>+=</code> стоит у
+      <code>_cache.Invalidated</code>, а не у поля. Написать <code>_onInvalidated += …</code> компилятор тоже
+      разрешит (<code>readonly</code>-поле можно менять в конструкторе) и результат будет тот же — поле пустое, —
+      но читается это как «добавить к уже подписанному», чего здесь нет. Правило простое: <code>=</code> —
+      положить обработчик в поле, <code>+=</code> — подписаться на событие.</p>
     <p>Так же выглядит и «правильный» <code>async</code>-обработчик события — исключение остаётся внутри:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">order.Paid += async (_, total) =&gt;          // это async void: никто не ждёт этот Task
