@@ -107,6 +107,27 @@ user-42</code></pre>
     <p>Часто такие методы вызываются в «горячих» местах, где синхронный путь — норма: чтение из кэша,
       <code>PipeReader.ReadAsync</code>, <code>IAsyncEnumerator.MoveNextAsync</code>,
       <code>ChannelReader.ReadAsync</code>. Именно поэтому BCL местами возвращает <code>ValueTask</code>.</p>
+    <div class="box note">
+      <span class="t">Почему не <code>string</code>, не <code>void</code> и не <code>Task&lt;string&gt;</code></span>
+      <p>Тип возвращаемого значения — это обещание: «когда будет готово и что именно вернётся». Отсюда:</p>
+      <ul>
+        <li><strong><code>string</code> не подходит.</strong> Холодный путь действительно ждёт (в примере —
+          <code>Task.Delay(50)</code>, в жизни — запрос к БД). Метод, возвращающий <code>string</code>, обязан
+          дождаться ответа внутри себя, то есть заблокировать поток на всё время ожидания, — и у вызывающего не
+          остаётся возможности «подождать, не занимая поток».</li>
+        <li><strong><code>void</code> не подходит тем более.</strong> Через него не вернуть результат, нельзя
+          спросить «уже готово?» (у пустоты нет ни состояния, ни <code>IsCompleted</code>) и нельзя получить
+          исключение: упавшая операция теряется. Ровно поэтому <code>async void</code> разрешён только
+          обработчикам событий.</li>
+        <li><strong><code>Task&lt;string&gt;</code> подходит, но дороже на горячем пути.</strong> Он корректен —
+          просто <code>Task</code> это класс, и готовое значение всё равно упаковывается в объект в куче. Замер
+          на 1 000 000 вызовов горячего пути (Release): <code>Task&lt;string&gt;</code> — 72 000 000 байт,
+          то есть 72 байта на вызов; <code>ValueTask&lt;string&gt;</code> — 0 байт. Сама структура занимает
+          24 байта и кучи не касается.</li>
+        <li><strong>Чем платим.</strong> Одноразовостью и ограничениями из следующего раздела: <code>ValueTask</code>
+          нельзя ожидать дважды, положить в <code>WhenAll</code>, прочитать через <code>.Result</code>.</li>
+      </ul>
+    </div>
 
     <h2>Цена <code>ValueTask</code>: правила, которые нельзя нарушать</h2>
     <p><code>ValueTask</code> — не «более быстрый <code>Task</code>». Это <strong>одноразовое</strong>
@@ -159,6 +180,70 @@ var name = await task;                  // Task можно ожидать ско
         (гл. 21 .NET-раздела), который показывает, что аллокации <code>Task</code> заметны, и метод
         действительно часто завершается синхронно. И тогда соблюдайте контракт «одно ожидание».</p>
     </div>
+
+    <h2>Что значит «завершается синхронно» и как это проверить</h2>
+    <p>«Завершился синхронно» — значит: к моменту возврата из метода результат <em>уже есть</em>, потому что
+      выполнение дошло до <code>return</code>, не встретив ни одного <code>await</code>, который ещё не завершён.
+      Вызывающему не нужно ни ждать, ни подписываться на продолжение: <code>IsCompleted</code> сразу после вызова
+      равен <code>true</code>, а <code>await</code> на таком значении метод не приостанавливает. В примере выше
+      это горячий путь: значение нашлось в кэше, и вместо <code>Task</code> отдаётся готовая структура.</p>
+    <p>Что делает путь синхронным:</p>
+    <ul>
+      <li><strong>ветка без <code>await</code> вообще</strong> — так устроен горячий путь: проверили кэш и
+        <code>return</code>;</li>
+      <li><strong><code>await</code> над уже завершённой задачей</strong>: <code>Task.CompletedTask</code>,
+        <code>Task.FromResult(0)</code> (для часто встречающихся значений — кэшированный экземпляр),
+        <code>Task.Delay(0)</code>, а также задача, которая успела завершиться, пока поток шёл до
+        <code>await</code>. Проверено: у всех трёх <code>IsCompleted == true</code> сразу после вызова;</li>
+      <li><strong>цикл, который не выполнился ни разу</strong> — <code>await</code> внутри него просто не
+        встретился.</li>
+    </ul>
+    <p>Что делает путь асинхронным: реальный ввод-вывод (сеть, диск, БД), <code>Task.Delay(1)</code> и больше,
+      <code>Task.Run</code>, ожидание занятого примитива синхронизации. На таком <code>await</code> метод
+      приостановится — и <code>ValueTask</code> ничего не сэкономит.</p>
+    <p>Пока код только пишется, ответ даёт <strong>первый незавершённый <code>await</code></strong>: всё до него
+      выполняется синхронно всегда, всё после — только если задача к этому моменту уже готова. Практический
+      признак горячего пути: ветка ничего не ждёт и только читает память — кэш, буфер, уже загруженный объект.
+      И отдельно: «иногда завершается синхронно» — не аргумент. Если готовность зависит от того, успел ли ответ
+      прийти в буфер сокета, это свойство рантайма, а не контракт метода, и планировать на нём
+      <code>ValueTask</code> нельзя.</p>
+    <p>Когда код уже написан, проверяют тремя шагами — точечно, статистикой и по аллокациям:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// NameService — из примера выше
+var service = new NameService();
+for (var id = 0; id &lt; 100; id++)                      // прогрели кэш: 100 реальных ожиданий
+    await service.GetNameAsync(id);
+
+// 1) точечно: горячий путь обязан быть готов сразу
+var vt = service.GetNameAsync(42);
+Console.WriteLine(vt.IsCompleted);                    // True
+Console.WriteLine(await vt);                          // user-42
+
+// 2) статистикой: какая доля вызовов идёт по горячему пути
+int sync = 0, total = 10_000;
+for (var i = 0; i &lt; total; i++)
+{
+    var id = i % 100 == 0 ? 1_000_000 + i : i % 100;  // каждый сотый id — новый, мимо кэша
+    var call = service.GetNameAsync(id);
+    if (call.IsCompleted) sync++;
+    await call;
+}
+Console.WriteLine($"{sync * 100 / total}% завершились синхронно");
+
+// 3) деньгами: во что обходится горячий путь
+long before = GC.GetAllocatedBytesForCurrentThread();
+for (var i = 0; i &lt; 1_000_000; i++)
+    _ = service.GetNameAsync(0);                      // значение уже в кэше
+Console.WriteLine(GC.GetAllocatedBytesForCurrentThread() - before);</code></pre>
+      <p class="cap">Что окажется на консоли</p>
+      <pre><code class="language-text">True
+user-42
+99% завершились синхронно
+0</code></pre>
+    </div>
+    <p>Третье число и есть ответ на вопрос «стоит ли <code>ValueTask</code>»: если горячий путь даёт ноль байт, а
+      доля синхронных вызовов велика, структура оправдана. Если доля мала (или аллокации <code>Task</code> на вашем
+      профиле не видны), остаётся обычный <code>Task</code> — и никаких ограничений из предыдущего раздела.</p>
 
     <h2>Во что компилятор разворачивает <code>async/await</code></h2>
     <p><code>async</code>/<code>await</code> — не «магия рантайма», а <strong>переписывание метода
@@ -301,8 +386,9 @@ public async Task&lt;string&gt; GetAsync(string url, CancellationToken ct)
     <ol>
       <li><strong>По умолчанию — <code>Task</code>.</strong> Он безопасен: его можно ожидать сколько угодно
         раз, складывать в <code>WhenAll</code>, хранить.</li>
-      <li><strong><code>ValueTask</code> — только по замеру</strong> и только для методов, которые часто
-        завершаются синхронно.</li>
+      <li><strong><code>ValueTask</code> — только по замеру</strong> и только для методов, у которых большая
+        часть вызовов <em>завершается синхронно</em> (что это значит и как измерить — в разделе «Что значит
+        „завершается синхронно“ и как это проверить»).</li>
       <li><strong>Одно ожидание.</strong> Нужно больше — <code>.AsTask()</code>.</li>
       <li><strong>Никогда не блокируйте</strong> <code>Task</code>/<code>ValueTask</code> через
         <code>.Result</code>/<code>.Wait()</code>: это и голодание пула (гл. 9 .NET-раздела), и дедлоки.</li>
