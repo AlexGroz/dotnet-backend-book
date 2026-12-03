@@ -130,6 +130,14 @@ node scripts/hljs-check.js                  # все главы
 node scripts/hljs-check.js ch36-authorization.html
 ```
 
+Комментарии в коде проверяются третьим скриптом: правило книги — каждая значащая строка блока
+`language-csharp` (и команд `bash`/`shell`) объяснена комментарием.
+
+```bash
+python3 scripts/comment-check.py cs23-reflection-attributes.html   # exit 1 — есть строки без комментария
+python3 scripts/comment-check.py                                   # рейтинг по всем главам
+```
+
 Факты из глав, которые можно проверить машиной, лежат в стендах `scripts/probe/` — каждый сам сверяет
 поведение .NET с тем, что написано в тексте, и возвращает код 1 при расхождении:
 

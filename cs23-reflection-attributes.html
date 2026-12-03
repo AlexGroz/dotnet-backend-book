@@ -32,49 +32,49 @@
       тип-аргумент» (глава 10). Здесь — что это за механизм, из чего состоит и когда им пользоваться.</p>
     <p>Типы, которые встречаются в главе, объявлены сразу — чтобы дальше ни один не появлялся из воздуха:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class Order                       // свойства, а не поля — это важно ниже
+      <pre><code class="language-csharp">public sealed class Order                       // sealed: наследников не будет; свойства, а не поля — это важно ниже
 {
-    [Column("order_id")] public int Id { get; init; }
-    [Column("total")]    public decimal Total { get; init; }
-    public string Comment { get; init; } = "";
+    [Column("order_id")] public int Id { get; init; }         // атрибут на свойстве + init: значение задаётся при создании
+    [Column("total")]    public decimal Total { get; init; }  // второй маппинг: свойство Total → колонка total
+    public string Comment { get; init; } = "";                // свойство без атрибута: «колонки нет» — см. вывод ниже
 }
 
-[AttributeUsage(AttributeTargets.Property)]     // что такое атрибут — в разделе про атрибуты
-public sealed class ColumnAttribute : Attribute
+[AttributeUsage(AttributeTargets.Property)]     // где атрибут разрешён: только на свойстве (не на классе и не на методе)
+public sealed class ColumnAttribute : Attribute // атрибут — обычный класс, унаследованный от System.Attribute
 {
-    public ColumnAttribute(string name) =&gt; Name = name;
-    public string Name { get; }
+    public ColumnAttribute(string name) =&gt; Name = name;   // конструктор принимает имя колонки: [Column("order_id")]
+    public string Name { get; }                            // только get: значение задаётся в конструкторе
 }
 
-public interface IClock { DateTime Now { get; } }
-public sealed class SystemClock : IClock { public DateTime Now =&gt; DateTime.UtcNow; }
+public interface IClock { DateTime Now { get; } }   // зависимость для мини-DI: контракт «текущее время», без реализации
+public sealed class SystemClock : IClock { public DateTime Now =&gt; DateTime.UtcNow; }   // реализация: системные часы
 
-public sealed class Report                      // участник примера «мини-DI»
+public sealed class Report                      // участник примера «мини-DI»: зависит от интерфейса, а не от класса
 {
-    private readonly IClock _clock;
-    public Report(IClock clock) =&gt; _clock = clock;
-    public override string ToString() =&gt; $"Report with {_clock.GetType().Name}";
+    private readonly IClock _clock;                     // поле зависимости: задаётся в конструкторе и не меняется
+    public Report(IClock clock) =&gt; _clock = clock;      // конструктор с параметром — именно его выберет мини-DI
+    public override string ToString() =&gt; $"Report with {_clock.GetType().Name}";   // печатает НАСТОЯЩИЙ тип зависимости
 }
 
-public sealed class Boom { public Boom() =&gt; throw new InvalidOperationException("inside ctor"); }
+public sealed class Boom { public Boom() =&gt; throw new InvalidOperationException("inside ctor"); }   // ctor всегда падает
 
 internal sealed class Hidden                    // тип «не для нас»: не public, конструктор private
 {
-    private readonly int _secret;
-    private Hidden() =&gt; _secret = 42;
-    internal Hidden(int secret) =&gt; _secret = secret;
-    private string Secret() =&gt; $"secret={_secret}";
-    public static Hidden Create() =&gt; new(99);
+    private readonly int _secret;                       // приватное поле — его мы прочитаем рефлексией
+    private Hidden() =&gt; _secret = 42;                   // приватный ctor без параметров: Activator такой не найдёт
+    internal Hidden(int secret) =&gt; _secret = secret;    // ctor с параметром — вызывается из Create() ниже
+    private string Secret() =&gt; $"secret={_secret}";      // приватный метод — вызовем через MethodInfo.Invoke
+    public static Hidden Create() =&gt; new(99);           // единственный public-вход: создаёт объект со значением 99
 }</code></pre>
     </div>
     <p>Два входа в метаданные:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">Type t1 = typeof(Order);            // тип известен на компиляции
-var order = new Order { Id = 1 };
-Type t2 = order.GetType();          // тип берётся у объекта
+      <pre><code class="language-csharp">Type t1 = typeof(Order);            // тип известен на компиляции: объект не нужен, операнд — имя типа
+var order = new Order { Id = 1 };   // экземпляр нужен только для второго способа
+Type t2 = order.GetType();          // виртуальный метод object: возвращает НАСТОЯЩИЙ тип объекта
 
-Console.WriteLine(t1 == t2);                    // True — это один и тот же объект Type
-Console.WriteLine(t1.Name + " / " + t1.FullName); // Order / Order</code></pre>
+Console.WriteLine(t1 == t2);                        // True — на тип в рантайме существует один объект Type
+Console.WriteLine(t1.Name + " / " + t1.FullName);   // Order / Order — тип в глобальном namespace, имена совпали</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">True
 Order / Order</code></pre>
@@ -90,16 +90,16 @@ Order / Order</code></pre>
     <div class="codewrap">
       <pre><code class="language-csharp">var t = typeof(Order);          // Order объявлен в начале главы
 
-Console.WriteLine($"{t.Name} {t.IsClass} {t.IsValueType} {t.BaseType!.Name}");
-Console.WriteLine($"sealed={t.IsSealed} abstract={t.IsAbstract} public={t.IsPublic} visible={t.IsVisible}");
-Console.WriteLine($"namespace={t.Namespace ?? "&lt;global&gt;"} full={t.FullName}");
-Console.WriteLine(t.Attributes);            // флаги из метаданных
+Console.WriteLine($"{t.Name} {t.IsClass} {t.IsValueType} {t.BaseType!.Name}");   // Order True False Object: класс, не структура
+Console.WriteLine($"sealed={t.IsSealed} abstract={t.IsAbstract} public={t.IsPublic} visible={t.IsVisible}");   // модификаторы — данные
+Console.WriteLine($"namespace={t.Namespace ?? "&lt;global&gt;"} full={t.FullName}");   // Namespace == null → подставляем &lt;global&gt;
+Console.WriteLine(t.Attributes);            // сырые флаги из метаданных: Public, Sealed, BeforeFieldInit
 
-foreach (var p in t.GetProperties())
-    Console.WriteLine($"  {p.PropertyType.Name} {p.Name} set={p.CanWrite}");
+foreach (var p in t.GetProperties())            // только публичные свойства, порядок — как в метаданных
+    Console.WriteLine($"  {p.PropertyType.Name} {p.Name} set={p.CanWrite}");   // тип свойства, имя, есть ли сеттер
 
 Console.WriteLine($"полей: {t.GetFields().Length}");     // 0: Id и Total — свойства, а не поля
-Console.WriteLine(typeof(int).IsValueType + " " + typeof(int).BaseType!.Name);</code></pre>
+Console.WriteLine(typeof(int).IsValueType + " " + typeof(int).BaseType!.Name);   // True ValueType: база структуры — ValueType</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">Order True False Object
 sealed=True abstract=False public=True visible=True
@@ -143,13 +143,13 @@ True ValueType</code></pre>
     <p>Обобщённая часть — прямое продолжение главы 9, и здесь видно, зачем нужны «открытый» и «закрытый»
       тип:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">Console.WriteLine(typeof(List&lt;&gt;).IsGenericTypeDefinition);            // True — открытый
+      <pre><code class="language-csharp">Console.WriteLine(typeof(List&lt;&gt;).IsGenericTypeDefinition);            // True — открытый тип: аргументы не подставлены
 
-var args = typeof(Dictionary&lt;,&gt;).GetGenericArguments();
-Console.WriteLine(string.Join(",", args.Select(a =&gt; a.Name)));        // TKey,TValue
+var args = typeof(Dictionary&lt;,&gt;).GetGenericArguments();               // параметры открытого типа: TKey и TValue
+Console.WriteLine(string.Join(",", args.Select(a =&gt; a.Name)));        // TKey,TValue — имена ПАРАМЕТРОВ, не аргументов
 
-var closed = typeof(Dictionary&lt;,&gt;).MakeGenericType(typeof(string), typeof(int));
-Console.WriteLine(closed + " def=" + closed.IsGenericTypeDefinition);</code></pre>
+var closed = typeof(Dictionary&lt;,&gt;).MakeGenericType(typeof(string), typeof(int));   // string → TKey, int → TValue
+Console.WriteLine(closed + " def=" + closed.IsGenericTypeDefinition);  // Dictionary`2[String,Int32] def=False — тип закрыт</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">True
 TKey,TValue
@@ -160,14 +160,14 @@ System.Collections.Generic.Dictionary`2[System.String,System.Int32] def=False</c
     <p>Член типа описывается объектами <code>PropertyInfo</code>, <code>MethodInfo</code>,
       <code>ConstructorInfo</code>. У них можно спросить метаданные и попросить выполнить действие:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var order = new Order { Id = 7, Total = 99.5m };
-var prop = typeof(Order).GetProperty("Id")!;
+      <pre><code class="language-csharp">var order = new Order { Id = 7, Total = 99.5m };    // объект, над которым работаем
+var prop = typeof(Order).GetProperty("Id")!;        // PropertyInfo по имени; "!" — имя проверено тестом
 
-Console.WriteLine(prop.GetValue(order));       // 7  — читаем (обратите внимание: возвращается object)
-prop.SetValue(order, 8);                       // пишем
-Console.WriteLine(order.Id);                   // 8
+Console.WriteLine(prop.GetValue(order));       // 7 — читаем значение; возвращается object, для int это упаковка
+prop.SetValue(order, 8);                       // пишем через рефлексию — тот же сеттер свойства
+Console.WriteLine(order.Id);                   // 8 — объект действительно изменился
 
-Console.WriteLine(prop.PropertyType.Name + " CanWrite=" + prop.CanWrite);   // Int32 CanWrite=True</code></pre>
+Console.WriteLine(prop.PropertyType.Name + " CanWrite=" + prop.CanWrite);   // Int32 CanWrite=True: это int и сеттер есть</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">7
 8
@@ -187,7 +187,7 @@ Int32 CanWrite=True</code></pre>
         проверяет, поэтому рефлексию в горячем коде прячут за <code>nameof</code> и тестами.</li>
     </ul>
     <div class="codewrap">
-      <pre><code class="language-csharp">Console.WriteLine(typeof(Order).GetProperty("id") is null);   // True — регистр другой</code></pre>
+      <pre><code class="language-csharp">Console.WriteLine(typeof(Order).GetProperty("id") is null);   // True — регистр другой: "id" != "Id", поиск вернул null</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">True</code></pre>
     </div>
@@ -220,23 +220,23 @@ Int32 CanWrite=True</code></pre>
     <p>Проверим на <code>Hidden</code> из начала главы: тип <code>internal</code>, конструктор
       <code>private</code>, поле и метод тоже <code>private</code>.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var t = typeof(Hidden);
+      <pre><code class="language-csharp">var t = typeof(Hidden);                                       // тип internal: коду он не виден, метаданные — видны
 
-Console.WriteLine($"public={t.IsPublic} visible={t.IsVisible}");
+Console.WriteLine($"public={t.IsPublic} visible={t.IsVisible}");   // public=False visible=False — снаружи тип недоступен
 
-var instance = t.GetMethod("Create")!.Invoke(null, null);      // public static — по имени
-var field = t.GetField("_secret", BindingFlags.NonPublic | BindingFlags.Instance)!;
-Console.WriteLine($"{field.GetValue(instance)} private={field.IsPrivate}");
+var instance = t.GetMethod("Create")!.Invoke(null, null);     // public static — по имени; obj=null, args=null
+var field = t.GetField("_secret", BindingFlags.NonPublic | BindingFlags.Instance)!;   // приватное поле экземпляра
+Console.WriteLine($"{field.GetValue(instance)} private={field.IsPrivate}");   // 99 private=True
 
-var secret = t.GetMethod("Secret", BindingFlags.NonPublic | BindingFlags.Instance)!;
-Console.WriteLine(secret.Invoke(instance, null));
+var secret = t.GetMethod("Secret", BindingFlags.NonPublic | BindingFlags.Instance)!;   // приватный метод
+Console.WriteLine(secret.Invoke(instance, null));             // secret=99 — вызвали без public и без наследования
 
-Console.WriteLine(t.GetField("_secret") is null);              // True — по умолчанию только public
-Console.WriteLine(t.GetFields().Length);                       // 0
+Console.WriteLine(t.GetField("_secret") is null);              // True — по умолчанию ищутся только public-члены
+Console.WriteLine(t.GetFields().Length);                       // 0 — то же самое: приватных в выборке нет
 
-try { Activator.CreateInstance(t); }
-catch (Exception e) { Console.WriteLine(e.GetType().Name); }   // приватный ctor не найден
-Console.WriteLine(Activator.CreateInstance(t, nonPublic: true)!.GetType().Name);</code></pre>
+try { Activator.CreateInstance(t); }                           // просим Activator создать объект
+catch (Exception e) { Console.WriteLine(e.GetType().Name); }   // MissingMethodException — публичного ctor нет
+Console.WriteLine(Activator.CreateInstance(t, nonPublic: true)!.GetType().Name);   // Hidden — флаг разрешает приватный</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">public=False visible=False
 99 private=True
@@ -260,21 +260,21 @@ Hidden</code></pre>
     <p>Самый частый сценарий рефлексии — «у меня есть <code>Type</code>, сделай мне экземпляр». Ровно это и
       делает контейнер зависимостей: находит конструктор, подбирает аргументы по их типам, создаёт объект.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static object? Create(Type type, Func&lt;Type, object?&gt; resolve)
+      <pre><code class="language-csharp">static object? Create(Type type, Func&lt;Type, object?&gt; resolve)   // type — что создать; resolve — «дай зависимость по типу»
 {
-    var ctor = type.GetConstructors()
-                   .OrderByDescending(c =&gt; c.GetParameters().Length)
-                   .First();                                   // самый «жадный» конструктор
-    var args = ctor.GetParameters()
-                   .Select(p =&gt; resolve(p.ParameterType))       // по типу параметра ищем зависимость
-                   .ToArray();
-    return ctor.Invoke(args);
+    var ctor = type.GetConstructors()                           // публичные конструкторы типа
+                   .OrderByDescending(c =&gt; c.GetParameters().Length)   // самый длинный список параметров — первым
+                   .First();                                    // берём его: так же выбирает и настоящий DI
+    var args = ctor.GetParameters()                             // параметры выбранного конструктора
+                   .Select(p =&gt; resolve(p.ParameterType))       // по типу параметра просим зависимость
+                   .ToArray();                                  // Invoke принимает массив object?[]
+    return ctor.Invoke(args);                                   // создаём объект; ошибка ctor → TargetInvocationException
 }
 
-var report = Create(typeof(Report),
-    t =&gt; t == typeof(IClock) ? new SystemClock() : null);
+var report = Create(typeof(Report),                             // какой тип создаём
+    t =&gt; t == typeof(IClock) ? new SystemClock() : null);       // регистрация: IClock → SystemClock, остальное → null
 
-Console.WriteLine(report);      // Report with SystemClock</code></pre>
+Console.WriteLine(report);      // Report with SystemClock — подставлена реализация, а не null</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">Report with SystemClock</code></pre>
     </div>
@@ -282,17 +282,17 @@ Console.WriteLine(report);      // Report with SystemClock</code></pre>
       (<code>Singleton</code>/<code>Scoped</code>/<code>Transient</code>), проверку циклов и обработку ошибок.
       А самый простой вариант — <code>Activator.CreateInstance</code>, если конструктор без параметров:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var o = Activator.CreateInstance(typeof(Order));   // object?
-var typed = Activator.CreateInstance&lt;Order&gt;();     // Order — без приведения</code></pre>
+      <pre><code class="language-csharp">var o = Activator.CreateInstance(typeof(Order));   // object? — тип известен только в рантайме
+var typed = Activator.CreateInstance&lt;Order&gt;();     // Order — обобщённая версия: приведение не нужно</code></pre>
     </div>
     <p>Ошибки рефлексии приходят в рантайме и часто <strong>завёрнутыми</strong>: если конструктор бросил
       исключение, наружу выйдет <code>TargetInvocationException</code>, а настоящее — внутри
       <code>InnerException</code>.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">try { Activator.CreateInstance(typeof(Boom)); }
-catch (Exception e)
+      <pre><code class="language-csharp">try { Activator.CreateInstance(typeof(Boom)); }    // конструктор Boom бросает — исключение уйдёт наружу завёрнутым
+catch (Exception e)                                 // ловим то, что дошло до границы
 {
-    Console.WriteLine(e.GetType().Name + " / inner: " + e.InnerException?.GetType().Name);
+    Console.WriteLine(e.GetType().Name + " / inner: " + e.InnerException?.GetType().Name);   // TargetInvocationException / inner: InvalidOperationException
 }</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">TargetInvocationException / inner: InvalidOperationException</code></pre>
@@ -315,10 +315,10 @@ catch (Exception e)
       <code>ColumnAttribute</code> — суффикс <code>Attribute</code> компилятор добавляет сам. Чтение — обычная
       рефлексия:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">foreach (var p in typeof(Order).GetProperties())
+      <pre><code class="language-csharp">foreach (var p in typeof(Order).GetProperties())          // обходим все публичные свойства Order
 {
-    var col = p.GetCustomAttribute&lt;ColumnAttribute&gt;();
-    Console.WriteLine(p.Name + " -> " + (col is null ? "(нет атрибута)" : col.Name));
+    var col = p.GetCustomAttribute&lt;ColumnAttribute&gt;();    // атрибут этого свойства или null, если его нет
+    Console.WriteLine(p.Name + " -> " + (col is null ? "(нет атрибута)" : col.Name));   // Id -> order_id и т.д.
 }</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">Id -> order_id
@@ -344,10 +344,10 @@ Comment -> (нет атрибута)</code></pre>
     <p>Пример «читает компилятор» — <code>[Obsolete]</code>: предупреждение появляется на сборке, без всякой
       рефлексии в рантайме.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">[Obsolete("используйте NewApi")]
-public static void OldApi() { }
+      <pre><code class="language-csharp">[Obsolete("используйте NewApi")]      // текст сообщения попадёт в предупреждение
+public static void OldApi() { }       // тело пустое: важен только сам факт вызова
 
-OldApi();      // вызываем — компилятор предупреждает</code></pre>
+OldApi();      // вызываем — компилятор выдаёт CS0618, в рантайме ничего не происходит</code></pre>
       <p class="cap">Вывод компилятора</p>
       <pre><code class="language-text">warning CS0618: 'Demo.OldApi()' is obsolete: 'используйте NewApi'</code></pre>
     </div>
@@ -376,13 +376,13 @@ OldApi();      // вызываем — компилятор предупрежд
       рефлексия работает <em>один раз</em> — при первом обращении к типу, — а дальше используется кэш.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ поиск члена на каждое обращение
-for (int i = 0; i &lt; 10_000; i++)
-    total += (decimal)typeof(Order).GetProperty("Total")!.GetValue(order)!;
+for (int i = 0; i &lt; 10_000; i++)                                              // десять тысяч обращений
+    total += (decimal)typeof(Order).GetProperty("Total")!.GetValue(order)!;   // каждый раз: поиск + чтение + распаковка
 
 // ✔ один раз нашли — дальше только читаем
-var prop = typeof(Order).GetProperty("Total")!;
-for (int i = 0; i &lt; 10_000; i++)
-    total += (decimal)prop.GetValue(order)!;</code></pre>
+var prop = typeof(Order).GetProperty("Total")!;                               // PropertyInfo — один раз
+for (int i = 0; i &lt; 10_000; i++)                                             // тот же цикл
+    total += (decimal)prop.GetValue(order)!;                                  // остаётся только чтение</code></pre>
     </div>
 
 
