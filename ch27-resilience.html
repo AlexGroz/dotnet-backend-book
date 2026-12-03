@@ -55,17 +55,17 @@ var response = await _client.GetAsync("/stock/42", ct);
 
 // ✔ дедлайн на конкретный вызов: не больше 2 секунд
 using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-cts.CancelAfter(TimeSpan.FromSeconds(2));
+cts.CancelAfter(TimeSpan.FromSeconds(2));                               // дедлайн на этот вызов
 
 try
 {
-    var response = await _client.GetAsync("/stock/42", cts.Token);
+    var response = await _client.GetAsync("/stock/42", cts.Token);      // вызов с дедлайном
 }
-catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+catch (OperationCanceledException) when (!ct.IsCancellationRequested)   // отменил таймаут, а не клиент
 {
     // отменил таймаут, а не клиент → это ошибка зависимости, её можно повторить
     _logger.LogWarning("inventory: таймаут 2 с");
-    throw new TimeoutException("inventory timeout");
+    throw new TimeoutException("inventory timeout");                    // наверх — как ошибка зависимости
 }</code></pre>
     </div>
     <ul>
@@ -109,7 +109,7 @@ catch (OperationCanceledException) when (!ct.IsCancellationRequested)
     <div class="codewrap">
       <pre><code class="language-csharp">// Polly v8: политика повторов для не-HTTP зависимости
 var pipeline = new ResiliencePipelineBuilder()
-    .AddRetry(new RetryStrategyOptions
+    .AddRetry(new RetryStrategyOptions                                                         // политика повторов
     {
         MaxRetryAttempts = 3,                                   // всего 4 попытки
         BackoffType = DelayBackoffType.Exponential,             // 100 мс, 200 мс, 400 мс…
@@ -118,9 +118,9 @@ var pipeline = new ResiliencePipelineBuilder()
             .Handle&lt;TimeoutException&gt;()                         // таймаут — можно
             .Handle&lt;HttpRequestException&gt;(e =&gt; IsTransient(e))  // сеть/5xx — можно
     })
-    .Build();
+    .Build();                                                                                  // собрали пайплайн
 
-await pipeline.ExecuteAsync(async ct =&gt; await CallAsync(ct), ct);</code></pre>
+await pipeline.ExecuteAsync(async ct =&gt; await CallAsync(ct), ct);                           // вызов через пайплайн</code></pre>
     </div>
     <div class="box warn">
       <span class="t">Три способа испортить retry</span>
@@ -148,15 +148,15 @@ await pipeline.ExecuteAsync(async ct =&gt; await CallAsync(ct), ct);</code></pre
         ошибка → снова Open</td></tr>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">var breaker = new ResiliencePipelineBuilder()
-    .AddCircuitBreaker(new CircuitBreakerStrategyOptions
+      <pre><code class="language-csharp">var breaker = new ResiliencePipelineBuilder()                                    // отдельный пайплайн для breaker
+    .AddCircuitBreaker(new CircuitBreakerStrategyOptions                         // настройки размыкания цепи
     {
         FailureRatio = 0.5,                          // 50 % ошибок…
         MinimumThroughput = 20,                      // …минимум на 20 вызовах
         SamplingDuration = TimeSpan.FromSeconds(30), // в окне 30 секунд
         BreakDuration = TimeSpan.FromSeconds(10)     // разомкнут 10 секунд
     })
-    .Build();</code></pre>
+    .Build();                                                                    // готовый breaker</code></pre>
     </div>
     <p><strong>Что возвращать, когда цепь разомкнута:</strong> не «500 — всё плохо», а понятную деградацию:
       <code>503</code> с <code>Retry-After</code>, данные из кэша, упрощённый ответ. Предохранитель существует
@@ -172,23 +172,23 @@ await pipeline.ExecuteAsync(async ct =&gt; await CallAsync(ct), ct);</code></pre
       обслуживать <em>остальные</em> операции, хотя они ни в чём не виноваты. Изоляция — это лимит на каждую
       зависимость отдельно:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class PaymentClient(HttpClient http)
+      <pre><code class="language-csharp">public sealed class PaymentClient(HttpClient http)                                              // клиент платёжного шлюза
 {
     // не больше 10 одновременных вызовов к платёжному шлюзу
     private static readonly SemaphoreSlim Gate = new(initialCount: 10, maxCount: 10);
 
-    public async Task&lt;PaymentResult&gt; PayAsync(Payment p, CancellationToken ct)
+    public async Task&lt;PaymentResult&gt; PayAsync(Payment p, CancellationToken ct)            // оплата с защитой от перегрузки
     {
         if (!await Gate.WaitAsync(TimeSpan.FromSeconds(1), ct))   // не ждём бесконечно место
-            throw new TimeoutException("payment: очередь переполнена");
+            throw new TimeoutException("payment: очередь переполнена");                         // места нет — падаем быстро
 
         try
         {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);                // свой таймаут вместе с общим токеном
             cts.CancelAfter(TimeSpan.FromSeconds(2));             // и таймаут на сам вызов
-            return await http.PostAsJsonAsync("/pay", p, cts.Token) is var r
-                ? await r.Content.ReadFromJsonAsync&lt;PaymentResult&gt;(cts.Token)!
-                : throw new HttpRequestException();
+            return await http.PostAsJsonAsync("/pay", p, cts.Token) is var r                    // отправляем платёж
+                ? await r.Content.ReadFromJsonAsync&lt;PaymentResult&gt;(cts.Token)!            // читаем ответ как PaymentResult
+                : throw new HttpRequestException();                                             // не 2xx — исключение
         }
         finally
         {
@@ -221,7 +221,7 @@ await pipeline.ExecuteAsync(async ct =&gt; await CallAsync(ct), ct);</code></pre
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ новый HttpClient на каждый запрос: каждый раз новый пул сокетов
 using var client = new HttpClient();
-await client.GetAsync(url);</code></pre>
+await client.GetAsync(url);            // один запрос — новый пул сокетов</code></pre>
     </div>
     <ul>
       <li>Каждый <code>new HttpClient()</code> создаёт свой пул соединений. Сокеты после закрытия остаются в
@@ -234,12 +234,14 @@ await client.GetAsync(url);</code></pre>
         обработчики и периодически пересоздаёт их.</li>
     </ul>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services
+      <pre><code class="language-csharp">builder.Services                                                                                    // регистрация типизированного клиента
+    // настройки клиента
     .AddHttpClient&lt;PaymentClient&gt;(c =&gt;
     {
         c.BaseAddress = new Uri("https://pay.internal");
         c.Timeout = Timeout.InfiniteTimeSpan;   // таймауты задаёт resilience-пайплайн (гл. ниже)
     })
+    // свой обработчик с пулом соединений
     .ConfigurePrimaryHttpMessageHandler(() =&gt; new SocketsHttpHandler
     {
         PooledConnectionLifetime = TimeSpan.FromMinutes(5),  // перечитать DNS через 5 минут
@@ -292,7 +294,7 @@ await client.GetAsync(url);</code></pre>
 ответ или ошибка</code></pre>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services
+      <pre><code class="language-csharp">builder.Services                                                                                                                  // второй клиент — с готовым пайплайном
     .AddHttpClient&lt;InventoryClient&gt;(c =&gt;                      // типизированный клиент: внедряется как InventoryClient
     {
         c.BaseAddress = new Uri("https://inventory.internal"); // базовый адрес: пути в коде клиента — относительные

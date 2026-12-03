@@ -60,11 +60,11 @@
     <p>Первый инструмент — «приборная панель»: показывает ключевые счётчики живого процесса каждую секунду. Ставится
       как глобальный инструмент:</p>
     <div class="codewrap">
-      <pre><code class="language-bash">dotnet tool install -g dotnet-counters
+      <pre><code class="language-bash">dotnet tool install -g dotnet-counters                       # утилита для снятия счётчиков в рантайме
 
 # мониторинг процесса по PID: рантайм + ASP.NET Core
 dotnet-counters monitor --process-id 1234 \
-    --counters System.Runtime,Microsoft.AspNetCore.Hosting</code></pre>
+    --counters System.Runtime,Microsoft.AspNetCore.Hosting   # какие счётчики смотреть</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Реальный вывод на живом сервисе под нагрузкой (показаны 1-я и 5-я секунды)</p>
@@ -75,8 +75,9 @@ dotnet-counters monitor --process-id 1234 \
     </div>
     <p>Счётчики можно не только смотреть, но и сохранять — удобно, чтобы сравнить «до/после»:</p>
     <div class="codewrap">
-      <pre><code class="language-bash">dotnet-counters collect -p 1234 --counters System.Runtime \
-    --format csv -o counters.csv --duration 00:00:30</code></pre>
+      <pre><code class="language-bash"># снимаем метрики процесса в файл
+dotnet-counters collect -p 1234 --counters System.Runtime \
+    --format csv -o counters.csv --duration 00:00:30          # формат, файл и длительность</code></pre>
     </div>
     <ul>
       <li><strong><code>alloc-rate</code></strong> высокий, а heap не растёт — много короткоживущего мусора: ищите
@@ -162,7 +163,7 @@ dotnet-trace collect --process-id 1234 --profile gc-collect --duration 00:05:00 
     <p>Снимок кучи нужен, когда heap растёт, а <code>alloc-rate</code> этого не объясняет: значит кто-то держит
       ссылки. Снимают два снимка — до и после сценария — и сравнивают:</p>
     <div class="codewrap">
-      <pre><code class="language-bash">dotnet tool install -g dotnet-gcdump
+      <pre><code class="language-bash">dotnet tool install -g dotnet-gcdump                       # утилита для дампа кучи
 
 # снимок №1 — до нагрузки (пока heap маленький)
 dotnet-gcdump collect --process-id 1234 -o before.gcdump
@@ -211,24 +212,24 @@ after.gcdump        42 711 502 байта кучи     25 373 объекта</co
       статистику.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">[MemoryDiagnoser]                    // покажет ещё и аллокации
-public class ConcatBench
+public class ConcatBench                                                             // класс с двумя вариантами склейки
 {
     private readonly string[] _parts = new[] { "a", "b", "c" /* … 100 частей */ };
 
     [Benchmark(Baseline = true)]      // базовая линия, с ней сравнивают остальные
-    public string Concat()
+    public string Concat()                                                           // вариант «в лоб»
     {
-        var s = "";
-        foreach (var p in _parts) s += p;
-        return s;
+        var s = "";                                                                  // начинаем с пустой строки
+        foreach (var p in _parts) s += p;                                            // каждая итерация — новая строка
+        return s;                                                                    // результат
     }
 
-    [Benchmark]
-    public string Builder()
+    [Benchmark]                                                                      // второй замер попадёт в ту же таблицу
+    public string Builder()                                                          // вариант с буфером
     {
-        var sb = new StringBuilder();
-        foreach (var p in _parts) sb.Append(p);
-        return sb.ToString();
+        var sb = new StringBuilder();                                                // один изменяемый буфер
+        foreach (var p in _parts) sb.Append(p);                                      // дописываем без копий
+        return sb.ToString();                                                        // одна итоговая строка
     }
 }
 
@@ -260,21 +261,21 @@ BenchmarkRunner.Run&lt;ConcatBench&gt;();</code></pre>
     <p>Стандартный способ в .NET — <code>System.Diagnostics.Metrics</code>: счётчики и <strong>гистограммы</strong>.
       Гистограмма нужна потому, что из неё можно посчитать <strong>перцентили</strong>, а из среднего — нет.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">private static readonly Meter Meter = new("Orders");
+      <pre><code class="language-csharp">private static readonly Meter Meter = new("Orders");                                              // источник метрик приложения
 
-private static readonly Counter&lt;long&gt; OrdersCreated =
-    Meter.CreateCounter&lt;long&gt;("orders.created");
+private static readonly Counter&lt;long&gt; OrdersCreated =                                       // счётчик: значение только растёт
+    Meter.CreateCounter&lt;long&gt;("orders.created");                                            // имя метрики — контракт с дашбордом
 
-private static readonly Histogram&lt;double&gt; PaymentDuration =
-    Meter.CreateHistogram&lt;double&gt;("payments.duration", unit: "ms");
+private static readonly Histogram&lt;double&gt; PaymentDuration =                                 // гистограмма: смотрим распределение
+    Meter.CreateHistogram&lt;double&gt;("payments.duration", unit: "ms");                         // единица измерения — миллисекунды
 
 // в коде обработчика
 OrdersCreated.Add(1);
 
-var sw = Stopwatch.StartNew();
+var sw = Stopwatch.StartNew();                                                                    // таймер вокруг вызова
 try
 {
-    await _payments.ChargeAsync(order.Id, ct);
+    await _payments.ChargeAsync(order.Id, ct);                                                    // сама операция
 }
 finally
 {
