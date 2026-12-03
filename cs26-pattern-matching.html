@@ -494,9 +494,15 @@ Console.WriteLine(Above(-3, 10));</code></pre>
 
     <h2><code>is null</code> против <code>== null</code></h2>
     <p>Паттерн <code>null</code> не вызывает перегруженный <code>operator ==</code>: он проверяет саму ссылку.
-      Разница видна на классе, чей <code>==</code> всегда возвращает <code>true</code>:</p>
+      Разница видна на классе, чей <code>==</code> всегда возвращает <code>true</code>. Класс
+      <code>AlwaysEqual</code> объявлен в том же блоке, но <strong>ниже</strong> кода, который его
+      использует, — и это не мешает: в C# порядок объявлений в файле не важен, тип виден во всём файле
+      (top-level statements компилируются в метод неявного класса, а объявленные рядом типы — его «соседи»).
+      Поэтому <code>new AlwaysEqual()</code> выше объявления компилируется, и <code>v == null</code>
+      находит именно его <code>operator ==</code>. Такой порядок — «сначала пример, потом вспомогательный
+      тип» — в книге принят для читаемости (как <code>record Order</code> в примерах выше).</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// экземпляр, который точно не null
+      <pre><code class="language-csharp">// экземпляр, который точно не null; класс объявлен ниже — порядок объявлений в файле не важен
 var v = new AlwaysEqual();
 // вызов перегруженного ==: True, хотя объект существует
 Console.WriteLine($"v == null: {v == null}");
@@ -524,6 +530,12 @@ v is null: False
 v is not null: True
 (object?)v is null: False</code></pre>
     </div>
+    <p>Что именно происходит в этих строках. <code>v == null</code> — <em>вызов оператора</em>: у переменной
+      <code>v</code> статический тип <code>AlwaysEqual</code>, поэтому компилятор подставляет
+      <code>AlwaysEqual.operator ==(v, (AlwaysEqual?)null)</code>, а он возвращает <code>true</code> при любых
+      аргументах. <code>v is null</code> — <em>не</em> вызов, а проверка ссылки на <code>null</code>: оператор не
+      участвует вообще. Приведение в <code>(object?)v is null</code> ничего не меняет — паттерн по-прежнему смотрит
+      на ссылку, просто статический тип выражения другой (и выбрать по нему перегрузку <code>==</code> уже нельзя).</p>
     <p>Отсюда правило: в проверках на <code>null</code> пишите <code>is null</code>/<code>is not null</code>. Это
       единственный вариант, который гарантированно смотрит на ссылку, а не на чужую логику сравнения — и не падает
       на перегрузке, которая сама разыменовывает аргумент. Тем же свойством обладает <code>Equals</code>: у этого
