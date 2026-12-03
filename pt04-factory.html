@@ -47,12 +47,12 @@
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ решение о создании размазано по коду: три места — три одинаковых new
 var mail1 = new SmtpClient("smtp.example.com", 587);    // адрес и порт знает каждый вызывающий
-var mail2 = new SmtpClient("smtp.example.com", 587);
+var mail2 = new SmtpClient("smtp.example.com", 587);                                                 // второе место — те же адрес и порт
 var client = new HttpClient();                          // и ещё одно решение — «живёт один вызов»
 
 // ✔ решение принято один раз, в фабрике; потребитель видит только контракт
 INotification note = NotificationFactory.Create("email");
-using var http = _httpClientFactory.CreateClient("payments");</code></pre>
+using var http = _httpClientFactory.CreateClient("payments");                                        // клиент из фабрики, а не new</code></pre>
     </div>
     <p>Зачем прятать — четыре причины, и каждая проверяема на практике:</p>
     <ol>
@@ -78,25 +78,25 @@ using var http = _httpClientFactory.CreateClient("payments");</code></pre>
     <p>Задача: в разных местах нужно уведомление, но создаётся оно по-разному. Фабрика — это «кто-то, кто знает,
       как создать».</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public interface INotification { void Show(); }
+      <pre><code class="language-csharp">public interface INotification { void Show(); }                                                          // общий контракт для всех каналов
 
-public sealed class EmailNote : INotification { public void Show() =&gt; Console.WriteLine("email"); }
-public sealed class SmsNote   : INotification { public void Show() =&gt; Console.WriteLine("sms"); }
+public sealed class EmailNote : INotification { public void Show() =&gt; Console.WriteLine("email"); }   // первая реализация канала
+public sealed class SmsNote   : INotification { public void Show() =&gt; Console.WriteLine("sms"); }     // вторая реализация канала
 
 // Единственное место, где решается «что создать»
 public static class NotificationFactory
 {
-    public static INotification Create(string channel) =&gt; channel switch
+    public static INotification Create(string channel) =&gt; channel switch                              // единственное место выбора реализации
     {
-        "email" =&gt; new EmailNote(),
-        "sms"   =&gt; new SmsNote(),
-        _       =&gt; throw new ArgumentOutOfRangeException(nameof(channel))
+        "email" =&gt; new EmailNote(),                                                                   // канал email
+        "sms"   =&gt; new SmsNote(),                                                                     // канал sms
+        _       =&gt; throw new ArgumentOutOfRangeException(nameof(channel))                             // неизвестный канал — ошибка сразу
     };
 }
 
 // Потребитель не знает про EmailNote и SmsNote вообще
 INotification note = NotificationFactory.Create("sms");
-note.Show();</code></pre>
+note.Show();                                                                                             // потребитель просто вызывает метод</code></pre>
     </div>
     <p>Идея: <strong>создание вынесено в одно место</strong>. В реальном проекте за этим «одним местом» стоят ещё
       настройка, время жизни объекта и пулы — об этом дальше.</p>
@@ -108,7 +108,7 @@ note.Show();</code></pre>
 public async Task&lt;string&gt; GetAsync(string url, CancellationToken ct)
 {
     using var client = new HttpClient();       // новый сокет на каждый вызов
-    return await client.GetStringAsync(url, ct);
+    return await client.GetStringAsync(url, ct);                                // тело ответа строкой
 }</code></pre>
     </div>
     <p>Почему это ломается под нагрузкой:</p>
@@ -138,7 +138,7 @@ builder.Services.AddHttpClient("payments", c =&gt;
 // ── Шаг 2. Использование: клиент приходит от фабрики, а не от new ──────────
 public sealed class PaymentClient(IHttpClientFactory factory)  // 4) фабрику внедрили
 {
-    public async Task&lt;PaymentStatus&gt; GetAsync(Guid id, CancellationToken ct)
+    public async Task&lt;PaymentStatus&gt; GetAsync(Guid id, CancellationToken ct)                         // типизированный ответ
     {
         using var client = factory.CreateClient("payments");   // 5) клиент на этот вызов
 
@@ -240,10 +240,10 @@ builder.Services.AddHttpClient("payments", c =&gt;
 // шаг 3: фабрика пришла из контейнера, имя — то же самое
 public sealed class PaymentClient(IHttpClientFactory factory)
 {
-    public Task&lt;HttpResponseMessage&gt; GetAsync(Guid id, CancellationToken ct)
+    public Task&lt;HttpResponseMessage&gt; GetAsync(Guid id, CancellationToken ct)           // здесь отдаём «сырой» ответ
     {
         using var client = factory.CreateClient("payments");   // BaseAddress уже настроен
-        return client.GetAsync($"/payments/{id}", ct);
+        return client.GetAsync($"/payments/{id}", ct);                                       // BaseAddress уже настроен
     }
 }</code></pre>
     </div>
@@ -279,20 +279,20 @@ builder.Services.AddDbContextFactory&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs)
 // 2) воркер живёт всё время процесса (singleton) — поэтому получает фабрику
 public sealed class OutboxWorker(IDbContextFactory&lt;AppDbContext&gt; factory) : BackgroundService
 {
-    protected override async Task ExecuteAsync(CancellationToken ct)
+    protected override async Task ExecuteAsync(CancellationToken ct)                                  // главный цикл воркера
     {
-        while (!ct.IsCancellationRequested)
+        while (!ct.IsCancellationRequested)                                                           // пока приложение не остановили
         {
             // 3) на каждую итерацию — свежий контекст: свой ChangeTracker, свежие данные
             await using var db = await factory.CreateDbContextAsync(ct);
 
-            var batch = await db.Outbox
-                .Where(x =&gt; x.Status == "new")
-                .Take(100)
-                .ToListAsync(ct);
-            …
+            var batch = await db.Outbox                                                               // читаем пачку «новых» записей
+                .Where(x =&gt; x.Status == "new")                                                     // только необработанные
+                .Take(100)                                                                            // не больше сотни за раз
+                .ToListAsync(ct);                                                                     // запрос выполняется здесь
+            …                                                                                         // обработка пачки опущена
 
-            await db.SaveChangesAsync(ct);
+            await db.SaveChangesAsync(ct);                                                            // сохраняем одной транзакцией
             // 4) await using освободит контекст: соединение вернётся в пул
             await Task.Delay(TimeSpan.FromSeconds(1), ct);
         }
@@ -308,13 +308,13 @@ public sealed class OutboxWorker(IDbContextFactory&lt;AppDbContext&gt; factory) 
         на эквивалентном коде с метками времени: <code>Dispose</code> случился через 100 мс сна, а не в
         момент объявления.</p>
       <p>Если контекст должен жить только работу, сузьте область — скобками:</p>
-      <pre><code class="language-csharp">while (!ct.IsCancellationRequested)
+      <pre><code class="language-csharp">while (!ct.IsCancellationRequested)                                                               // тот же цикл, но с явной областью
 {
-    await using (var db = await factory.CreateDbContextAsync(ct))
+    await using (var db = await factory.CreateDbContextAsync(ct))                                 // контекст живёт только итерацию
     {
-        var batch = await db.Outbox.Where(x =&gt; x.Status == "new").Take(100).ToListAsync(ct);
-        …
-        await db.SaveChangesAsync(ct);
+        var batch = await db.Outbox.Where(x =&gt; x.Status == "new").Take(100).ToListAsync(ct);   // та же выборка в одну строку
+        …                                                                                         // обработка опущена
+        await db.SaveChangesAsync(ct);                                                            // сохранение до закрытия области
     }                                        // ← контекст освобождён здесь
     await Task.Delay(TimeSpan.FromSeconds(1), ct);   // пауза уже без контекста
 }</code></pre>
@@ -346,18 +346,18 @@ public sealed class OutboxWorker(IDbContextFactory&lt;AppDbContext&gt; factory) 
       Unit of Work, сервис с состоянием запроса) универсальный способ — создать scope вручную.
       Пример: <code>IOrdersRepository</code> зарегистрирован как Scoped.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddScoped&lt;IOrdersRepository, OrdersRepository&gt;();
+      <pre><code class="language-csharp">builder.Services.AddScoped&lt;IOrdersRepository, OrdersRepository&gt;();                           // scoped-зависимость
 
-public sealed class PollingWorker(IServiceScopeFactory scopeFactory) : BackgroundService
+public sealed class PollingWorker(IServiceScopeFactory scopeFactory) : BackgroundService           // singleton-воркер получает фабрику scope
 {
-    protected override async Task ExecuteAsync(CancellationToken ct)
+    protected override async Task ExecuteAsync(CancellationToken ct)                               // цикл воркера
     {
-        while (!ct.IsCancellationRequested)
+        while (!ct.IsCancellationRequested)                                                        // пока не остановили
         {
             using (var scope = scopeFactory.CreateScope())          // 1) граница владения
             {
                 var repo = scope.ServiceProvider                     // 2) scoped из ЭТОГО scope
-                    .GetRequiredService&lt;IOrdersRepository&gt;();
+                    .GetRequiredService&lt;IOrdersRepository&gt;();                                // scoped-зависимость из этого scope
 
                 await repo.DoWorkAsync(ct);                          // 3) работа
             }                                                        // 4) Dispose(scope) здесь
@@ -444,20 +444,20 @@ public sealed class PollingWorker(IServiceScopeFactory scopeFactory) : Backgroun
       выбирает наследник. Базовая логика при этом общая (типы <code>Report</code> и <code>IWriter</code> —
       условные, важен только контракт):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public abstract class ReportExporter
+      <pre><code class="language-csharp">public abstract class ReportExporter                                                         // фабричный метод в действии
 {
     protected abstract IWriter CreateWriter();      // ← фабричный метод: решает наследник
 
     public void Export(Report report)               // общий алгоритм для всех наследников
     {
-        using var writer = CreateWriter();
-        writer.Write(report);
+        using var writer = CreateWriter();                                                   // наследник решил, какой writer
+        writer.Write(report);                                                                // алгоритм общий для всех наследников
     }
 }
 
-public sealed class CsvExporter : ReportExporter
+public sealed class CsvExporter : ReportExporter                                             // конкретный экспортёр
 {
-    protected override IWriter CreateWriter() =&gt; new CsvWriter();
+    protected override IWriter CreateWriter() =&gt; new CsvWriter();                         // вот и всё решение наследника
 }</code></pre>
     </div>
     <p>Под капотом — <em>виртуальный вызов</em>: <code>Export</code> не знает, какой писатель появится, но
@@ -498,18 +498,18 @@ CreateDataAdapter, CreateDataSource, CreateDataSourceEnumerator, CreateParameter
 
     <h2>Ещё одна жизненная задача: выбор реализации по входным данным</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">public interface INotificationSender
+      <pre><code class="language-csharp">public interface INotificationSender                                                      // контракт отправителя
 {
-    Task SendAsync(string to, string text, CancellationToken ct);
+    Task SendAsync(string to, string text, CancellationToken ct);                         // один метод — один канал
 }
 
-public sealed class NotificationFactory(IEnumerable&lt;INotificationSender&gt; senders)
+public sealed class NotificationFactory(IEnumerable&lt;INotificationSender&gt; senders)   // фабрика получает ВСЕ реализации из DI
 {
-    public INotificationSender For(Channel channel) =&gt; channel switch
+    public INotificationSender For(Channel channel) =&gt; channel switch                  // выбор по каналу
     {
-        Channel.Email =&gt; senders.OfType&lt;EmailSender&gt;().Single(),
-        Channel.Sms   =&gt; senders.OfType&lt;SmsSender&gt;().Single(),
-        _             =&gt; throw new ArgumentOutOfRangeException(nameof(channel))
+        Channel.Email =&gt; senders.OfType&lt;EmailSender&gt;().Single(),                 // нашли нужный тип среди зарегистрированных
+        Channel.Sms   =&gt; senders.OfType&lt;SmsSender&gt;().Single(),                   // так же для sms
+        _             =&gt; throw new ArgumentOutOfRangeException(nameof(channel))        // неизвестный канал — исключение
     };
 }</code></pre>
     </div>

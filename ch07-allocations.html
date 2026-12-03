@@ -27,11 +27,11 @@
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ ArrayList упаковывает каждый int в объект → мусор
 var list = new ArrayList();
-list.Add(42);
+list.Add(42);                        // 42 упаковывается в object
 
 // ✔ generic-коллекция: int хранится как int, без упаковки
 var list2 = new List&lt;int&gt;();
-list2.Add(42);</code></pre>
+list2.Add(42);                       // здесь упаковки нет</code></pre>
     </div>
     <p>Похожая ловушка — сравнение структур через обычный <code>Equals</code>: упаковка происходит, если у
       типа нет <code>IEquatable&lt;T&gt;</code>. Поэтому значимые типы стоит делать <code>readonly struct</code>
@@ -43,12 +43,12 @@ list2.Add(42);</code></pre>
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ строка на каждой итерации
 string s = "";
-for (int i = 0; i &lt; 1000; i++) s += i + ",";
+for (int i = 0; i &lt; 1000; i++) s += i + ",";               // 1000 новых строк и 1000 копий символов
 
 // ✔ один буфер → одна итоговая строка
 var sb = new StringBuilder(4096);
-for (int i = 0; i &lt; 1000; i++) sb.Append(i).Append(',');
-string result = sb.ToString();</code></pre>
+for (int i = 0; i &lt; 1000; i++) sb.Append(i).Append(',');   // дописываем в тот же буфер
+string result = sb.ToString();                                // одна итоговая строка</code></pre>
     </div>
     <div class="box note">
       <span class="t">Почему <code>StringBuilder</code> быстрее</span>
@@ -78,20 +78,20 @@ string result = sb.ToString();</code></pre>
       <p class="cap">ArrayPool: читаем поток порциями и обрабатываем каждую порцию</p>
       <pre><code class="language-csharp">const int ChunkSize = 4096;                      // сколько байт читаем за раз
 
-static async Task&lt;int&gt; CountLinesAsync(Stream stream, CancellationToken ct)
+static async Task&lt;int&gt; CountLinesAsync(Stream stream, CancellationToken ct)                               // считаем строки, не копируя данные
 {
     var pool = ArrayPool&lt;byte&gt;.Shared;            // встроенный ОБЩИЙ пул .NET, свой создавать не нужно
     byte[] buffer = pool.Rent(ChunkSize);         // «арендовать» буфер: минимум ChunkSize байт
     try
     {
-        var total = 0;
-        int read;
-        while ((read = await stream.ReadAsync(buffer.AsMemory(0, ChunkSize), ct)) &gt; 0)
+        var total = 0;                                                                                          // накопитель строк
+        int read;                                                                                               // сколько байт пришло за раз
+        while ((read = await stream.ReadAsync(buffer.AsMemory(0, ChunkSize), ct)) &gt; 0)                       // читаем прямо в арендованный буфер
         {
             var chunk = buffer.AsMemory(0, read);  // ровно read байт: столько пришло в этот раз
             total += Process(chunk.Span);          // ← обработка одной порции (см. ниже)
         }
-        return total;
+        return total;                                                                                           // результат; буфер вернёт finally
     }
     finally
     {
@@ -103,17 +103,17 @@ static async Task&lt;int&gt; CountLinesAsync(Stream stream, CancellationToken ct
 // Здесь: считаем переводы строк. Идём по ReadOnlySpan — без копий и без новых массивов.
 static int Process(ReadOnlySpan&lt;byte&gt; chunk)
 {
-    var lines = 0;
-    foreach (var b in chunk)
-        if (b == (byte)'\n') lines++;
-    return lines;
+    var lines = 0;                                                                                              // счётчик переводов строк
+    foreach (var b in chunk)                                                                                    // идём по байтам без копий
+        if (b == (byte)'\n') lines++;                                                                           // нашли перевод строки
+    return lines;                                                                                               // строк в этой порции
 }</code></pre>
     </div>
 
     <div class="codewrap">
       <p class="cap">Вызываем на файле из 2500 строк (~46 КБ)</p>
-      <pre><code class="language-csharp">await using var file = File.OpenRead("orders.txt");
-Console.WriteLine($"строк: {await CountLinesAsync(file, CancellationToken.None)}");</code></pre>
+      <pre><code class="language-csharp">await using var file = File.OpenRead("orders.txt");                                   // файл закроется сам
+Console.WriteLine($"строк: {await CountLinesAsync(file, CancellationToken.None)}");   // строк: — столько их в файле</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">строк: 2500</code></pre>
     </div>
@@ -123,13 +123,13 @@ Console.WriteLine($"строк: {await CountLinesAsync(file, CancellationToken.N
 
     <div class="codewrap">
       <p class="cap">Сколько байт даёт Rent и что остаётся в буфере после возврата</p>
-      <pre><code class="language-csharp">var pool = ArrayPool&lt;byte&gt;.Shared;
+      <pre><code class="language-csharp">var pool = ArrayPool&lt;byte&gt;.Shared;                                                            // общий пул .NET
 
 Console.WriteLine(pool.Rent(4000).Length);        // просили 4000 — получили больше
 
-var first = pool.Rent(4096);
+var first = pool.Rent(4096);                                                                        // арендуем буфер
 "secret-token"u8.CopyTo(first);                   // положили что-то в буфер
-pool.Return(first);
+pool.Return(first);                                                                                 // возвращаем в пул
 
 var second = pool.Rent(4096);                     // тот же самый массив
 Console.WriteLine(ReferenceEquals(first, second));            // True
@@ -171,13 +171,13 @@ secret-token</code></pre>
             <pre><code class="language-csharp">// токен объявлен в параметрах метода — сюда его передаёт вызывающий
 public async Task ProcessAsync(int id, CancellationToken ct)
 {
-    int read = await stream.ReadAsync(buffer.AsMemory(0, 4096), ct);
+    int read = await stream.ReadAsync(buffer.AsMemory(0, 4096), ct);      // читаем в тот же буфер
 }
 
 // если переименовать параметр, работать будет точно так же
 public async Task ProcessAsync(int id, CancellationToken token)
 {
-    int read = await stream.ReadAsync(buffer.AsMemory(0, 4096), token);
+    int read = await stream.ReadAsync(buffer.AsMemory(0, 4096), token);   // имя параметра не важно — важен тип
 }</code></pre>
           </div>
           Зачем он нужен: если клиент отключился или истёк таймаут, операция прервётся и не будет зря занимать
@@ -196,7 +196,7 @@ public async Task ProcessAsync(int id, CancellationToken token)
       получили массив новых строк; взяли её часть — получили ещё одну новую строку. На горячем пути это мусор
       для сборщика (глава 6).</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">string line = "10,20,30";
+      <pre><code class="language-csharp">string line = "10,20,30";                                                       // строка для разбора
 
 string[] parts = line.Split(',');     // аллокация массива + три новые строки
 string sub = line.Substring(0, 2);    // ещё одна новая строка («10»)</code></pre>
@@ -207,15 +207,15 @@ string sub = line.Substring(0, 2);    // ещё одна новая строка
       а только <em>указывает</em> на их часть. Взяли подстроку через <code>Span</code> — новой строки
       <strong>не появилось</strong>.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">string line = "10,20,30";
+      <pre><code class="language-csharp">string line = "10,20,30";                                                                // то же значение, другой способ
 
 ReadOnlySpan&lt;char&gt; span  = line.AsSpan();      // окно на всю строку — без копии
 ReadOnlySpan&lt;char&gt; first = span.Slice(0, 2);   // окно на «10» — тоже без копии
 
 // пройти по данным и посчитать запятые: ни одной аллокации
 int commas = 0;
-foreach (char c in span)
-    if (c == ',') commas++;</code></pre>
+foreach (char c in span)                                                                 // обход окна без копий
+    if (c == ',') commas++;                                                              // считаем запятые</code></pre>
     </div>
 
     <h3>Почему это дешевле</h3>
@@ -254,13 +254,13 @@ foreach (char c in span)
     <div class="codewrap">
       <p class="cap">✘ Наивно: весь файл в память + строка на запись</p>
       <pre><code class="language-csharp">var data = File.ReadAllBytes(path);                       // ~3,9 МБ в LOH
-for (var i = 0; i + 20 &lt;= data.Length; i += 20)
+for (var i = 0; i + 20 &lt;= data.Length; i += 20)                                   // запись фиксированной длины 20
 {
-    var id = BitConverter.ToInt32(data, i);
-    var value = BitConverter.ToDouble(data, i + 4);
+    var id = BitConverter.ToInt32(data, i);                                          // первые 4 байта — id
+    var value = BitConverter.ToDouble(data, i + 4);                                  // следующие 8 байт — double
     var code = Encoding.ASCII.GetString(data, i + 12, 8);  // 200 000 строк в куче
-    count++;
-    sum += id + (long)value + code[0];
+    count++;                                                                         // записей стало больше
+    sum += id + (long)value + code[0];                                               // сумма для контроля
 }</code></pre>
     </div>
     <div class="codewrap">
@@ -269,30 +269,30 @@ for (var i = 0; i + 20 &lt;= data.Length; i += 20)
 static SequencePosition ParseBuffer(ReadOnlySequence&lt;byte&gt; buffer, ref int count, ref long sum)
 {
     var seq = new SequenceReader&lt;byte&gt;(buffer);          // ref struct: живёт только на стеке
-    Span&lt;byte&gt; raw  = stackalloc byte[8];
-    Span&lt;byte&gt; code = stackalloc byte[8];
+    Span&lt;byte&gt; raw  = stackalloc byte[8];                                                            // 8 байт на стеке под double
+    Span&lt;byte&gt; code = stackalloc byte[8];                                                            // 8 байт под код — без строки
 
-    while (seq.Remaining &gt;= 20)
+    while (seq.Remaining &gt;= 20)                                                                         // пока в буфере есть целая запись
     {
         seq.TryReadLittleEndian(out int id);              // 4 байта
         seq.TryCopyTo(raw);  seq.Advance(8);              // 8 байт double
-        var value = BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(raw));
+        var value = BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(raw));           // те же 8 байт читаем как long
         seq.TryCopyTo(code); seq.Advance(8);              // 8 байт кода — без строки
-        count++;
-        sum += id + (long)value + code[0];
+        count++;                                                                                           // счётчик записей
+        sum += id + (long)value + code[0];                                                                 // накапливаем контрольную сумму
     }
     return seq.Position;                                  // сколько реально разобрали
 }
 
-var reader = PipeReader.Create(File.OpenRead(path), new StreamPipeReaderOptions(bufferSize: 64 * 1024));
-while (true)
+var reader = PipeReader.Create(File.OpenRead(path), new StreamPipeReaderOptions(bufferSize: 64 * 1024));   // читаем поток порциями по 64 КБ
+while (true)                                                                                               // до конца файла
 {
-    var result = await reader.ReadAsync();
-    var consumed = ParseBuffer(result.Buffer, ref count, ref sum);
+    var result = await reader.ReadAsync();                                                                 // очередная порция байт
+    var consumed = ParseBuffer(result.Buffer, ref count, ref sum);                                         // разобрали, сколько смогли
     reader.AdvanceTo(consumed, result.Buffer.End);         // хвост (неполная запись) остаётся в буфере
-    if (result.IsCompleted) break;
+    if (result.IsCompleted) break;                                                                         // файл закончился
 }
-await reader.CompleteAsync();</code></pre>
+await reader.CompleteAsync();                                                                              // закрываем reader</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Замер (.NET 8, Release, после прогрева; аллокации — <code>GC.GetTotalAllocatedBytes</code>)</p>
@@ -342,7 +342,7 @@ int ParseBad(string s)
     {
         return int.Parse(s);      // на каждой неверной строке бросается FormatException
     }
-    catch (FormatException)
+    catch (FormatException)                                                                // не разобрали — вернём ноль
     {
         return 0;                 // а это: аллокация объекта + сборка трассировки
     }
@@ -351,7 +351,7 @@ int ParseBad(string s)
 // ✔ метод-проверка: без исключений и без мусора
 int ParseGood(string s)
 {
-    return int.TryParse(s, out var value) ? value : 0;
+    return int.TryParse(s, out var value) ? value : 0;                                     // без исключения и без мусора
 }</code></pre>
     </div>
     <div class="box note">

@@ -27,26 +27,26 @@
     <p>Проверки идут по очереди, и каждая может остановить следующие. Цепочка — это «следующий» внутри каждого
       звена.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">abstract class Check
+      <pre><code class="language-csharp">abstract class Check                                                                                                       // звено цепочки: база для правил
 {
-    private Check? _next;
+    private Check? _next;                                                                                                  // ссылка на следующее звено
     public Check Next(Check next) { _next = next; return next; }   // связали звенья
 
-    public string? Run(int amount)
+    public string? Run(int amount)                                                                                         // null — значит проверки пройдены
     {
-        var error = Validate(amount);
+        var error = Validate(amount);                                                                                      // спросили своё правило
         if (error is not null) return error;        // остановились
         return _next?.Run(amount);                  // передали дальше
     }
 
-    protected abstract string? Validate(int amount);
+    protected abstract string? Validate(int amount);                                                                       // правило конкретного звена
 }
 
-sealed class Positive : Check { protected override string? Validate(int a) =&gt; a &lt;= 0 ? "сумма ≤ 0" : null; }
-sealed class Limit    : Check { protected override string? Validate(int a) =&gt; a &gt; 1000 ? "больше лимита" : null; }
+sealed class Positive : Check { protected override string? Validate(int a) =&gt; a &lt;= 0 ? "сумма ≤ 0" : null; }         // правило: сумма должна быть больше нуля
+sealed class Limit    : Check { protected override string? Validate(int a) =&gt; a &gt; 1000 ? "больше лимита" : null; }   // правило: не больше лимита
 
-var chain = new Positive();
-chain.Next(new Limit());
+var chain = new Positive();                                                                                                // голова цепочки
+chain.Next(new Limit());                                                                                                   // прицепили второе звено
 
 Console.WriteLine(chain.Run(-5));      // «сумма ≤ 0» — дальше не пошли
 Console.WriteLine(chain.Run(5000));    // «больше лимита»
@@ -68,7 +68,8 @@ Run(100)    Positive: null (ок)      → Limit: null (ок) → _next == null 
     <h2>Проблема: один обработчик знает слишком много</h2>
     <p>Типичный «толстый» обработчик запроса собирает в себе всё сразу:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">app.MapPost("/orders", async (HttpContext ctx, CreateOrderDto dto, AppDbContext db) =&gt;
+      <pre><code class="language-csharp">// всё в одном обработчике — так писать не надо
+app.MapPost("/orders", async (HttpContext ctx, CreateOrderDto dto, AppDbContext db) =&gt;
 {
     if (!ctx.Request.Headers.TryGetValue("X-Api-Key", out var key) || !IsValid(key))
     {
@@ -101,34 +102,34 @@ Run(100)    Positive: null (ок)      → Limit: null (ок) → _next == null 
     <p>Ключевая идея: обработчик получает <strong>ссылку на следующий</strong> и сам решает, вызывать его или
       остановиться. Реализация «руками» — это интерфейс и связанный список:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public abstract class OrderCheck
+      <pre><code class="language-csharp">public abstract class OrderCheck                                                                                 // звено с асинхронной проверкой
 {
-    private OrderCheck? _next;
-    public OrderCheck SetNext(OrderCheck next) { _next = next; return next; }
+    private OrderCheck? _next;                                                                                   // следующее звено
+    public OrderCheck SetNext(OrderCheck next) { _next = next; return next; }                                    // возвращает next — удобно строить цепочку
 
-    public async Task&lt;CheckResult&gt; HandleAsync(OrderRequest request, CancellationToken ct)
+    public async Task&lt;CheckResult&gt; HandleAsync(OrderRequest request, CancellationToken ct)                 // общий алгоритм обхода
     {
-        var result = await CheckAsync(request, ct);
+        var result = await CheckAsync(request, ct);                                                              // сначала своя проверка
         if (!result.Passed) return result;                  // прервали цепочку
-        return _next is null
-            ? CheckResult.Ok()
+        return _next is null                                                                                     // цепочка кончилась...
+            ? CheckResult.Ok()                                                                                   // ...значит всё пройдено
             : await _next.HandleAsync(request, ct);         // передали дальше
     }
 
-    protected abstract Task&lt;CheckResult&gt; CheckAsync(OrderRequest request, CancellationToken ct);
+    protected abstract Task&lt;CheckResult&gt; CheckAsync(OrderRequest request, CancellationToken ct);           // одно правило на звено
 }
 
 // Звенья цепочки: каждое проверяет ровно одно
 public sealed class LimitCheck(decimal max) : OrderCheck
 {
-    protected override Task&lt;CheckResult&gt; CheckAsync(OrderRequest r, CancellationToken ct) =&gt;
-        Task.FromResult(r.Sum &lt;= max ? CheckResult.Ok() : CheckResult.Fail("Сумма превышает лимит"));
+    protected override Task&lt;CheckResult&gt; CheckAsync(OrderRequest r, CancellationToken ct) =&gt;            // правило лимита
+        Task.FromResult(r.Sum &lt;= max ? CheckResult.Ok() : CheckResult.Fail("Сумма превышает лимит"));         // Ok или Fail — без исключений
 }
 
-public sealed class FraudCheck(IFraudService fraud) : OrderCheck
+public sealed class FraudCheck(IFraudService fraud) : OrderCheck                                                 // звено, которому нужен внешний сервис
 {
-    protected override async Task&lt;CheckResult&gt; CheckAsync(OrderRequest r, CancellationToken ct) =&gt;
-        await fraud.IsSuspiciousAsync(r, ct) ? CheckResult.Fail("Подозрительная операция") : CheckResult.Ok();
+    protected override async Task&lt;CheckResult&gt; CheckAsync(OrderRequest r, CancellationToken ct) =&gt;      // проверка асинхронная
+        await fraud.IsSuspiciousAsync(r, ct) ? CheckResult.Fail("Подозрительная операция") : CheckResult.Ok();   // подозрительно — останавливаем
 }</code></pre>
     </div>
     <div class="codewrap">
@@ -170,16 +171,16 @@ var result = await limit.HandleAsync(request, ct);</code></pre>
       <code>HttpContext</code>. Каждый компонент может выполнить свою часть, вызвать следующий и <em>не</em>
       вызывать его, если решил остановить запрос.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class CorrelationIdMiddleware(RequestDelegate next)
+      <pre><code class="language-csharp">public sealed class CorrelationIdMiddleware(RequestDelegate next)                         // звено конвейера ASP.NET Core
 {
-    public async Task InvokeAsync(HttpContext context)
+    public async Task InvokeAsync(HttpContext context)                                    // вызывается на каждый запрос
     {
-        var id = context.Request.Headers.TryGetValue("X-Correlation-Id", out var value)
-            ? value.ToString()
-            : Guid.NewGuid().ToString();
+        var id = context.Request.Headers.TryGetValue("X-Correlation-Id", out var value)   // id мог прислать клиент
+            ? value.ToString()                                                            // берём присланный
+            : Guid.NewGuid().ToString();                                                  // иначе генерируем свой
 
-        context.Items["CorrelationId"] = id;
-        context.Response.Headers["X-Correlation-Id"] = id;
+        context.Items["CorrelationId"] = id;                                              // доступен дальше по конвейеру
+        context.Response.Headers["X-Correlation-Id"] = id;                                // и возвращается клиенту
 
         await next(context);            // передали следующему звену
     }
@@ -187,10 +188,10 @@ var result = await limit.HandleAsync(request, ct);</code></pre>
 
 // регистрация — цепочка строится порядком строк
 app.UseMiddleware&lt;CorrelationIdMiddleware&gt;();
-app.UseAuthentication();
-app.UseAuthorization();
-app.UseRateLimiter();
-app.MapGet("/orders/{id:int}", …);</code></pre>
+app.UseAuthentication();                                                                  // аутентификация — кто ты
+app.UseAuthorization();                                                                   // авторизация — что тебе можно
+app.UseRateLimiter();                                                                     // лимит запросов
+app.MapGet("/orders/{id:int}", …);                                                        // конечная точка — конец цепочки</code></pre>
     </div>
     <div class="box warn">
       <span class="t">Порядок — часть логики</span>

@@ -26,29 +26,29 @@
     <h2>Разминка: идея на десяти строках</h2>
     <p>Нужно добавить к готовому сервису логирование, не меняя сервис. Обёртка того же интерфейса:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public interface IGreeter { string Greet(string name); }
+      <pre><code class="language-csharp">public interface IGreeter { string Greet(string name); }                               // контракт, который видят все
 
 public sealed class Greeter : IGreeter                  // «настоящая» работа
 {
-    public string Greet(string name) =&gt; $"Привет, {name}!";
+    public string Greet(string name) =&gt; $"Привет, {name}!";                         // настоящая работа
 }
 
 public sealed class TimedGreeter : IGreeter             // обёртка: тот же интерфейс
 {
     private readonly IGreeter _inner;                   // кого оборачиваем
-    public TimedGreeter(IGreeter inner) =&gt; _inner = inner;
+    public TimedGreeter(IGreeter inner) =&gt; _inner = inner;                          // оборачиваем любой IGreeter
 
-    public string Greet(string name)
+    public string Greet(string name)                                                   // тот же метод, но с замером
     {
         var started = DateTime.UtcNow;                      // до
         var result = _inner.Greet(name);                    // делегировали работу
-        Console.WriteLine($"заняло {DateTime.UtcNow - started}");
+        Console.WriteLine($"заняло {DateTime.UtcNow - started}");                      // печатаем время работы
         return result;                                      // после
     }
 }
 
-IGreeter greeter = new TimedGreeter(new Greeter());
-Console.WriteLine(greeter.Greet("Алексей"));</code></pre>
+IGreeter greeter = new TimedGreeter(new Greeter());                                    // снаружи это просто IGreeter
+Console.WriteLine(greeter.Greet("Алексей"));                                           // Привет, Алексей!</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Что окажется на консоли</p>
@@ -79,22 +79,22 @@ CachedAndMetricsProductRepository
     <p>Декоратор реализует <strong>тот же интерфейс</strong>, что и оборачиваемый объект, и вызывает его внутри.
       Внешний код не знает, что получил обёртку.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public interface IProductRepository
+      <pre><code class="language-csharp">public interface IProductRepository                                                                        // контракт; его реализуют и БД, и декоратор
 {
-    Task&lt;Product?&gt; GetAsync(Guid id, CancellationToken ct);
-    Task SaveAsync(Product product, CancellationToken ct);
+    Task&lt;Product?&gt; GetAsync(Guid id, CancellationToken ct);                                          // чтение по id
+    Task SaveAsync(Product product, CancellationToken ct);                                                 // сохранение
 }
 
 // «Настоящая» реализация — про БД, и только про БД
 public sealed class EfProductRepository(AppDbContext db) : IProductRepository
 {
-    public Task&lt;Product?&gt; GetAsync(Guid id, CancellationToken ct) =&gt;
-        db.Products.AsNoTracking().FirstOrDefaultAsync(p =&gt; p.Id == id, ct);
+    public Task&lt;Product?&gt; GetAsync(Guid id, CancellationToken ct) =&gt;                              // без отслеживания: только чтение
+        db.Products.AsNoTracking().FirstOrDefaultAsync(p =&gt; p.Id == id, ct);                            // SQL: WHERE id = @id
 
-    public async Task SaveAsync(Product product, CancellationToken ct)
+    public async Task SaveAsync(Product product, CancellationToken ct)                                     // запись через контекст
     {
-        db.Products.Update(product);
-        await db.SaveChangesAsync(ct);
+        db.Products.Update(product);                                                                       // помечаем сущность изменённой
+        await db.SaveChangesAsync(ct);                                                                     // одна транзакция
     }
 }
 
@@ -104,19 +104,19 @@ public sealed class CachedProductRepository(
     IProductRepository inner,
     IMemoryCache cache) : IProductRepository
 {
-    public async Task&lt;Product?&gt; GetAsync(Guid id, CancellationToken ct)
+    public async Task&lt;Product?&gt; GetAsync(Guid id, CancellationToken ct)                              // декоратор: сначала кэш
     {
-        var key = $"product:{id}";
-        if (cache.TryGetValue&lt;Product&gt;(key, out var cached))
+        var key = $"product:{id}";                                                                         // ключ кэша
+        if (cache.TryGetValue&lt;Product&gt;(key, out var cached))                                         // есть в кэше — отдаём сразу
             return cached;                       // попадание в кэш
 
         var product = await inner.GetAsync(id, ct);   // промах → идём внутрь
-        if (product is not null)
-            cache.Set(key, product, TimeSpan.FromMinutes(5));
-        return product;
+        if (product is not null)                                                                           // кэшируем только найденное
+            cache.Set(key, product, TimeSpan.FromMinutes(5));                                              // на пять минут
+        return product;                                                                                    // отдаём значение
     }
 
-    public async Task SaveAsync(Product product, CancellationToken ct)
+    public async Task SaveAsync(Product product, CancellationToken ct)                                     // запись тоже проходит через декоратор
     {
         await inner.SaveAsync(product, ct);      // inner — тот, кого выбрали при регистрации (здесь EF)
         cache.Remove($"product:{product.Id}");   // и инвалидируем кэш
@@ -132,7 +132,8 @@ public sealed class CachedProductRepository(
       <p>Создавая объект, контейнер смотрит на его конструктор и для каждого параметра ищет
         <strong>зарегистрированный</strong> тип. Что подставить вместо <code>inner</code>, решает одна строка
         регистрации — она в блоке ниже:</p>
-      <pre><code class="language-csharp">sp =&gt; new CachedProductRepository(
+      <pre><code class="language-csharp">// фабрика собирает декоратор вручную
+sp =&gt; new CachedProductRepository(
     sp.GetRequiredService&lt;EfProductRepository&gt;(),   // ← первый аргумент = inner: кого оборачиваем
     sp.GetRequiredService&lt;IMemoryCache&gt;())          // ← второй аргумент = cache</code></pre>
       <p>То же с <code>AppDbContext db</code> внутри <code>EfProductRepository</code>: он приходит из
@@ -148,8 +149,8 @@ public sealed class CachedProductRepository(
     <div class="codewrap">
       <pre><code class="language-csharp">// 0) то, без чего не заработает ничего: контекст EF и сам кэш
 var cs = builder.Configuration.GetConnectionString("Default");   // строка подключения
-builder.Services.AddDbContext&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs));
-builder.Services.AddMemoryCache();
+builder.Services.AddDbContext&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs));                  // контекст EF — без него нечего оборачивать
+builder.Services.AddMemoryCache();                                                           // кэш в памяти — зависимость декоратора
 
 // 1) «настоящая» реализация: только про базу
 builder.Services.AddScoped&lt;EfProductRepository&gt;();
@@ -180,7 +181,7 @@ builder.Services.AddScoped&lt;IProductRepository&gt;(sp =&gt;
 public sealed class CachedProductRepository(
     IProductRepository inner,
     IMemoryCache cache)
-    : IProductRepository</code></pre>
+    : IProductRepository                       // оба класса реализуют один контракт</code></pre>
     </div>
     <p>Тип первого параметра — <code>IProductRepository</code>, поэтому в него можно передать только объект,
       реализующий этот интерфейс. <code>IMemoryCache</code> его не реализует, и компилятор это проверит:
@@ -237,10 +238,10 @@ error CS1503: Argument 2: cannot convert from 'EfProductRepository'
     </table>
     <div class="codewrap">
       <p class="cap">Выбор inner через ключи (.NET 8)</p>
-      <pre><code class="language-csharp">builder.Services.AddKeyedScoped&lt;IProductRepository, EfProductRepository&gt;("ef");
-builder.Services.AddKeyedScoped&lt;IProductRepository, EfProductRepository2026&gt;("ef2026");
+      <pre><code class="language-csharp">builder.Services.AddKeyedScoped&lt;IProductRepository, EfProductRepository&gt;("ef");           // «настоящий» репозиторий под ключом
+builder.Services.AddKeyedScoped&lt;IProductRepository, EfProductRepository2026&gt;("ef2026");   // внутри декоратора — тот же ключ
 
-builder.Services.AddScoped&lt;IProductRepository&gt;(sp =&gt; new CachedProductRepository(
+builder.Services.AddScoped&lt;IProductRepository&gt;(sp =&gt; new CachedProductRepository(      // наружу отдаём декоратор
     sp.GetRequiredKeyedService&lt;IProductRepository&gt;("ef2026"),   // ← выбираем явно
     sp.GetRequiredService&lt;IMemoryCache&gt;()));</code></pre>
     </div>
@@ -286,26 +287,27 @@ builder.Services.AddScoped&lt;IProductRepository&gt;(sp =&gt; new CachedProductR
     <p>Конвейер <code>HttpClient</code> — это цепочка декораторов: каждый обработчик получает следующий и может
       добавить поведение. Логирование, заголовки, ретраи — типовые декораторы.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class RequestLoggingHandler(ILogger&lt;RequestLoggingHandler&gt; logger)
-    : DelegatingHandler
+      <pre><code class="language-csharp">public sealed class RequestLoggingHandler(ILogger&lt;RequestLoggingHandler&gt; logger)   // декоратор HTTP-клиента
+    : DelegatingHandler                                                                  // базовый класс обработчиков HttpClient
 {
+    // обёртка над отправкой запроса
     protected override async Task&lt;HttpResponseMessage&gt; SendAsync(
         HttpRequestMessage request, CancellationToken ct)
     {
-        var sw = Stopwatch.StartNew();
+        var sw = Stopwatch.StartNew();                                                   // замер до запроса
         try
         {
             return await base.SendAsync(request, ct);        // внутрь цепочки
         }
         finally
         {
-            logger.LogInformation("{Method} {Uri} — {Elapsed} мс",
+            logger.LogInformation("{Method} {Uri} — {Elapsed} мс",                       // пишем метод, адрес и время
                 request.Method, request.RequestUri, sw.ElapsedMilliseconds);
         }
     }
 }
 
-builder.Services.AddHttpClient("payments")
+builder.Services.AddHttpClient("payments")                                               // цепочка декораторов клиента
     .AddHttpMessageHandler&lt;RequestLoggingHandler&gt;();        // обернули клиент</code></pre>
     </div>
 
