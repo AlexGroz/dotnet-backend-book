@@ -46,20 +46,20 @@
 
     <div class="codewrap">
       <p class="cap">Program.cs — регистрация. Делается ОДИН раз при старте приложения</p>
-      <pre><code class="language-csharp">var builder = WebApplication.CreateBuilder(args);
+      <pre><code class="language-csharp">var builder = WebApplication.CreateBuilder(args);                                                                  // хост, внутри уже есть контейнер
 
 builder.Services.AddScoped&lt;IOrderRepository, OrderRepository&gt;();  // просят интерфейс → создаём реализацию
 builder.Services.AddScoped&lt;OrderService&gt;();                        // просят сам класс → его и создаём
 
-var app = builder.Build();
-app.Run();</code></pre>
+var app = builder.Build();                                                                                         // контейнер наполнен регистрациями
+app.Run();                                                                                                         // запуск приложения</code></pre>
     </div>
 
     <div class="codewrap">
       <p class="cap">Services/OrderService.cs — сам класс живёт в своём файле</p>
       <pre><code class="language-csharp">public class OrderService(IOrderRepository repo)  // контейнер передаст сюда репозиторий
 {
-    public Task&lt;Order&gt; GetAsync(int id) =&gt; repo.GetAsync(id);
+    public Task&lt;Order&gt; GetAsync(int id) =&gt; repo.GetAsync(id);                     // зависимость пришла в конструкторе
 }</code></pre>
     </div>
 
@@ -69,7 +69,7 @@ app.Run();</code></pre>
         <code>Find</code>; здесь он асинхронный, как в реальном EF Core):</p>
       <pre><code class="language-csharp">public interface IOrderRepository                     // что видит потребитель
 {
-    Task&lt;Order?&gt; GetAsync(int id);
+    Task&lt;Order?&gt; GetAsync(int id);                                                             // что должен уметь репозиторий
 }
 
 public sealed class OrderRepository : IOrderRepository // что создаёт контейнер
@@ -87,7 +87,7 @@ public sealed class OrderRepository : IOrderRepository // что создаёт 
           вызов, как с <code>override</code>).</li>
       </ul>
       <div class="codewrap">
-        <pre><code class="language-csharp">var repo = sp.GetRequiredService&lt;IOrderRepository&gt;();
+        <pre><code class="language-csharp">var repo = sp.GetRequiredService&lt;IOrderRepository&gt;();                                 // просим интерфейс у контейнера
 Console.WriteLine(repo.GetType().Name);        // OrderRepository — настоящий тип объекта
 Console.WriteLine(repo.ConnectionString);      // ❌ такого члена в интерфейсе нет</code></pre>
         <p class="cap">Вывод</p>
@@ -152,7 +152,7 @@ extension method 'ConnectionString' accepting a first argument of type 'IOrderRe
     <div class="codewrap">
       <pre><code class="language-csharp">public class OrderService(IOrderRepository repo)   // просит ИНТЕРФЕЙС
 {
-    public Task&lt;Order&gt; GetAsync(int id) =&gt; repo.GetAsync(id);
+    public Task&lt;Order&gt; GetAsync(int id) =&gt; repo.GetAsync(id);   // сервис знает только интерфейс
 }</code></pre>
     </div>
     <p>Значит, контейнер должен знать, что отдать на запрос <code>IOrderRepository</code>. Если зарегистрировать
@@ -170,13 +170,13 @@ extension method 'ConnectionString' accepting a first argument of type 'IOrderRe
 
     <h3>Случай 1: один класс — несколько интерфейсов</h3>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class OrderService : IOrderService, IOrderValidator, IDisposable
-{ … }
+      <pre><code class="language-csharp">public sealed class OrderService : IOrderService, IOrderValidator, IDisposable                        // один класс — три контракта
+{ … }                                                                                                 // тело для примера не важно
 
 // регистрируем отдельно под каждый контракт, который будут просить
 builder.Services.AddScoped&lt;IOrderService, OrderService&gt;();
 builder.Services.AddScoped&lt;IOrderValidator, OrderService&gt;();   // ⚠ это ДВА разных экземпляра
-builder.Services.AddScoped&lt;IDisposable, OrderService&gt;();</code></pre>
+builder.Services.AddScoped&lt;IDisposable, OrderService&gt;();                                        // как IDisposable — уже третий экземпляр</code></pre>
     </div>
     <div class="box warn">
       <span class="t">Если нужен один и тот же экземпляр под двумя интерфейсами</span>
@@ -184,8 +184,8 @@ builder.Services.AddScoped&lt;IDisposable, OrderService&gt;();</code></pre>
         затем ссылаются на него из фабрик:</p>
       <div class="codewrap">
         <pre><code class="language-csharp">builder.Services.AddScoped&lt;OrderService&gt;();                     // сам класс
-builder.Services.AddScoped&lt;IOrderService&gt;(sp =&gt; sp.GetRequiredService&lt;OrderService&gt;());
-builder.Services.AddScoped&lt;IOrderValidator&gt;(sp =&gt; sp.GetRequiredService&lt;OrderService&gt;());</code></pre>
+builder.Services.AddScoped&lt;IOrderService&gt;(sp =&gt; sp.GetRequiredService&lt;OrderService&gt;());     // ссылка на ту же регистрацию класса
+builder.Services.AddScoped&lt;IOrderValidator&gt;(sp =&gt; sp.GetRequiredService&lt;OrderService&gt;());   // и для валидатора — тот же экземпляр</code></pre>
       </div>
     </div>
 
@@ -195,14 +195,14 @@ builder.Services.AddScoped&lt;IOrderValidator&gt;(sp =&gt; sp.GetRequiredService
       <pre><code class="language-csharp">// IPricingStrategy, RegularPricing и VipPricing — стратегии из книги «Паттерны», глава 3
 // а) ключи (.NET 8+): на запрос с ключом — конкретная реализация
 builder.Services.AddKeyedScoped&lt;IPricingStrategy, RegularPricing&gt;(CustomerType.Regular);
-builder.Services.AddKeyedScoped&lt;IPricingStrategy, VipPricing&gt;(CustomerType.Vip);
+builder.Services.AddKeyedScoped&lt;IPricingStrategy, VipPricing&gt;(CustomerType.Vip);                                // VIP-ключ: отдельная реализация
 
-public sealed class OrderService([FromKeyedServices(CustomerType.Vip)] IPricingStrategy pricing) { … }
+public sealed class OrderService([FromKeyedServices(CustomerType.Vip)] IPricingStrategy pricing) { … }                // просим стратегию по ключу
 // или вручную: sp.GetRequiredKeyedService&lt;IPricingStrategy&gt;(CustomerType.Vip)
 
 // б) без ключей: несколько регистраций одного интерфейса
 builder.Services.AddScoped&lt;IPricingStrategy, RegularPricing&gt;();
-builder.Services.AddScoped&lt;IPricingStrategy, VipPricing&gt;();
+builder.Services.AddScoped&lt;IPricingStrategy, VipPricing&gt;();                                                     // вторая регистрация того же интерфейса
 
 // запрос ОДНОГО даст ПОСЛЕДНЮЮ регистрацию:
 var one = sp.GetRequiredService&lt;IPricingStrategy&gt;();        // VipPricing
@@ -239,7 +239,7 @@ GetRequiredService&lt;RegularPricing&gt;() = RegularPricing
       Нужна, когда интерфейса нет или когда класс требуется именно как класс (например, чтобы обернуть его
       декоратором — книга «Паттерны», глава 5).</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddScoped&lt;EfProductRepository&gt;();
+      <pre><code class="language-csharp">builder.Services.AddScoped&lt;EfProductRepository&gt;();         // регистрируем настоящий репозиторий
 
 // просят конкретный класс
 var repo = sp.GetRequiredService&lt;EfProductRepository&gt;();</code></pre>
@@ -248,7 +248,7 @@ var repo = sp.GetRequiredService&lt;EfProductRepository&gt;();</code></pre>
     <h3>Случай 4: фабричный делегат — когда нужна логика создания</h3>
     <p>Участники примера (в жизни — отдельные файлы):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public interface IProductRepository { string Get(int id); }
+      <pre><code class="language-csharp">public interface IProductRepository { string Get(int id); }                                                      // контракт, который оборачивает декоратор
 
 public sealed class EfProductRepository : IProductRepository          // «настоящий» репозиторий
 {
@@ -258,15 +258,15 @@ public sealed class EfProductRepository : IProductRepository          // «на�
 // декоратор: добавляет кэш вокруг любого IProductRepository
 public sealed class CachedProductRepository(IProductRepository inner, IMemoryCache cache) : IProductRepository
 {
-    public string Get(int id)
+    public string Get(int id)                                                                                    // декоратор повторяет тот же метод
     {
-        var key = $"product:{id}";
-        if (cache.TryGetValue(key, out string? cached))
-            return $"cache:{cached}";
+        var key = $"product:{id}";                                                                               // ключ кэша по id
+        if (cache.TryGetValue(key, out string? cached))                                                          // есть в кэше — отвечаем сразу
+            return $"cache:{cached}";                                                                            // префикс показывает источник ответа
 
-        var value = inner.Get(id);
-        cache.Set(key, value, TimeSpan.FromMinutes(5));
-        return value;
+        var value = inner.Get(id);                                                                               // иначе спрашиваем настоящий репозиторий
+        cache.Set(key, value, TimeSpan.FromMinutes(5));                                                          // и запоминаем на пять минут
+        return value;                                                                                            // отдаём добытое значение
     }
 }</code></pre>
     </div>
@@ -311,14 +311,14 @@ to activate 'CachedProductRepository'.</code></pre>
 
     <h3>Случай 5: открытые дженерики</h3>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddScoped(typeof(IRepository&lt;&gt;), typeof(Repository&lt;&gt;));
+      <pre><code class="language-csharp">builder.Services.AddScoped(typeof(IRepository&lt;&gt;), typeof(Repository&lt;&gt;));   // одна строка — на все T
 
 // одна строка закрывает все типы: запрос IRepository&lt;Order&gt; → Repository&lt;Order&gt;</code></pre>
     </div>
 
     <h3>Случай 6: готовый экземпляр</h3>
     <div class="codewrap">
-      <pre><code class="language-csharp">var settings = new JsonOptions { WriteIndented = false };
+      <pre><code class="language-csharp">var settings = new JsonOptions { WriteIndented = false };                                          // готовый объект настроек
 builder.Services.AddSingleton(settings);        // отдаём именно этот объект, а не создаём новый</code></pre>
     </div>
 
@@ -335,32 +335,36 @@ builder.Services.TryAddSingleton&lt;IClock, SystemClock&gt;();</code></pre>
     <p>Разница видна, если посмотреть не только на «кого вернули», но и на список регистраций:</p>
     <div class="codewrap">
       <p class="cap">Приложение — <code>AppClock</code>, библиотека — <code>LibClock</code></p>
-      <pre><code class="language-csharp">static void Which(string scenario, Action&lt;IServiceCollection&gt; configure)
+      <pre><code class="language-csharp">static void Which(string scenario, Action&lt;IServiceCollection&gt; configure)                                // прогоняем сценарий регистраций
 {
-    var services = new ServiceCollection();
-    configure(services);
-    var sp = services.BuildServiceProvider();
+    var services = new ServiceCollection();                                                                   // пустой контейнер
+    configure(services);                                                                                      // применяем регистрации сценария
+    var sp = services.BuildServiceProvider();                                                                 // собираем провайдер
 
-    var all = sp.GetServices&lt;IClock&gt;().Select(x =&gt; x.GetType().Name).ToArray();
-    Console.WriteLine($"{scenario,-48} -&gt; {sp.GetRequiredService&lt;IClock&gt;().GetType().Name,-10} " +
+    var all = sp.GetServices&lt;IClock&gt;().Select(x =&gt; x.GetType().Name).ToArray();                      // все регистрации IClock
+    Console.WriteLine($"{scenario,-48} -&gt; {sp.GetRequiredService&lt;IClock&gt;().GetType().Name,-10} " +   // сценарий → кто победил и сколько регистраций
                       $"регистраций: {all.Length} ({string.Join(", ", all)})");
 }
 
+// TryAdd после Add ничего не делает
 Which("приложение Add(AppClock), потом библиотека TryAdd", s =&gt;
 {
     s.AddSingleton&lt;IClock, AppClock&gt;();
     s.TryAddSingleton&lt;IClock, LibClock&gt;();
 });
+// Add после TryAdd перекрывает
 Which("библиотека TryAdd(LibClock), потом приложение Add", s =&gt;
 {
     s.TryAddSingleton&lt;IClock, LibClock&gt;();
     s.AddSingleton&lt;IClock, AppClock&gt;();
 });
+// две регистрации, побеждает последняя
 Which("приложение Add(AppClock), потом библиотека Add", s =&gt;
 {
     s.AddSingleton&lt;IClock, AppClock&gt;();
     s.AddSingleton&lt;IClock, LibClock&gt;();
 });
+// библиотечная регистрация осталась одна
 Which("только библиотека TryAdd(LibClock)", s =&gt;
 {
     s.TryAddSingleton&lt;IClock, LibClock&gt;();
@@ -435,9 +439,9 @@ builder.Services.Replace(ServiceDescriptor.Singleton&lt;IClock, AppClock&gt;());
       </tbody>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddTransient&lt;IMapper, Mapper&gt;();
-builder.Services.AddScoped&lt;IOrderRepository, OrderRepository&gt;();
-builder.Services.AddSingleton&lt;IClock, SystemClock&gt;();
+      <pre><code class="language-csharp">builder.Services.AddTransient&lt;IMapper, Mapper&gt;();                       // новый объект на каждое обращение
+builder.Services.AddScoped&lt;IOrderRepository, OrderRepository&gt;();        // один на HTTP-запрос
+builder.Services.AddSingleton&lt;IClock, SystemClock&gt;();                   // один на всё приложение
 
 // AddDbContext по умолчанию регистрирует контекст как Scoped.
 // То есть это значение по умолчанию — отдельно указывать его не нужно.
@@ -460,7 +464,7 @@ builder.Services.AddDbContext&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs)); // �
 
 public sealed class ReportService(AppDbContext db) // Scoped попал в Singleton → captive
 {
-    public Task&lt;Report&gt; BuildAsync() =&gt; db.Reports.FirstAsync();
+    public Task&lt;Report&gt; BuildAsync() =&gt; db.Reports.FirstAsync();                            // первое обращение к базе
 }</code></pre>
     </div>
     <p><strong>Чем плохо:</strong> контекст живёт вечно (растёт память, копятся отслеживаемые сущности),
@@ -470,13 +474,13 @@ public sealed class ReportService(AppDbContext db) // Scoped попал в Singl
     <h3>Как правильно, если Singleton нужен доступ к БД</h3>
     <p>Не инжектить <code>DbContext</code>, а создавать scope <strong>на операцию</strong>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class ReportService(IServiceScopeFactory scopeFactory)
+      <pre><code class="language-csharp">public sealed class ReportService(IServiceScopeFactory scopeFactory)               // сервис-одиночка берёт фабрику scope
 {
-    public async Task&lt;Report&gt; BuildAsync(CancellationToken ct)
+    public async Task&lt;Report&gt; BuildAsync(CancellationToken ct)               // scope создаётся на время работы
     {
         using var scope = scopeFactory.CreateScope(); // свой scope
-        var db = scope.ServiceProvider.GetRequiredService&lt;AppDbContext&gt;();
-        return await db.Reports.AsNoTracking().FirstAsync(ct);
+        var db = scope.ServiceProvider.GetRequiredService&lt;AppDbContext&gt;();   // контекст из своего scope
+        return await db.Reports.AsNoTracking().FirstAsync(ct);                     // только чтение — без ChangeTracker
     }
 }</code></pre>
     </div>
@@ -484,7 +488,8 @@ public sealed class ReportService(AppDbContext db) // Scoped попал в Singl
     <ol>
       <li><strong>Валидация графа на старте</strong> — главный способ:
         <div class="codewrap">
-          <pre><code class="language-csharp">builder.Host.UseDefaultServiceProvider(o =&gt;
+          <pre><code class="language-csharp">// строгая проверка контейнера
+builder.Host.UseDefaultServiceProvider(o =&gt;
 {
     o.ValidateScopes = true;    // ловит: Singleton → Scoped
     o.ValidateOnBuild = true;   // проверяет весь граф при старте
@@ -503,10 +508,10 @@ public sealed class ReportService(AppDbContext db) // Scoped попал в Singl
     <h2>Фоновые сервисы</h2>
     <p><code>BackgroundService</code> — Singleton, поэтому scope нужно создавать на каждую итерацию:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">using (var scope = scopeFactory.CreateScope())
+      <pre><code class="language-csharp">using (var scope = scopeFactory.CreateScope())                                 // scope на одну операцию
 {
-    var db = scope.ServiceProvider.GetRequiredService&lt;AppDbContext&gt;();
-    await db.CleanupAsync(ct);
+    var db = scope.ServiceProvider.GetRequiredService&lt;AppDbContext&gt;();   // контекст внутри scope
+    await db.CleanupAsync(ct);                                                 // работа и закрытие scope
 }</code></pre>
     </div>
 

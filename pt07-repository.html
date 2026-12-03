@@ -29,7 +29,7 @@
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed record Order(int Id, decimal Total);   // просто данные
 
-public interface IOrderRepository
+public interface IOrderRepository                                                       // порт: что нужно бизнес-логике
 {
     Order? Find(int id);              // «найди по id»
     void Save(Order order);           // «сохрани»
@@ -38,17 +38,17 @@ public interface IOrderRepository
 // Реализация для тестов: словарь в памяти, никакой базы
 public sealed class InMemoryOrders : IOrderRepository
 {
-    private readonly Dictionary&lt;int, Order&gt; _items = new();
+    private readonly Dictionary&lt;int, Order&gt; _items = new();                       // данные вместо базы
 
-    public Order? Find(int id) =&gt; _items.GetValueOrDefault(id);
-    public void Save(Order order) =&gt; _items[order.Id] = order;
+    public Order? Find(int id) =&gt; _items.GetValueOrDefault(id);                      // null, если заказа нет
+    public void Save(Order order) =&gt; _items[order.Id] = order;                       // вставка или перезапись
 }
 
 // Бизнес-логика не знает ни про базу, ни про EF Core
 static decimal Total(IOrderRepository repo, int id) =&gt; repo.Find(id)?.Total ?? 0m;
 
-var repo = new InMemoryOrders();
-repo.Save(new Order(1, 500m));
+var repo = new InMemoryOrders();                                                        // в продакшене тут был бы EF-репозиторий
+repo.Save(new Order(1, 500m));                                                          // кладём заказ
 Console.WriteLine(Total(repo, 1));    // 500</code></pre>
     </div>
     <p>Ровно так же выглядит работа с базой — только внутри реализации будет SQL или EF Core. Дальше разберём,
@@ -63,15 +63,15 @@ Console.WriteLine(Total(repo, 1));    // 500</code></pre>
         одной транзакцией. В EF Core эту роль играет <code>DbContext</code>.</li>
     </ul>
     <div class="codewrap">
-      <pre><code class="language-csharp">public interface IOrderRepository
+      <pre><code class="language-csharp">public interface IOrderRepository                                                                   // рабочий порт: методы под сценарии
 {
-    Task&lt;Order?&gt; GetAsync(Guid id, CancellationToken ct);
-    Task&lt;IReadOnlyList&lt;Order&gt;&gt; GetOverdueAsync(DateTime now, CancellationToken ct);
-    void Add(Order order);
-    void Remove(Order order);
+    Task&lt;Order?&gt; GetAsync(Guid id, CancellationToken ct);                                     // чтение по id, с отменой
+    Task&lt;IReadOnlyList&lt;Order&gt;&gt; GetOverdueAsync(DateTime now, CancellationToken ct);     // «просроченные» — один конкретный вопрос
+    void Add(Order order);                                                                          // добавление новой сущности
+    void Remove(Order order);                                                                       // удаление сущности
 }
 
-public interface IUnitOfWork
+public interface IUnitOfWork                                                                        // одна транзакция на несколько изменений
 {
     Task&lt;int&gt; SaveChangesAsync(CancellationToken ct);   // одна транзакция на все изменения
 }</code></pre>
@@ -80,30 +80,31 @@ public interface IUnitOfWork
       <pre><code class="language-csharp">// Реализация на EF Core: здесь и только здесь живут запросы
 public sealed class EfOrderRepository(AppDbContext db) : IOrderRepository
 {
-    public Task&lt;Order?&gt; GetAsync(Guid id, CancellationToken ct) =&gt;
-        db.Orders.FirstOrDefaultAsync(o =&gt; o.Id == id, ct);
+    public Task&lt;Order?&gt; GetAsync(Guid id, CancellationToken ct) =&gt;                                         // запрос уходит в базу
+        db.Orders.FirstOrDefaultAsync(o =&gt; o.Id == id, ct);                                                      // SQL: WHERE id = @id и одна строка
 
-    public async Task&lt;IReadOnlyList&lt;Order&gt;&gt; GetOverdueAsync(DateTime now, CancellationToken ct) =&gt;
+    public async Task&lt;IReadOnlyList&lt;Order&gt;&gt; GetOverdueAsync(DateTime now, CancellationToken ct) =&gt;   // второй сценарий
+        // условие уходит в WHERE
         await db.Orders.Where(o =&gt; o.DueAt &lt; now &amp;&amp; o.Status != OrderStatus.Paid)
-                       .AsNoTracking()
-                       .ToListAsync(ct);
+                       .AsNoTracking()                                                                              // только чтение — без отслеживания
+                       .ToListAsync(ct);                                                                            // материализация списка
 
-    public void Add(Order order) =&gt; db.Orders.Add(order);
-    public void Remove(Order order) =&gt; db.Orders.Remove(order);
+    public void Add(Order order) =&gt; db.Orders.Add(order);                                                        // добавление — в ChangeTracker
+    public void Remove(Order order) =&gt; db.Orders.Remove(order);                                                  // удаление — тоже через контекст
 }
 
-public sealed class EfUnitOfWork(AppDbContext db) : IUnitOfWork
+public sealed class EfUnitOfWork(AppDbContext db) : IUnitOfWork                                                     // единица работы поверх того же контекста
 {
-    public Task&lt;int&gt; SaveChangesAsync(CancellationToken ct) =&gt; db.SaveChangesAsync(ct);
+    public Task&lt;int&gt; SaveChangesAsync(CancellationToken ct) =&gt; db.SaveChangesAsync(ct);                    // всё накопленное — одной транзакцией
 }</code></pre>
     </div>
     <p>Сервис теперь работает с доменом, а не с SQL:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class PayOrderHandler(IOrderRepository orders, IUnitOfWork uow)
+      <pre><code class="language-csharp">public sealed class PayOrderHandler(IOrderRepository orders, IUnitOfWork uow)           // сценарий: оплатить заказ
 {
-    public async Task HandleAsync(Guid id, CancellationToken ct)
+    public async Task HandleAsync(Guid id, CancellationToken ct)                        // оркестрация, без единого SQL
     {
-        var order = await orders.GetAsync(id, ct) ?? throw new NotFoundException(id);
+        var order = await orders.GetAsync(id, ct) ?? throw new NotFoundException(id);   // нет заказа — исключение
         order.MarkAsPaid();                 // бизнес-правило внутри сущности
         await uow.SaveChangesAsync(ct);     // одна транзакция, одна точка сохранения
     }
@@ -116,18 +117,18 @@ public sealed class EfUnitOfWork(AppDbContext db) : IUnitOfWork
         потому, что переменная <code>order</code> имеет тип <code>Order</code>, а у этого класса есть такой метод.
         В книге он раньше не показывался — вот объявление целиком:</p>
       <div class="codewrap">
-        <pre><code class="language-csharp">public enum OrderStatus { New, Paid, Cancelled }
+        <pre><code class="language-csharp">public enum OrderStatus { New, Paid, Cancelled }                                                        // состояния заказа
 
 public sealed class Order                                // сущность: данные + правило над ними
 {
-    public Guid Id { get; private set; }
-    public DateTime DueAt { get; private set; }
+    public Guid Id { get; private set; }                                                                // id меняет только сам заказ
+    public DateTime DueAt { get; private set; }                                                         // срок оплаты
     public OrderStatus Status { get; private set; }       // по умолчанию New (0)
 
     public Order(Guid id, DateTime dueAt)                 // обычный конструктор: так создаётся заказ
     {
-        Id = id;
-        DueAt = dueAt;
+        Id = id;                                                                                        // сохраняем идентификатор
+        DueAt = dueAt;                                                                                  // и срок
     }
 
     public void MarkAsPaid() =&gt; Status = OrderStatus.Paid;   // ← вот он, отсюда
@@ -167,8 +168,8 @@ RETURNING 1;</code></pre>
       <p>Связывает их <strong>контейнер</strong> при старте приложения:</p>
       <div class="codewrap">
         <pre><code class="language-csharp">builder.Services.AddScoped&lt;IOrderRepository, EfOrderRepository&gt;();  // «на интерфейс — вот эта реализация»
-builder.Services.AddScoped&lt;IUnitOfWork, EfUnitOfWork&gt;();
-builder.Services.AddScoped&lt;PayOrderHandler&gt;();</code></pre>
+builder.Services.AddScoped&lt;IUnitOfWork, EfUnitOfWork&gt;();                                                     // единица работы — тоже scoped
+builder.Services.AddScoped&lt;PayOrderHandler&gt;();                                                               // обработчик сценария</code></pre>
       </div>
       <p>Когда приходит запрос, контейнер создаёт <code>PayOrderHandler</code> и подставляет в него
         <em>настоящий</em> <code>EfOrderRepository</code>. Поэтому строка <code>await orders.GetAsync(id, ct)</code>
@@ -197,19 +198,19 @@ builder.Services.AddScoped&lt;PayOrderHandler&gt;();</code></pre>
 public interface IRepository&lt;T&gt;
 {
     IQueryable&lt;T&gt; Query();               // вызывающий может собрать любой SQL и сломать план
-    Task&lt;T?&gt; GetAsync(int id);
-    Task AddAsync(T entity);
-    Task RemoveAsync(T entity);
-    … ещё 15 методов «на всякий случай»
+    Task&lt;T?&gt; GetAsync(int id);                                                                  // чтение по id
+    Task AddAsync(T entity);                                                                          // добавление
+    Task RemoveAsync(T entity);                                                                       // удаление
+    … ещё 15 методов «на всякий случай»                                                               // и так далее — типичный раздутый репозиторий
 }</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Что может сделать вызывающий — и почему ломается план</p>
-      <pre><code class="language-csharp">var bad = repo.Query()
+      <pre><code class="language-csharp">var bad = repo.Query()                                                   // вызывающий собирает запрос сам
     .Where(o =&gt; o.CreatedAt.Year == 2026)   // ← функция по колонке
-    .OrderBy(o =&gt; o.Total)
-    .Take(20)
-    .ToList();
+    .OrderBy(o =&gt; o.Total)                                            // сортировка уйдёт в SQL
+    .Take(20)                                                            // и лимит строк
+    .ToList();                                                           // выполнение — здесь
 
 // в SQL уйдёт: date_part('year', created_at) = 2026
 // → индекс по created_at не применим → Seq Scan по всей таблице
@@ -249,9 +250,9 @@ public interface IRepository&lt;T&gt;
 
     <h2>Как это выглядит в DI</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddScoped&lt;IOrderRepository, EfOrderRepository&gt;();
-builder.Services.AddScoped&lt;IUnitOfWork, EfUnitOfWork&gt;();
-builder.Services.AddScoped&lt;PayOrderHandler&gt;();
+      <pre><code class="language-csharp">builder.Services.AddScoped&lt;IOrderRepository, EfOrderRepository&gt;();      // порт → реализация
+builder.Services.AddScoped&lt;IUnitOfWork, EfUnitOfWork&gt;();                // единица работы
+builder.Services.AddScoped&lt;PayOrderHandler&gt;();                          // сценарий целиком
 
 // ВАЖНО: DbContext тоже scoped — иначе получатся «разные транзакции» и гонки.
 builder.Services.AddDbContext&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs));</code></pre>
@@ -266,14 +267,14 @@ builder.Services.AddDbContext&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs));</cod
       <pre><code class="language-csharp">// ✘ Service Locator: зависимости скрыты, тесты и чтение кода страдают
 public sealed class OrderService(IServiceProvider sp)
 {
-    public async Task PayAsync(Guid id, CancellationToken ct)
+    public async Task PayAsync(Guid id, CancellationToken ct)                                       // тот же сценарий, но зависимости из sp
     {
         var repo = sp.GetRequiredService&lt;IOrderRepository&gt;();   // зависимость «из воздуха»
-        var uow  = sp.GetRequiredService&lt;IUnitOfWork&gt;();
+        var uow  = sp.GetRequiredService&lt;IUnitOfWork&gt;();                                      // вторая зависимость «из воздуха»
 
-        var order = await repo.GetAsync(id, ct) ?? throw new NotFoundException(id);
-        order.MarkAsPaid();
-        await uow.SaveChangesAsync(ct);
+        var order = await repo.GetAsync(id, ct) ?? throw new NotFoundException(id);                 // дальше — как в обычном сценарии
+        order.MarkAsPaid();                                                                         // бизнес-правило в сущности
+        await uow.SaveChangesAsync(ct);                                                             // одна транзакция
     }
 }</code></pre>
     </div>
@@ -288,11 +289,11 @@ public sealed class OrderService(IServiceProvider sp)
       <pre><code class="language-csharp">// ✔ Constructor injection: зависимости видны в сигнатуре
 public sealed class OrderService(IOrderRepository repo, IUnitOfWork uow)
 {
-    public async Task PayAsync(Guid id, CancellationToken ct)
+    public async Task PayAsync(Guid id, CancellationToken ct)                         // тот же сценарий через конструктор
     {
-        var order = await repo.GetAsync(id, ct) ?? throw new NotFoundException(id);
-        order.MarkAsPaid();
-        await uow.SaveChangesAsync(ct);
+        var order = await repo.GetAsync(id, ct) ?? throw new NotFoundException(id);   // зависимости видны в сигнатуре класса
+        order.MarkAsPaid();                                                           // правило внутри сущности
+        await uow.SaveChangesAsync(ct);                                               // сохраняем одной транзакцией
     }
 }
 
