@@ -47,16 +47,16 @@
       <pre><code class="language-csharp">try
 {
     var order = await repository.GetAsync(id, ct);   // опасная часть
-    return Ok(order);
+    return Ok(order);                                                          // успешный путь — тоже внутри try
 }
 catch (TimeoutException ex)          // 1) конкретный тип — первым
 {
-    _logger.LogWarning(ex, "таймаут зависимости");
-    return StatusCode(504);
+    _logger.LogWarning(ex, "таймаут зависимости");                             // 504 — вина зависимости, а не клиента
+    return StatusCode(504);                                                    // отвечаем клиенту кодом шлюза
 }
 catch (Exception ex)                  // 2) общий — последним
 {
-    _logger.LogError(ex, "непредвиденная ошибка");
+    _logger.LogError(ex, "непредвиденная ошибка");                             // всё остальное — наша ошибка
     throw;                            // 3) throw; — сохраняет исходный стек
 }
 finally
@@ -98,20 +98,20 @@ finally
     </table>
     <p>Проверим: один и тот же метод, меняется только код ответа.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static void Request(HttpStatusCode code) =&gt;
-    throw new HttpRequestException("ответ зависимости", null, code);
+      <pre><code class="language-csharp">static void Request(HttpStatusCode code) =&gt;                                               // метод, который бросает исключение с кодом
+    throw new HttpRequestException("ответ зависимости", null, code);                         // StatusCode — часть самого исключения
 
-foreach (var code in new[] { HttpStatusCode.TooManyRequests, HttpStatusCode.BadRequest })
+foreach (var code in new[] { HttpStatusCode.TooManyRequests, HttpStatusCode.BadRequest })    // два кода: 429 и 400
 {
     try
     {
-        Request(code);
+        Request(code);                                                                       // бросает HttpRequestException
     }
-    catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
+    catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)   // фильтр: только 429
     {
         Console.WriteLine($"{code}: сработал фильтр про 429");   // условие истинно
     }
-    catch (HttpRequestException)
+    catch (HttpRequestException)                                                             // сюда попадает всё, что не прошло фильтр
     {
         Console.WriteLine($"{code}: дошло до общего catch");     // фильтр не пропустил
     }
@@ -124,9 +124,9 @@ BadRequest: дошло до общего catch</code></pre>
       <pre><code class="language-csharp">// 1) различаем «отменил клиент» и «истёк наш таймаут»
 try
 {
-    return await _client.GetStringAsync(url, cts.Token);
+    return await _client.GetStringAsync(url, cts.Token);                                                               // токен свой: это таймаут, а не отмена клиента
 }
-catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+catch (OperationCanceledException) when (!ct.IsCancellationRequested)                                                  // отменил не клиент — значит, наш таймаут
 {
     // клиент НЕ отменял → это наш таймаут, ошибку можно повторить (гл. 27 .NET-раздела)
     throw new TimeoutException("зависимость не ответила");
@@ -138,13 +138,13 @@ for (var attempt = 1; ; attempt++)
 {
     try
     {
-        return await _client.GetStringAsync(url, ct);
+        return await _client.GetStringAsync(url, ct);                                                                  // вторая попытка: тот же вызов в цикле
     }
-    catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests &amp;&amp; attempt &lt; 3)
+    catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests &amp;&amp; attempt &lt; 3)   // 429 — повторяем, но не бесконечно
     {
         await Task.Delay(TimeSpan.FromSeconds(attempt), ct);   // 429: пауза и ещё одна попытка
     }
-    catch (HttpRequestException ex) when (ex.StatusCode >= HttpStatusCode.InternalServerError)
+    catch (HttpRequestException ex) when (ex.StatusCode >= HttpStatusCode.InternalServerError)                         // 5xx сразу наверх
     {
         throw;                                                 // 5xx: наверх как есть
     }
@@ -169,8 +169,8 @@ for (var attempt = 1; ; attempt++)
 
     <h2>Свои исключения: когда нужны, а когда нет</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class OrderNotFoundException(Guid orderId)
-    : Exception($"Заказ {orderId} не найден")
+      <pre><code class="language-csharp">public sealed class OrderNotFoundException(Guid orderId)                               // своё исключение: первичный конструктор
+    : Exception($"Заказ {orderId} не найден")                                          // сообщение собирается из id
 {
     public Guid OrderId { get; } = orderId;          // полезные данные — в свойство
 }
@@ -206,7 +206,7 @@ try
 {
     await sender.SendAsync(ct);              // ← здесь ошибка «всплывёт»
 }
-catch (HttpRequestException ex)
+catch (HttpRequestException ex)                                                              // ловим конкретный тип вокруг await
 {
     _logger.LogError(ex, "не отправлено");    // обработали, сервис жив
 }</code></pre>
@@ -241,14 +241,14 @@ Console.WriteLine(t.IsFaulted);     // False — задача ещё выпол�
     <div class="codewrap">
       <pre><code class="language-csharp">Task CreateAsync()                    // не async: тела-стейт-машины нет
 {
-    throw new ArgumentException("до return — задача не создана");
+    throw new ArgumentException("до return — задача не создана");          // до return задача ещё не создана
 }
 
 try
 {
     var t = CreateAsync();            // ← исключение здесь, синхронно
 }
-catch (ArgumentException ex)
+catch (ArgumentException ex)                                               // ловим синхронное исключение
 {
     // поймали вокруг вызова, а не вокруг await: await уже не будет
 }</code></pre>
@@ -341,19 +341,19 @@ exit code 134</code></pre>
 
     <h3>Несколько задач сразу: <code>WhenAll</code> и <code>WhenAny</code></h3>
     <div class="codewrap">
-      <pre><code class="language-csharp">static async Task FailAsync(string who)
+      <pre><code class="language-csharp">static async Task FailAsync(string who)                                                              // вспомогательная падающая задача
 {
-    await Task.Yield();
-    throw new HttpRequestException($"ошибка {who}");
+    await Task.Yield();                                                                              // гарантируем асинхронность
+    throw new HttpRequestException($"ошибка {who}");                                                 // падаем после первой же точки асинхронности
 }
 
-var all = Task.WhenAll(FailAsync("A"), FailAsync("B"));
+var all = Task.WhenAll(FailAsync("A"), FailAsync("B"));                                              // две задачи сразу
 
 try
 {
     await all;                        // приходит ОДНО исключение — какое именно, не гарантировано
 }
-catch (HttpRequestException ex)
+catch (HttpRequestException ex)                                                                      // приходит одно исключение из двух
 {
     // здесь одна из двух ошибок: та, что первой попала в AggregateException
 }
@@ -412,25 +412,26 @@ await -&gt; TaskCanceledException, наследник OperationCanceledException
         <td>просто помните: исключение выйдет не в момент <code>SetException</code>, а при <code>await tcs.Task</code></td></tr>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">var outer = Task.Factory.StartNew(async () =&gt;
+      <pre><code class="language-csharp">// StartNew не разворачивает вложенную задачу: вернётся Task&lt;Task&gt;
+var outer = Task.Factory.StartNew(async () =&gt;
 {
-    await Task.Yield();
-    throw new InvalidOperationException("изнутри");
+    await Task.Yield();                                                                  // точка асинхронности во внешней лямбде
+    throw new InvalidOperationException("изнутри");                                      // падает внутренняя задача
 });
 
 await outer;                                    // успешно: внешняя задача не падала
 Console.WriteLine(outer.IsFaulted);              // False
-await Task.Delay(200);
+await Task.Delay(200);                                                                   // ждём, пока внутренняя задача упадёт
 Console.WriteLine(outer.Result.IsFaulted);       // True — ошибка во ВНУТРЕННЕЙ задаче
 
 // так ошибка снова становится «видимой» вызывающему
 var unwrapped = Task.Factory.StartNew(async () =&gt;
 {
-    await Task.Yield();
-    throw new InvalidOperationException("изнутри");
-}).Unwrap();
+    await Task.Yield();                                                                  // та же точка асинхронности
+    throw new InvalidOperationException("изнутри");                                      // снова падает изнутри
+}).Unwrap();                                                                             // Unwrap делает ошибку видимой снаружи
 
-try { await unwrapped; }
+try { await unwrapped; }                                                                 // теперь исключение ловится
 catch (InvalidOperationException ex) { /* поймали */ }</code></pre>
     </div>
 

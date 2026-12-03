@@ -30,12 +30,12 @@
     <div class="codewrap">
       <pre><code class="language-csharp">static bool TryHalf(int v, out int half)      // глава 5: out
 {
-    half = v / 2;
-    return v % 2 == 0;
+    half = v / 2;                                                   // обязаны записать out до выхода
+    return v % 2 == 0;                                              // второй ответ — чётность
 }
 
 static (bool ok, int half) TryHalfTuple(int v) // глава 6: кортеж
-    =&gt; (v % 2 == 0, v / 2);</code></pre>
+    =&gt; (v % 2 == 0, v / 2);                                      // тот же метод, но результат — кортеж</code></pre>
     </div>
     <p>Вторая строка делает то же самое, но результат — <strong>одно значение</strong> из двух элементов.
       Его можно вернуть, присвоить, передать дальше, положить в <code>List</code> или в <code>Dictionary</code>
@@ -69,10 +69,10 @@ Console.WriteLine(t.Item2);      // 7</code></pre>
     <p>В объявлении можно дать элементам имена. Тогда вместо <code>Item1</code> пишут <code>ok</code>, и
       код читается как обычный объект с полями:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">(bool ok, int half) res = (true, 4);
+      <pre><code class="language-csharp">(bool ok, int half) res = (true, 4);                                // типы и имена указаны явно
 
 Console.WriteLine(res);              // печать имён не показывает
-Console.WriteLine($"{res.ok} {res.half}");
+Console.WriteLine($"{res.ok} {res.half}");                          // True 4 — обращение по именам
 Console.WriteLine(res.Item1);        // Item1 никуда не делся
 Console.WriteLine(res.GetType());    // что за тип на самом деле</code></pre>
       <p class="cap">Вывод</p>
@@ -101,7 +101,7 @@ System.ValueTuple`2[System.Boolean,System.Int32]</code></pre>
     <h2>Возврат из метода: разбираем строку по частям</h2>
     <p>Вот та строка, из-за которой обычно и возникает вопрос. Разберём её слева направо:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static (bool ok, int half) TryHalfTuple(int v) =&gt; (v % 2 == 0, v / 2);</code></pre>
+      <pre><code class="language-csharp">static (bool ok, int half) TryHalfTuple(int v) =&gt; (v % 2 == 0, v / 2);   // компактная запись тела</code></pre>
     </div>
     <table>
       <thead><tr><th>Кусок</th><th>Что это</th></tr></thead>
@@ -123,10 +123,10 @@ System.ValueTuple`2[System.Boolean,System.Int32]</code></pre>
     </table>
     <p>То же самое в полной форме — чтобы связь была очевидной:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static (bool ok, int half) TryHalfTuple(int v)
+      <pre><code class="language-csharp">static (bool ok, int half) TryHalfTuple(int v)                              // тот же метод, но телом-блоком
 {
-    bool ok = v % 2 == 0;
-    int half = v / 2;
+    bool ok = v % 2 == 0;                                                   // обычная локальная переменная
+    int half = v / 2;                                                       // вторая локальная
     return (ok, half);              // литерал кортежа из двух переменных
 }</code></pre>
     </div>
@@ -150,24 +150,24 @@ Console.WriteLine(TryHalfTuple(7).half);    // к элементу можно о
     <p>Обратная операция — <strong>деконструкция</strong>: кортеж «раскладывается» по переменным в том же
       порядке, в котором объявлены элементы.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static (bool ok, int half) TryHalfTuple(int v) =&gt; (v % 2 == 0, v / 2);
+      <pre><code class="language-csharp">static (bool ok, int half) TryHalfTuple(int v) =&gt; (v % 2 == 0, v / 2);               // сигнатура с именами элементов
 
 var (ok, half) = TryHalfTuple(8);           // две НОВЫЕ переменные
-Console.WriteLine($"{ok} {half}");
+Console.WriteLine($"{ok} {half}");                                                      // True 4 — имена из кортежа
 
 (bool o2, int h2) = TryHalfTuple(7);        // то же, но типы написаны явно
-Console.WriteLine($"{o2} {h2}");
+Console.WriteLine($"{o2} {h2}");                                                        // False 3 — явные типы ничего не изменили
 
-int a = 0, b = 0;
+int a = 0, b = 0;                                                                       // две существующие переменные
 (a, b) = (1, 2);                            // кортеж-литерал → в существующие int
-Console.WriteLine($"{a} {b}");
+Console.WriteLine($"{a} {b}");                                                          // 1 2 — присвоение в существующие
 
-bool even; int halfOf10;
+bool even; int halfOf10;                                                                // объявлены заранее
 (even, halfOf10) = TryHalfTuple(10);        // то же действие, но кортеж вернул метод
-Console.WriteLine($"{even} {halfOf10}");
+Console.WriteLine($"{even} {halfOf10}");                                                // True 5
 
 var (onlyOk, _) = TryHalfTuple(9);          // второе значение не нужно
-Console.WriteLine(onlyOk);</code></pre>
+Console.WriteLine(onlyOk);                                                              // False — второе значение выброшено дискардом</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">True 4
 False 3
@@ -184,7 +184,7 @@ False</code></pre>
       каждый должен подходить своей переменной по типу. Поэтому «в лоб» подставить сюда <code>TryHalfTuple</code>
       с объявленными выше <code>int a, b</code> нельзя:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">int a = 0, b = 0;
+      <pre><code class="language-csharp">int a = 0, b = 0;                                                                   // обе переменные int
 (a, b) = TryHalfTuple(10);   // ✘ первая переменная int, а элемент кортежа — bool</code></pre>
       <p class="cap">Что скажет компилятор (CS0029)</p>
       <pre><code class="language-text">error CS0029: Cannot implicitly convert type 'bool' to 'int'</code></pre>
@@ -213,11 +213,11 @@ False</code></pre>
       существует с C# 7.3 и сравнивает элементы через их собственный <code>==</code>. Имена в сравнении не
       участвуют, участвуют только значения и типы.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">Console.WriteLine((1, 2) == (1, 2));
+      <pre><code class="language-csharp">Console.WriteLine((1, 2) == (1, 2));                                   // True — ValueTuple сравнивает по значению
 Console.WriteLine((x: 1, y: 2) == (1, 2));      // имена не важны
 
-var m = new Dictionary&lt;(int, int), string&gt; { [(1, 2)] = "a" };
-Console.WriteLine(m[(1, 2)]);</code></pre>
+var m = new Dictionary&lt;(int, int), string&gt; { [(1, 2)] = "a" };   // кортеж как ключ словаря
+Console.WriteLine(m[(1, 2)]);                                          // a — ключ нашёлся</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">True
 True
@@ -246,11 +246,11 @@ True</code></pre>
     <p>У <code>ValueTuple</code> элементы — открытые <strong>поля</strong>. Значит, кортеж в переменной можно
       менять по частям, а <code>default</code> даёт «нулевой» кортеж:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var t = (ok: true, half: 4);
+      <pre><code class="language-csharp">var t = (ok: true, half: 4);                                          // имена как у полей
 t.ok = false;                 // поле, поэтому компилятор не против
-Console.WriteLine(t);
+Console.WriteLine(t);                                                 // (True, 4) — печать без имён
 
-(bool ok, int half) empty = default;
+(bool ok, int half) empty = default;                                  // default: false и 0
 Console.WriteLine(empty);     // все элементы по умолчанию</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">(False, 4)
@@ -263,14 +263,14 @@ Console.WriteLine(empty);     // все элементы по умолчанию
     <h2>Где кортежи уже работают</h2>
     <p>Два места, где вы встретите их постоянно:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var ages = new Dictionary&lt;string, int&gt; { ["Аня"] = 30, ["Боб"] = 25 };
+      <pre><code class="language-csharp">var ages = new Dictionary&lt;string, int&gt; { ["Аня"] = 30, ["Боб"] = 25 };   // пары ключ-значение
 
 foreach (var (name, age) in ages)          // деконструкция KeyValuePair
-    Console.WriteLine($"{name}: {age}");
+    Console.WriteLine($"{name}: {age}");                                       // Аня: 30 — печать каждой пары
 
-var picked = new[] { "Аня", "Боб" }.Select(n =&gt; (n, n.Length)).ToList();
-foreach (var (n, len) in picked)
-    Console.WriteLine($"{n}={len}");</code></pre>
+var picked = new[] { "Аня", "Боб" }.Select(n =&gt; (n, n.Length)).ToList();    // проекция в кортежи
+foreach (var (n, len) in picked)                                               // деконструкция в заголовке цикла
+    Console.WriteLine($"{n}={len}");                                           // Аня=3, Боб=3</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">Аня: 30
 Боб: 25
@@ -301,10 +301,10 @@ foreach (var (n, len) in picked)
     </table>
     <p>Первая ловушка — самая дорогая, посмотрим на неё в коде:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">(bool ok, int half) res = (true, 4);
+      <pre><code class="language-csharp">(bool ok, int half) res = (true, 4);                                                                    // кортеж для сериализации
 
-Console.WriteLine(JsonSerializer.Serialize(res));
-Console.WriteLine(JsonSerializer.Serialize(res, new JsonSerializerOptions { IncludeFields = true }));</code></pre>
+Console.WriteLine(JsonSerializer.Serialize(res));                                                       // {} — поля кортежа не сериализуются
+Console.WriteLine(JsonSerializer.Serialize(res, new JsonSerializerOptions { IncludeFields = true }));   // Item1 и Item2 — имена элементов потеряны</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">{}
 {"Item1":true,"Item2":4}</code></pre>
@@ -336,12 +336,12 @@ Console.WriteLine(JsonSerializer.Serialize(res, new JsonSerializerOptions { Incl
     </table>
     <p>Та же логика, но записью:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var r = new HalfResult(true, 4);
+      <pre><code class="language-csharp">var r = new HalfResult(true, 4);                                         // record struct вместо кортежа
 Console.WriteLine(r);                              // печать с именами
-Console.WriteLine(r.Ok);
+Console.WriteLine(r.Ok);                                                 // True — свойство с именем
 Console.WriteLine(JsonSerializer.Serialize(r));    // имена в JSON
 
-public readonly record struct HalfResult(bool Ok, int Half);</code></pre>
+public readonly record struct HalfResult(bool Ok, int Half);             // тип с именами в метаданных</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">HalfResult { Ok = True, Half = 4 }
 True

@@ -54,15 +54,15 @@ Console.WriteLine(task.Status);         // RanToCompletion</code></pre>
     <p>Самый частый случай — метод с горячим путём: ответ уже лежит в памяти. Покажем его целиком, вместе с
       кэшем, — иначе непонятно, откуда берётся «значение уже есть».</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">using System.Collections.Concurrent;
+      <pre><code class="language-csharp">using System.Collections.Concurrent;                      // ради ConcurrentDictionary ниже
 
-public sealed class NameService
+public sealed class NameService                           // сервис имён: кэш в памяти + ленивая загрузка
 {
     // кэш в памяти процесса: id → имя. Заполняется ниже, в LoadFromDbAsync, после первого
     // чтения из БД — поэтому в реальной жизни он почти всегда «горячий»
     private readonly ConcurrentDictionary&lt;int, string&gt; _cache = new();
 
-    public ValueTask&lt;string&gt; GetNameAsync(int id)
+    public ValueTask&lt;string&gt; GetNameAsync(int id)   // возвращает ValueTask: горячий путь без аллокаций
     {
         if (_cache.TryGetValue(id, out var cached))          // горячий путь: значение уже есть
             return new ValueTask&lt;string&gt;(cached);            // 0 аллокаций: struct с готовым значением
@@ -73,9 +73,9 @@ public sealed class NameService
     private async Task&lt;string&gt; LoadFromDbAsync(int id)       // долгий путь остаётся Task
     {
         await Task.Delay(50);                                // здесь был бы запрос к БД
-        var name = $"user-{id}";
+        var name = $"user-{id}";                          // здесь был бы материал из БД
         _cache[id] = name;                                   // вот здесь кэш и заполняется
-        return name;
+        return name;                                      // отдаём результат вызывающему
     }
 }</code></pre>
     </div>
@@ -89,15 +89,15 @@ public sealed class NameService
     <p>Проверить, что горячий путь действительно синхронный, можно по <code>IsCompleted</code> — до
       <code>await</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var service = new NameService();
+      <pre><code class="language-csharp">var service = new NameService();   // свежий экземпляр: кэш пуст
 
 var first = service.GetNameAsync(42);      // кэш пуст → пошли в БД
 Console.WriteLine(first.IsCompleted);      // False: работа ещё идёт
-Console.WriteLine(await first);
+Console.WriteLine(await first);    // user-42 — дождались результата
 
 var second = service.GetNameAsync(42);     // значение уже в кэше
 Console.WriteLine(second.IsCompleted);     // True: ждать нечего
-Console.WriteLine(await second);</code></pre>
+Console.WriteLine(await second);   // user-42 — то же значение, но уже без ожидания</code></pre>
       <p class="cap">Что окажется на консоли</p>
       <pre><code class="language-text">False
 user-42
@@ -148,12 +148,12 @@ user-42</code></pre>
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ классическая ошибка: значение нужно дважды — а ValueTask одноразовый
 ValueTask&lt;string&gt; vt = GetNameAsync(42);
-if (await vt is null) return;
+if (await vt is null) return;     // первое (и единственное допустимое) ожидание
 var name = await vt;                    // второе ожидание: уже сломанный объект
 
 // ✔ нужен повторный доступ — превращаем в Task (одна аллокация, зато безопасно)
 Task&lt;string&gt; task = GetNameAsync(42).AsTask();
-if (await task is null) return;
+if (await task is null) return;   // первое из двух ожиданий Task
 var name = await task;                  // Task можно ожидать сколько угодно раз</code></pre>
     </div>
     <p>Откуда строгость: производители <code>ValueTask</code> (например, <code>PipeReader</code>) отдают
@@ -212,7 +212,7 @@ var name = await task;                  // Task можно ожидать ско
       <pre><code class="language-csharp">// NameService — из примера выше
 var service = new NameService();
 for (var id = 0; id &lt; 100; id++)                      // прогрели кэш: 100 реальных ожиданий
-    await service.GetNameAsync(id);
+    await service.GetNameAsync(id);                                   // прогреваем кэш реальными вызовами
 
 // 1) точечно: горячий путь обязан быть готов сразу
 var vt = service.GetNameAsync(42);
@@ -221,20 +221,20 @@ Console.WriteLine(await vt);                          // user-42
 
 // 2) статистикой: какая доля вызовов идёт по горячему пути
 int sync = 0, total = 10_000;
-for (var i = 0; i &lt; total; i++)
+for (var i = 0; i &lt; total; i++)                                    // десять тысяч вызовов подряд
 {
     var id = i % 100 == 0 ? 1_000_000 + i : i % 100;  // каждый сотый id — новый, мимо кэша
-    var call = service.GetNameAsync(id);
-    if (call.IsCompleted) sync++;
-    await call;
+    var call = service.GetNameAsync(id);                              // запомнили, чтобы спросить IsCompleted
+    if (call.IsCompleted) sync++;                                     // горячий путь отработал синхронно
+    await call;                                                       // холодный путь ждём по-настоящему
 }
-Console.WriteLine($"{sync * 100 / total}% завершились синхронно");
+Console.WriteLine($"{sync * 100 / total}% завершились синхронно");    // ~99%: только каждый сотый шёл в БД
 
 // 3) деньгами: во что обходится горячий путь
 long before = GC.GetAllocatedBytesForCurrentThread();
-for (var i = 0; i &lt; 1_000_000; i++)
+for (var i = 0; i &lt; 1_000_000; i++)                                // миллион вызовов горячего пути
     _ = service.GetNameAsync(0);                      // значение уже в кэше
-Console.WriteLine(GC.GetAllocatedBytesForCurrentThread() - before);</code></pre>
+Console.WriteLine(GC.GetAllocatedBytesForCurrentThread() - before);   // 0 — ValueTask на готовом значении не аллоцирует</code></pre>
       <p class="cap">Что окажется на консоли</p>
       <pre><code class="language-text">True
 user-42
@@ -251,11 +251,11 @@ user-42
       «приостановиться» и потом продолжить с того же места.</p>
     <div class="codewrap">
       <p class="cap">Исходный код</p>
-      <pre><code class="language-csharp">public async Task&lt;int&gt; SumAsync(int a, int b)
+      <pre><code class="language-csharp">public async Task&lt;int&gt; SumAsync(int a, int b)   // как это выглядит в исходнике — для сравнения
 {
-    var x = await GetAAsync(a);
-    var y = await GetBAsync(b);
-    return x + y;
+    var x = await GetAAsync(a);                       // первый await
+    var y = await GetBAsync(b);                       // второй await
+    return x + y;                                     // результат уходит в задачу
 }</code></pre>
     </div>
     <div class="codewrap">
@@ -263,16 +263,16 @@ user-42
       <pre><code class="language-csharp">public Task&lt;int&gt; SumAsync(int a, int b)          // метод-обёртка: создаёт машину и запускает
 {
     var sm = new SumAsyncStateMachine();          // структура; в Debug-сборке — класс (для отладчика)
-    sm._this = this;
+    sm._this = this;                                                       // ссылка на экземпляр: метод не static
     sm.a = a;                                     // параметры → поля структуры
-    sm.b = b;
-    sm._builder = AsyncTaskMethodBuilder&lt;int&gt;.Create();
+    sm.b = b;                                                              // второй параметр — тоже поле
+    sm._builder = AsyncTaskMethodBuilder&lt;int&gt;.Create();              // builder создан до старта
     sm._state = -1;                               // «ещё не начинали»
     sm._builder.Start(ref sm);                    // синхронно вызывает MoveNext()
     return sm._builder.Task;                      // наружу — обещание результата
 }
 
-struct SumAsyncStateMachine : IAsyncStateMachine
+struct SumAsyncStateMachine : IAsyncStateMachine                           // во что компилятор превращает метод выше
 {
     public int _state;                            // на каком await мы остановились
     public AsyncTaskMethodBuilder&lt;int&gt; _builder;  // «обещание» + способы завершить его
@@ -283,36 +283,36 @@ struct SumAsyncStateMachine : IAsyncStateMachine
     {
         try
         {
-            switch (_state)
+            switch (_state)                                                // куда прыгнуть при продолжении
             {
                 case 0: goto AfterFirst;          // продолжили после первого await
                 case 1: goto AfterSecond;         // после второго
             }
 
-            _awaiter = GetAAsync(a).GetAwaiter();
+            _awaiter = GetAAsync(a).GetAwaiter();                          // первый await: взяли ожидатель
 
             if (!_awaiter.IsCompleted)            // задача ещё не готова
             {
                 _state = 0;                       // запомнили точку возврата
-                _builder.AwaitUnsafeOnCompleted(ref _awaiter, ref this);
+                _builder.AwaitUnsafeOnCompleted(ref _awaiter, ref this);   // подписались на продолжение
                 return;                           // ВЫХОД из метода: поток свободен
             }
-        AfterFirst:
+        AfterFirst:                                                        // метка продолжения после первого await
             x = _awaiter.GetResult();             // результат или исключение
 
-            _awaiter = GetBAsync(b).GetAwaiter();
-            if (!_awaiter.IsCompleted)
+            _awaiter = GetBAsync(b).GetAwaiter();                          // второй await
+            if (!_awaiter.IsCompleted)                                     // если и вторая задача не готова...
             {
-                _state = 1;
-                _builder.AwaitUnsafeOnCompleted(ref _awaiter, ref this);
-                return;
+                _state = 1;                                                // ...запоминаем новую точку возврата
+                _builder.AwaitUnsafeOnCompleted(ref _awaiter, ref this);   // и тоже подписываемся на продолжение
+                return;                                                    // поток освобождается до готовности задачи
             }
-        AfterSecond:
-            y = _awaiter.GetResult();
+        AfterSecond:                                                       // метка продолжения после второго await
+            y = _awaiter.GetResult();                                      // забрали второй результат
 
             _builder.SetResult(x + y);            // задача завершена успешно
         }
-        catch (Exception ex)
+        catch (Exception ex)                                               // любое исключение метода — сюда
         {
             _builder.SetException(ex);            // ошибка тоже «внутри» задачи
         }
@@ -359,8 +359,8 @@ struct SumAsyncStateMachine : IAsyncStateMachine
       <pre><code class="language-csharp">// библиотечный метод: после каждого await — ConfigureAwait(false)
 public async Task&lt;string&gt; GetAsync(string url, CancellationToken ct)
 {
-    var response = await _client.GetAsync(url, ct).ConfigureAwait(false);
-    return await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+    var response = await _client.GetAsync(url, ct).ConfigureAwait(false);        // без возврата в исходный контекст
+    return await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);   // библиотеке контекст не нужен ни разу
 }</code></pre>
     </div>
 

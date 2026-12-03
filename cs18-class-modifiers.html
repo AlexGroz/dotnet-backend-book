@@ -43,8 +43,8 @@
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed class UserDto            // от UserDto нельзя наследоваться
 {
-    public int Id { get; init; }
-    public string Name { get; init; } = "";
+    public int Id { get; init; }                                            // идентификатор: задаётся при создании
+    public string Name { get; init; } = "";                                 // значение по умолчанию — пустая строка
 }
 
 // class AdminDto : UserDto { }        // ошибка компиляции</code></pre>
@@ -59,12 +59,12 @@
       <li><strong>Безопасность.</strong> Чужой код не сможет подменить поведение наследником.</li>
     </ul>
     <div class="codewrap">
-      <pre><code class="language-csharp">public class Repository
+      <pre><code class="language-csharp">public class Repository                                                                // обычный класс: наследовать можно
 {
-    public virtual void Save() { … }
+    public virtual void Save() { … }                                                   // virtual — переопределение разрешено
 }
 
-public sealed class OrderRepository : Repository
+public sealed class OrderRepository : Repository                                       // sealed: наследников у него уже не будет
 {
     public sealed override void Save() { … }   // «дальше уже нельзя переопределять»
 }</code></pre>
@@ -77,15 +77,15 @@ public sealed class OrderRepository : Repository
       <p><code>sealed override</code> нужен, когда класс <strong>не</strong> запечатан, а конкретный метод
         дальше переопределять нельзя:</p>
       <div class="codewrap">
-        <pre><code class="language-csharp">public class Repository        { public virtual void Save() { } }
+        <pre><code class="language-csharp">public class Repository        { public virtual void Save() { } }     // база для цепочки наследников
 
-public class AuditRepository : Repository
+public class AuditRepository : Repository                             // первый наследник
 {
     // переопределили и ЗАПЕЧАТАЛИ: наследники AuditRepository уже не смогут менять Save
     public sealed override void Save() { /* аудит + сохранение */ }
 }
 
-public class SpecialAudit : AuditRepository
+public class SpecialAudit : AuditRepository                           // второй наследник — хочет переопределить Save
 {
     // public override void Save() { }   // ✘ ошибка CS0239: Save запечатан в AuditRepository
 }</code></pre>
@@ -106,20 +106,20 @@ public class SpecialAudit : AuditRepository
       </tbody>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">public abstract class NotificationSender
+      <pre><code class="language-csharp">public abstract class NotificationSender                                                                          // abstract: экземпляр создать нельзя
 {
     protected NotificationSender(ILogger logger) =&gt; Logger = logger;   // общее состояние
-    protected ILogger Logger { get; }
+    protected ILogger Logger { get; }                                                                             // общий логгер для наследников
 
     public abstract Task SendAsync(string to, string text, CancellationToken ct);   // обязано быть реализовано
 
     protected void Log(string message) =&gt; Logger.LogInformation(message);            // готовая логика
 }
 
-public sealed class EmailSender : NotificationSender
+public sealed class EmailSender : NotificationSender                                                              // единственная реализация в примере
 {
-    public EmailSender(ILogger logger) : base(logger) { }
-    public override Task SendAsync(string to, string text, CancellationToken ct) { … }
+    public EmailSender(ILogger logger) : base(logger) { }                                                         // пробрасываем логгер в базовый класс
+    public override Task SendAsync(string to, string text, CancellationToken ct) { … }                            // обязательная реализация абстрактного метода
 }</code></pre>
     </div>
     <p>В прикладном коде правило простое: <strong>интерфейс — когда нужен контракт и подмена</strong>
@@ -142,9 +142,9 @@ public sealed class EmailSender : NotificationSender
 
     <h2><code>static</code>: класс без экземпляров</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">public static class OrderMapper
+      <pre><code class="language-csharp">public static class OrderMapper                                                                     // static class: только статические члены
 {
-    public static OrderDto ToDto(Order order) =&gt; new() { Id = order.Id, Total = order.Total };
+    public static OrderDto ToDto(Order order) =&gt; new() { Id = order.Id, Total = order.Total };   // вызов без экземпляра
 }
 // вызов: OrderMapper.ToDto(order); — экземпляр не нужен</code></pre>
     </div>
@@ -166,13 +166,13 @@ public sealed class EmailSender : NotificationSender
       <pre><code class="language-csharp">// OrderService.cs — пишет человек
 public partial class OrderService
 {
-    public Task CreateAsync(Order order, CancellationToken ct) { … }
+    public Task CreateAsync(Order order, CancellationToken ct) { … }   // часть класса в этом файле
 }
 
 // OrderService.Generated.cs — генерируется инструментом
 public partial class OrderService
 {
-    public Task CancelAsync(Guid id, CancellationToken ct) { … }
+    public Task CancelAsync(Guid id, CancellationToken ct) { … }       // вторая часть — в другом файле
 }</code></pre>
     </div>
     <p>Нужен, когда часть кода создаётся автоматически (source generators, дизайнеры, EF Core-миграции) или когда
@@ -185,19 +185,19 @@ public partial class OrderService
       равенства, <code>IEquatable</code>, <code>with</code>, <code>init</code> и <code>required</code> — в главе 3.
       Сравните с обычным классом:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class OrderClass
+      <pre><code class="language-csharp">public sealed class OrderClass                                                                       // обычный класс для сравнения
 {
-    public Guid Id { get; init; }
-    public decimal Total { get; init; }
+    public Guid Id { get; init; }                                                                    // поле-свойство
+    public decimal Total { get; init; }                                                              // второе поле-свойство
 }
 
-public sealed record OrderRecord(Guid Id, decimal Total);
+public sealed record OrderRecord(Guid Id, decimal Total);                                            // те же данные, но record
 
-var c1 = new OrderClass  { Id = id, Total = 100m };
-var c2 = new OrderClass  { Id = id, Total = 100m };
+var c1 = new OrderClass  { Id = id, Total = 100m };                                                  // первый экземпляр класса
+var c2 = new OrderClass  { Id = id, Total = 100m };                                                  // такой же второй
 
-var r1 = new OrderRecord(id, 100m);
-var r2 = new OrderRecord(id, 100m);
+var r1 = new OrderRecord(id, 100m);                                                                  // первый record
+var r2 = new OrderRecord(id, 100m);                                                                  // такой же второй record
 
 Console.WriteLine(c1 == c2);                              // False — разные объекты
 Console.WriteLine(r1 == r2);                              // True  — одинаковые данные
@@ -210,8 +210,8 @@ Console.WriteLine(r1);                                    // OrderRecord { Id = 
     <div class="codewrap">
       <pre><code class="language-csharp">public record OrderCreated(Guid Id, decimal Total);      // позиционный record
 
-var a = new OrderCreated(id, 100m);
-var b = new OrderCreated(id, 100m);
+var a = new OrderCreated(id, 100m);                                                  // первый экземпляр
+var b = new OrderCreated(id, 100m);                                                  // второй с теми же данными
 
 Console.WriteLine(a == b);              // True: сравниваются значения полей
 Console.WriteLine(a);                   // OrderCreated { Id = …, Total = 100 }
@@ -244,13 +244,13 @@ var c = a with { Total = 200m };        // копия с изменением �
         <pre><code class="language-csharp">public sealed record UserDto                     // ссылочный DTO
 {
     public required int Id { get; init; }        // обязательно указать
-    public required string Name { get; init; }
+    public required string Name { get; init; }                                                       // required: пропустить нельзя
 }
 
 public readonly record struct MoneyDto           // значимый DTO: копируется, а не ссылается
 {
-    public required decimal Amount { get; init; }
-    public required string Currency { get; init; }
+    public required decimal Amount { get; init; }                                                    // обязательная сумма
+    public required string Currency { get; init; }                                                   // обязательная валюта
 }
 
 var dto = new UserDto { Id = 1, Name = "Аня" };                      // ✔
@@ -274,13 +274,13 @@ var bigger = money with { Amount = 200m };                           // копи
       </tbody>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">public class Base
+      <pre><code class="language-csharp">public class Base                                                                                      // базовый класс
 {
     public virtual void Run() { … }      // можно переопределить
     public void Fixed() { … }            // переопределить нельзя
 }
 
-public class Derived : Base
+public class Derived : Base                                                                            // наследник переопределяет Run и скрывает Fixed
 {
     public override void Run() { … }     // переопределение — вызывается через базовую ссылку
     public new void Fixed() { … }        // СКРЫТИЕ: вызывается только через Derived — обычно ошибка
@@ -308,7 +308,7 @@ public class Derived : Base
 b.Run();                     // Derived.Run  ← сработал override (полиморфизм)
 b.Fixed();                   // Base.Fixed   ← метод не виртуальный: выбор по типу ПЕРЕМЕННОЙ
 
-Derived d = new Derived();
+Derived d = new Derived();                                                                      // переменная производного типа
 d.Fixed();                   // Derived.Fixed ← сработало «скрытие» (new)</code></pre>
     </div>
     <p>Зачем этот пример на собеседовании: он проверяет, понимаете ли вы разницу между
