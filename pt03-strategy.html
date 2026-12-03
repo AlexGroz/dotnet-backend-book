@@ -29,17 +29,17 @@
     <div class="codewrap">
       <pre><code class="language-csharp">public interface IDeliveryCost          // контракт: «умею посчитать стоимость»
 {
-    decimal Calculate(decimal weight);
+    decimal Calculate(decimal weight);                                                           // единственный метод стратегии
 }
 
 public sealed class PickupCost : IDeliveryCost       // самовывоз — бесплатно
 {
-    public decimal Calculate(decimal weight) =&gt; 0m;
+    public decimal Calculate(decimal weight) =&gt; 0m;                                           // самовывоз бесплатный
 }
 
 public sealed class CourierCost : IDeliveryCost      // курьер — 300 ₽ + 50 ₽ за кг
 {
-    public decimal Calculate(decimal weight) =&gt; 300m + 50m * weight;
+    public decimal Calculate(decimal weight) =&gt; 300m + 50m * weight;                          // курьер: база плюс за килограмм
 }
 
 // Потребитель не знает, какой вариант ему дали
@@ -55,18 +55,18 @@ Console.WriteLine(Total(new CourierCost(), 2));   // 1400</code></pre>
     <h2>Проблема: один метод знает всё</h2>
     <p>Начинается безобидно: у заказа есть тип клиента, и цена считается по-разному.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public decimal CalculateTotal(Order order, CustomerType type)
+      <pre><code class="language-csharp">public decimal CalculateTotal(Order order, CustomerType type)   // антипаттерн: switch по типу клиента
 {
-    if (type == CustomerType.Regular)
-        return order.Sum;
+    if (type == CustomerType.Regular)                           // первая ветка
+        return order.Sum;                                       // без скидки
 
-    if (type == CustomerType.Vip)
-        return order.Sum * 0.9m;
+    if (type == CustomerType.Vip)                               // вторая ветка
+        return order.Sum * 0.9m;                                // скидка 10 %
 
-    if (type == CustomerType.Partner)
-        return order.Sum * 0.8m + 500m;
+    if (type == CustomerType.Partner)                           // третья ветка
+        return order.Sum * 0.8m + 500m;                         // скидка 20 % плюс надбавка
 
-    throw new ArgumentOutOfRangeException(nameof(type));
+    throw new ArgumentOutOfRangeException(nameof(type));        // новый тип клиента — правка этого метода
 }</code></pre>
     </div>
     <p>Что происходит по мере роста:</p>
@@ -84,23 +84,23 @@ Console.WriteLine(Total(new CourierCost(), 2));   // 1400</code></pre>
       <pre><code class="language-csharp">// 1) Контракт: «я умею посчитать итог»
 public interface IPricingStrategy
 {
-    decimal Calculate(Order order);
+    decimal Calculate(Order order);                                        // контракт стратегии
 }
 
 // 2) Реализации: каждая отвечает за один вариант
 public sealed class RegularPricing : IPricingStrategy
 {
-    public decimal Calculate(Order order) =&gt; order.Sum;
+    public decimal Calculate(Order order) =&gt; order.Sum;                 // обычный клиент
 }
 
-public sealed class VipPricing : IPricingStrategy
+public sealed class VipPricing : IPricingStrategy                          // отдельный класс на вариант
 {
-    public decimal Calculate(Order order) =&gt; order.Sum * 0.9m;
+    public decimal Calculate(Order order) =&gt; order.Sum * 0.9m;          // VIP: минус 10 %
 }
 
-public sealed class PartnerPricing : IPricingStrategy
+public sealed class PartnerPricing : IPricingStrategy                      // партнёрская стратегия
 {
-    public decimal Calculate(Order order) =&gt; order.Sum * 0.8m + 500m;
+    public decimal Calculate(Order order) =&gt; order.Sum * 0.8m + 500m;   // минус 20 % и надбавка
 }</code></pre>
     </div>
     <p>Теперь <strong>выбор стратегии</strong> — отдельная задача, и в .NET она решается контейнером, а не
@@ -108,14 +108,14 @@ public sealed class PartnerPricing : IPricingStrategy
     <div class="codewrap">
       <pre><code class="language-csharp">// Регистрация один раз при старте
 builder.Services.AddKeyedScoped&lt;IPricingStrategy, RegularPricing&gt;(CustomerType.Regular);
-builder.Services.AddKeyedScoped&lt;IPricingStrategy, VipPricing&gt;(CustomerType.Vip);
-builder.Services.AddKeyedScoped&lt;IPricingStrategy, PartnerPricing&gt;(CustomerType.Partner);
+builder.Services.AddKeyedScoped&lt;IPricingStrategy, VipPricing&gt;(CustomerType.Vip);                     // ключ — тип клиента
+builder.Services.AddKeyedScoped&lt;IPricingStrategy, PartnerPricing&gt;(CustomerType.Partner);             // третий ключ
 
 // Использование: сервис зависит от фабрики ключей, а не от всех стратегий
 public sealed class OrderService([FromKeyedServices] Func&lt;CustomerType, IPricingStrategy&gt; resolve)
 {
-    public decimal GetTotal(Order order, CustomerType type)
-        =&gt; resolve(type).Calculate(order);
+    public decimal GetTotal(Order order, CustomerType type)                                                // выбираем стратегию по ключу
+        =&gt; resolve(type).Calculate(order);                                                              // и делегируем расчёт
 }</code></pre>
     </div>
     <div class="box note">

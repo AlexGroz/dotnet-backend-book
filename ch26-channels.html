@@ -74,6 +74,7 @@ BlockingCollection&lt;int&gt;     174 мс   (CPU 350 мс)</code></pre>
 var queue = new ConcurrentQueue&lt;OrderEvent&gt;();
 var done = false;                       // кто и когда его выставит — ваша забота
 
+// вручную написанный цикл-опрос
 var consumer = Task.Run(async () =&gt;
 {
     while (!done || !queue.IsEmpty)
@@ -128,7 +129,8 @@ Channel (DropOldest):   до 100, старое вытесняется      ← �
         если их правда по одному, канал может работать без блокировок.</li>
     </ol>
     <div class="codewrap">
-      <pre><code class="language-csharp">var channel = Channel.CreateBounded&lt;OrderEvent&gt;(new BoundedChannelOptions(capacity: 100)
+      <pre><code class="language-csharp">// буфер на 100 событий
+var channel = Channel.CreateBounded&lt;OrderEvent&gt;(new BoundedChannelOptions(capacity: 100)
 {
     FullMode = BoundedChannelFullMode.Wait,   // переполнился — производитель ждёт
     SingleReader = true,                       // один воркер
@@ -160,11 +162,12 @@ A) WriteAsync(3) после чтения завершился за 200 мс: Tru
     <p>Иногда терять можно, но нужно отдавать предпочтение свежим данным (телеметрия, «последнее значение
       датчика»). Тогда переполнение решается явно:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var ch = Channel.CreateBounded&lt;int&gt;(new BoundedChannelOptions(2)
+      <pre><code class="language-csharp">// политика: вытесняем самое старое
+var ch = Channel.CreateBounded&lt;int&gt;(new BoundedChannelOptions(2)
 {
     FullMode = BoundedChannelFullMode.DropOldest,
 });
-ch.Writer.TryWrite(1); ch.Writer.TryWrite(2); ch.Writer.TryWrite(3);</code></pre>
+ch.Writer.TryWrite(1); ch.Writer.TryWrite(2); ch.Writer.TryWrite(3);     // третий вытеснит первый</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-text">C) DropOldest, записали 1,2,3 → прочитали: 2,3</code></pre>
@@ -177,13 +180,13 @@ ch.Writer.TryWrite(1); ch.Writer.TryWrite(2); ch.Writer.TryWrite(3);</code></pre
       закончится сам, когда писатель вызовет <code>Complete()</code> — при этом всё, что уже в канале,
       будет прочитано:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var ch = Channel.CreateBounded&lt;int&gt;(2);
-ch.Writer.TryWrite(1);
-ch.Writer.Complete();
+      <pre><code class="language-csharp">var ch = Channel.CreateBounded&lt;int&gt;(2);                                               // ёмкость всего два элемента
+ch.Writer.TryWrite(1);                                                                      // положили одно событие
+ch.Writer.Complete();                                                                       // закрываем запись
 
 await ch.Writer.WriteAsync(2);                 // ✘ ChannelClosedException
 await foreach (var x in ch.Reader.ReadAllAsync())   // дочитает 1 и завершится БЕЗ ошибки
-    Console.WriteLine(x);</code></pre>
+    Console.WriteLine(x);                                                                   // дочитает 1 и завершится</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-text">WriteAsync после Complete -> ChannelClosedException: The channel has been closed.
@@ -199,7 +202,8 @@ ReadAllAsync завершился без ошибки (канал закрыт)<
       50 отдельных (глава 24), один HTTP-вызов дешевле пятидесяти. Потребитель копит элементы и
       обрабатывает, когда набралось:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var sizes = new List&lt;int&gt;();
+      <pre><code class="language-csharp">var sizes = new List&lt;int&gt;();                                                    // размеры отправленных пачек
+// воркер батчинга
 var consumer = Task.Run(async () =&gt;
 {
     var buffer = new List&lt;int&gt;(50);
@@ -230,18 +234,20 @@ var consumer = Task.Run(async () =&gt;
     <p>Читатель канала живёт в фоновом сервисе. Регистрация — три строки: сам канал (Singleton), его
       <code>Reader</code> и hosted-сервис (глава 16):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddSingleton(Channel.CreateBounded&lt;OrderEvent&gt;(new BoundedChannelOptions(1000)
+      <pre><code class="language-csharp">// канал как singleton
+builder.Services.AddSingleton(Channel.CreateBounded&lt;OrderEvent&gt;(new BoundedChannelOptions(1000)
 {
     FullMode = BoundedChannelFullMode.Wait,
     SingleReader = true,
 }));
+// воркер получает только читателя
 builder.Services.AddSingleton&lt;ChannelReader&lt;OrderEvent&gt;&gt;(sp =&gt;
     sp.GetRequiredService&lt;Channel&lt;OrderEvent&gt;&gt;().Reader);
-builder.Services.AddHostedService&lt;OutboxWorker&gt;();
+builder.Services.AddHostedService&lt;OutboxWorker&gt;();                                                // фоновый воркер
 
 // в эндпоинте: ждём, если очередь полна (backpressure), и отвечаем 202
 await _writer.WriteAsync(new OrderEvent(order.Id), ct);
-return Results.Accepted();</code></pre>
+return Results.Accepted();                                                                              // 202: событие принято в очередь</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-csharp">// scopes — Scoped-сервисы создаём на итерацию (глава 15), log — логгер воркера
@@ -250,14 +256,14 @@ public sealed class OutboxWorker(
     IServiceScopeFactory scopes,
     ILogger&lt;OutboxWorker&gt; log) : BackgroundService
 {
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)   // главный цикл воркера
     {
         try
         {
-            await foreach (var evt in reader.ReadAllAsync(stoppingToken))
-                await HandleAsync(evt, stoppingToken);
+            await foreach (var evt in reader.ReadAllAsync(stoppingToken))         // читаем до отмены токена
+                await HandleAsync(evt, stoppingToken);                            // обработка одного события
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException)                                        // штатная остановка
         {
             // штатная остановка: токен отменили
         }
@@ -265,7 +271,7 @@ public sealed class OutboxWorker(
         {
             // дренаж: дочитываем то, что осталось, уже без отмены
             while (reader.TryRead(out var evt))
-                await HandleAsync(evt, CancellationToken.None);
+                await HandleAsync(evt, CancellationToken.None);                   // дочитываем без отмены
         }
     }
 }</code></pre>

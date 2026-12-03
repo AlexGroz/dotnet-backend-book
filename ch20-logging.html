@@ -104,7 +104,8 @@ _logger.LogInformation("Заказ {OrderId} оплачен на {Total}", order
       <code>TraceId</code>, а также <code>TenantId</code>, <code>UserId</code>, если они есть. В ASP.NET Core это
       делается один раз в middleware:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">app.Use(async (ctx, next) =&gt;
+      <pre><code class="language-csharp">// middleware со scope на весь запрос
+app.Use(async (ctx, next) =&gt;
 {
     // идентификатор запроса: уже есть (от прокси) или сгенерирован
     var requestId = ctx.Request.Headers["X-Request-Id"].FirstOrDefault() ?? ctx.TraceIdentifier;
@@ -163,11 +164,11 @@ _logger.LogInformation("Заказ {OrderId} оплачен на {Total}", order
       <pre><code class="language-csharp">// счётчик и гистограмма через System.Diagnostics.Metrics
 private static readonly Meter Meter = new("Orders");
 
-private static readonly Counter&lt;long&gt; OrdersPaid =
-    Meter.CreateCounter&lt;long&gt;("orders.paid");
+private static readonly Counter&lt;long&gt; OrdersPaid =                      // счётчик оплат
+    Meter.CreateCounter&lt;long&gt;("orders.paid");                           // имя метрики видят дашборды
 
-private static readonly Histogram&lt;double&gt; PayDuration =
-    Meter.CreateHistogram&lt;double&gt;("orders.pay.duration", unit: "ms");</code></pre>
+private static readonly Histogram&lt;double&gt; PayDuration =                 // гистограмма длительности
+    Meter.CreateHistogram&lt;double&gt;("orders.pay.duration", unit: "ms");   // единица измерения — миллисекунды</code></pre>
     </div>
 
     <h2>Трейсы: один запрос через все сервисы</h2>
@@ -215,8 +216,9 @@ private static readonly Histogram&lt;double&gt; PayDuration =
       <pre><code class="language-csharp">// using OpenTelemetry.Resources;
 // using OpenTelemetry.Trace;
 
-builder.Services.AddOpenTelemetry()
+builder.Services.AddOpenTelemetry()                                                                   // трейсы и метрики в одном месте
     .ConfigureResource(r =&gt; r.AddService("orders-api"))    // service.name попадёт в каждый спан
+    // настройка трейсинга
     .WithTracing(t =&gt; t
         .AddSource(OrderService.SourceName)                // свои спаны (см. ниже)
         .AddAspNetCoreInstrumentation()                    // входящие запросы → Server-спаны
@@ -224,27 +226,27 @@ builder.Services.AddOpenTelemetry()
         .SetSampler(new ParentBasedSampler(new TraceIdRatioBasedSampler(0.1)))  // 10 % трейсов
         .AddConsoleExporter());                            // локально; в проде — AddOtlpExporter()
 
-builder.Services.AddHttpClient();
-builder.Services.AddSingleton&lt;OrderService&gt;();</code></pre>
+builder.Services.AddHttpClient();                                                                     // HttpClient, чтобы появились Client-спаны
+builder.Services.AddSingleton&lt;OrderService&gt;();                                                  // сервис со своим ActivitySource</code></pre>
     </div>
     <p>Свои спаны создаёт <code>ActivitySource</code> из <code>System.Diagnostics</code> — это часть BCL: без
       OpenTelemetry он просто ничего не делает. Источник делают <code>static readonly</code>, один на
       библиотеку или сервис:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class OrderService
+      <pre><code class="language-csharp">public sealed class OrderService                                                                   // сервис, который пишет свои спаны
 {
-    public const string SourceName = "Shop.Orders";
+    public const string SourceName = "Shop.Orders";                                                // имя источника — попадает в AddSource
     private static readonly ActivitySource Source = new(SourceName);   // создаём один раз
 
-    public List&lt;Order&gt; Build(int count)
+    public List&lt;Order&gt; Build(int count)                                                      // метод, вокруг которого нужен спан
     {
-        using var span = Source.StartActivity("orders.build", ActivityKind.Internal);
+        using var span = Source.StartActivity("orders.build", ActivityKind.Internal);              // открыли спан
         span?.SetTag("orders.count", count);                 // атрибуты спана
 
-        var orders = Enumerable.Range(1, count).Select(i =&gt; new Order(i, i * 100m)).ToList();
-        span?.SetTag("orders.total", (double)orders.Sum(o =&gt; o.Total));
+        var orders = Enumerable.Range(1, count).Select(i =&gt; new Order(i, i * 100m)).ToList();   // сама работа
+        span?.SetTag("orders.total", (double)orders.Sum(o =&gt; o.Total));                         // итоговая сумма — в атрибут спана
 
-        return orders;
+        return orders;                                                                             // using закроет спан при выходе
     }   // using закроет спан и запишет длительность
 }</code></pre>
     </div>

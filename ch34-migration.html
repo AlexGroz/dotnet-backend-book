@@ -68,11 +68,11 @@
       <p class="cap">Global.asax, MVC 5 + Autofac — типичный код 2015 года</p>
       <pre><code class="language-csharp">// Application_Start() в Global.asax
 var builder = new ContainerBuilder();
-builder.RegisterType&lt;OrderRepository&gt;().As&lt;IOrderRepository&gt;().InstancePerRequest();
+builder.RegisterType&lt;OrderRepository&gt;().As&lt;IOrderRepository&gt;().InstancePerRequest();         // регистрация в Autofac
 builder.RegisterType&lt;ReportService&gt;().SingleInstance();          // «живёт всё приложение»
-builder.RegisterControllers(typeof(MvcApplication).Assembly);
+builder.RegisterControllers(typeof(MvcApplication).Assembly);                                            // контроллеры MVC 5
 
-var container = builder.Build();
+var container = builder.Build();                                                                         // контейнер собран вручную
 DependencyResolver.SetResolver(new AutofacDependencyResolver(container));   // статическая точка входа</code></pre>
     </div>
     <ul>
@@ -124,7 +124,8 @@ DependencyResolver.SetResolver(new AutofacDependencyResolver(container));   // �
 
     <div class="codewrap">
       <p class="cap">Program.cs: Singleton, которому нужен Scoped</p>
-      <pre><code class="language-csharp">builder.Host.UseDefaultServiceProvider(o =&gt;
+      <pre><code class="language-csharp">// строгая проверка встроенного контейнера
+builder.Host.UseDefaultServiceProvider(o =&gt;
 {
     o.ValidateScopes = true;     // запрещает Singleton -&gt; Scoped и резолв Scoped из корня
     o.ValidateOnBuild = true;    // проверяет ВЕСЬ граф на старте, а не при первом запросе
@@ -198,15 +199,15 @@ Any instance members are not guaranteed to be thread safe.</code></pre>
       <p class="cap">Код сценариев 3 и 4 (сокращённо)</p>
       <pre><code class="language-csharp">public sealed class LegacyService(IServiceProvider sp)      // ✘ сервис-локатор в синглтоне
 {
-    public string Handle(string name) =&gt; $"{name} -&gt; {sp.GetRequiredService&lt;RequestContext&gt;}";
+    public string Handle(string name) =&gt; $"{name} -&gt; {sp.GetRequiredService&lt;RequestContext&gt;}";   // scoped тянется из корня — падение на старте
 }
 
 public sealed class FixedService(IServiceScopeFactory factory)   // ✔ свой scope на операцию
 {
-    public string Handle(string name)
+    public string Handle(string name)                                                                        // правильный вариант: свой scope
     {
-        using var scope = factory.CreateScope();
-        return $"{name} -&gt; {scope.ServiceProvider.GetRequiredService&lt;RequestContext&gt;}";
+        using var scope = factory.CreateScope();                                                             // область на одну операцию
+        return $"{name} -&gt; {scope.ServiceProvider.GetRequiredService&lt;RequestContext&gt;}";             // scoped-зависимость из этой области
     }
 }</code></pre>
     </div>
@@ -238,7 +239,7 @@ ImplementationType: Probe': Unable to resolve service for type
     <p>Проверка «а он вообще есть?» делается одной строкой, если сомневаетесь:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">builder.Services.AddHttpContextAccessor();   // без этой строки IHttpContextAccessor = null/ошибка
-var app = builder.Build();
+var app = builder.Build();                                                                                          // приложение собрано
 Console.WriteLine(app.Services.GetService&lt;IHttpContextAccessor&gt;() is not null);   // False → True после Add</code></pre>
     </div>
     <p>Дальше — как этим пользоваться правильно. Singleton может зависеть от аксессора: аксессор отдаёт
@@ -246,12 +247,12 @@ Console.WriteLine(app.Services.GetService&lt;IHttpContextAccessor&gt;() is not n
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed class CtxProbe(IHttpContextAccessor acc)      // Singleton — можно
 {
-    public string Describe() =&gt;
+    public string Describe() =&gt;                                                            // читаем контекст ТЕКУЩЕГО запроса
         $"path={acc.HttpContext?.Request.Path}";             // ← контекст ТЕКУЩЕГО запроса
 }
 
-app.MapGet("/orders",   (CtxProbe p) =&gt; p.Describe());
-app.MapGet("/invoices", (CtxProbe p) =&gt; p.Describe());</code></pre>
+app.MapGet("/orders",   (CtxProbe p) =&gt; p.Describe());                                     // первый запрос
+app.MapGet("/invoices", (CtxProbe p) =&gt; p.Describe());                                     // второй запрос — другой контекст</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Что вернули два запроса</p>
@@ -261,13 +262,13 @@ path=/invoices</code></pre>
     <p>А теперь классическая ошибка мигранта: сохранить <code>HttpContext</code> в поле «чтобы не дёргать
       аксессор». Контекст живёт один запрос; после его завершения объект уничтожается:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class StaleHolder(IHttpContextAccessor acc)
+      <pre><code class="language-csharp">public sealed class StaleHolder(IHttpContextAccessor acc)                                  // сервис, который запоминает контекст
 {
     private HttpContext? _saved;                   // ✘ так делать нельзя
-    public string Describe(string path)
+    public string Describe(string path)                                                    // второй запрос увидит чужой путь
     {
         _saved ??= acc.HttpContext;                // запомнили контекст ПЕРВОГО запроса
-        return $"пришёл {path}, в поле лежит {_saved?.Request.Path}";
+        return $"пришёл {path}, в поле лежит {_saved?.Request.Path}";                      // путь остался от первого запроса
     }
 }</code></pre>
     </div>
@@ -314,7 +315,7 @@ GET /invoices  500   System.ObjectDisposedException: IFeatureCollection has been
       <code>await</code> возвращалось в него, а <code>HttpContext.Current</code> был привязан к потоку.
       В ASP.NET Core контекста нет — это проверяется одной строкой в обработчике:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">app.MapGet("/sync", () =&gt; $"SynchronizationContext = {(SynchronizationContext.Current is null ? "null" : SynchronizationContext.Current.GetType().Name)}");</code></pre>
+      <pre><code class="language-csharp">app.MapGet("/sync", () =&gt; $"SynchronizationContext = {(SynchronizationContext.Current is null ? "null" : SynchronizationContext.Current.GetType().Name)}");   // в ASP.NET Core его нет — null</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Ответ эндпоинта</p>
@@ -330,8 +331,8 @@ GET /invoices  500   System.ObjectDisposedException: IFeatureCollection has been
       <pre><code class="language-csharp">[ThreadStatic] static string? _threadValue;                  // legacy-подход
 static readonly AsyncLocal&lt;string?&gt; _asyncValue = new();    // современный
 
-_threadValue = "tenant-A";
-_asyncValue.Value = "tenant-A";
+_threadValue = "tenant-A";                                                                    // ThreadStatic: значение привязано к потоку
+_asyncValue.Value = "tenant-A";                                                               // AsyncLocal: значение течёт по async-потоку
 await Task.Delay(50).ConfigureAwait(false);                 // продолжение на другом потоке</code></pre>
     </div>
     <div class="codewrap">
