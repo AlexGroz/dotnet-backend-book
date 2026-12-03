@@ -28,11 +28,11 @@
     <div class="codewrap">
       <pre><code class="language-csharp">public class Money          // обычный класс
 {
-    public long Kopeks { get; init; }
+    public long Kopeks { get; init; }                // единственное поле, и то с init
 }
 
-var a = new Money { Kopeks = 1000 };
-var b = new Money { Kopeks = 1000 };
+var a = new Money { Kopeks = 1000 };                 // первый экземпляр
+var b = new Money { Kopeks = 1000 };                 // второй, с теми же данными
 
 Console.WriteLine(a == b);            // False
 Console.WriteLine(a.Equals(b));       // False
@@ -71,12 +71,12 @@ Console.WriteLine(ReferenceEquals(a, b)); // False</code></pre>
       <pre><code class="language-csharp">// ✘ нарушен контракт: Equals «по значению», а хеш — по ссылке (по умолчанию)
 public class Money
 {
-    public long Kopeks { get; init; }
-    public override bool Equals(object? obj) =&gt; obj is Money m &amp;&amp; Kopeks == m.Kopeks;
+    public long Kopeks { get; init; }                                                                   // то же поле, что и выше
+    public override bool Equals(object? obj) =&gt; obj is Money m &amp;&amp; Kopeks == m.Kopeks;        // сравнение по значению, но хеш остался ссылочным
     // GetHashCode не переопределён → у двух равных объектов разные хеши
 }
 
-var set = new HashSet&lt;Money&gt; { new() { Kopeks = 1000 } };
+var set = new HashSet&lt;Money&gt; { new() { Kopeks = 1000 } };                                         // кладём один «равный» объект
 Console.WriteLine(set.Contains(new Money { Kopeks = 1000 }));   // False  ← «равный» объект не найден</code></pre>
     </div>
     <p>Причина: словарь ищет в корзине по хешу, а объект попал в другую корзину. Поэтому
@@ -89,12 +89,12 @@ Console.WriteLine(set.Contains(new Money { Kopeks = 1000 }));   // False  ← «
       означает <strong>упаковку</strong> (бокс): значение копируется в кучу, чтобы стать объектом.
       Типизированный вариант сравнивает напрямую, без копий и без приведения типов.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public readonly struct Money : IEquatable&lt;Money&gt;
+      <pre><code class="language-csharp">public readonly struct Money : IEquatable&lt;Money&gt;                                                    // контракт равенства целиком
 {
-    public long Kopeks { get; }
-    public string Currency { get; }
+    public long Kopeks { get; }                                                                           // сравниваемое поле
+    public string Currency { get; }                                                                       // второе поле участвует в сравнении
 
-    public Money(long kopeks, string currency) =&gt; (Kopeks, Currency) = (kopeks, currency);
+    public Money(long kopeks, string currency) =&gt; (Kopeks, Currency) = (kopeks, currency);             // оба поля задаются в конструкторе
 
     // 1) типизированное сравнение — его вызывают List, Dictionary, LINQ;
     //    работает без бокса, потому что параметр — Money, а не object
@@ -109,15 +109,15 @@ Console.WriteLine(set.Contains(new Money { Kopeks = 1000 }));   // False  ← «
 
     // 4) операторы — чтобы == в обычном коде вёл себя так же, как Equals
     public static bool operator ==(Money a, Money b) =&gt; a.Equals(b);
-    public static bool operator !=(Money a, Money b) =&gt; !a.Equals(b);
+    public static bool operator !=(Money a, Money b) =&gt; !a.Equals(b);                                  // != — обратное к ==
 
     // 5) человекочитаемый вид: удобно в логах и отладчике
     public override string ToString() =&gt; $"{Kopeks / 100m} {Currency}";
 }</code></pre>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">var a = new Money(1000, "RUB");
-var b = new Money(1000, "RUB");
+      <pre><code class="language-csharp">var a = new Money(1000, "RUB");                                                // 10 рублей копейками
+var b = new Money(1000, "RUB");                                                // такое же значение
 
 Console.WriteLine(a == b);                 // True  — оператор вызвал Equals
 Console.WriteLine(a.Equals(b));            // True
@@ -135,8 +135,8 @@ Console.WriteLine(a.GetHashCode() == b.GetHashCode()); // True</code></pre>
     <div class="codewrap">
       <pre><code class="language-csharp">public record Order(Guid Id, decimal Total);      // record class (ссылочный тип)
 
-var a = new Order(Guid.Parse("…"), 100m);
-var b = new Order(a.Id, 100m);
+var a = new Order(Guid.Parse("…"), 100m);                                                    // первый заказ
+var b = new Order(a.Id, 100m);                                                               // второй с тем же Id и суммой
 
 Console.WriteLine(a == b);      // True  — сравнение по значениям, а не по ссылке
 Console.WriteLine(a);           // Order { Id = …, Total = 100 }   ← ToString сгенерирован
@@ -165,14 +165,14 @@ public readonly record struct Point(int X, int Y); // record struct (значи�
     <p>Разница не в памяти (оба — значимые типы, оба копируются), а в том, <strong>что компилятор пишет
       за вас</strong>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public struct S              { public int X { get; set; } public int Y { get; set; } }
+      <pre><code class="language-csharp">public struct S              { public int X { get; set; } public int Y { get; set; } }                     // три типа для сравнения ниже
 public record struct RS(int X, int Y);              // record struct
 public record class  RC(int X, int Y);              // record class
 
 // --- обычный struct ---
 var s1 = new S { X = 1, Y = 2 };
 var s2 = s1;                 // копия значения
-s2.X = 99;
+s2.X = 99;                                                                                                 // меняем копию
 Console.WriteLine(s1.X);     // 1 — копия, как и ожидалось
 Console.WriteLine(s1.Equals(s2));        // False — но Equals() по умолчанию медленный (через рефлексию)
 // Console.WriteLine(s1 == s2);          // ✘ НЕ компилируется: оператора == у struct нет
@@ -180,7 +180,7 @@ Console.WriteLine(s1.Equals(s2));        // False — но Equals() по умо�
 // --- record struct ---
 var r1 = new RS(1, 2);
 var r2 = r1;                 // тоже копия значения
-r2.X = 99;
+r2.X = 99;                                                                                                 // тоже меняем копию
 Console.WriteLine(r1.X);     // 1 — копия
 Console.WriteLine(r1 == r2); // False — оператор == уже есть (сравнение по значениям)
 Console.WriteLine(r1);       // RS { X = 1, Y = 2 } — ToString сгенерирован
@@ -219,7 +219,7 @@ Console.WriteLine(ReferenceEquals(c1, c2)); // True</code></pre>
     <p><strong>Что делает:</strong> берёт объект (или значение), копирует <em>все</em> поля и заменяет те, что
       указаны в фигурных скобках. Исходный остаётся нетронутым:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var a = new Order(id, 100m);
+      <pre><code class="language-csharp">var a = new Order(id, 100m);                                                  // исходный заказ
 var b = a with { Total = 200m };      // копия a, но с новым Total
 
 Console.WriteLine(a.Total);           // 100 — исходный не изменился
@@ -247,7 +247,7 @@ Console.WriteLine(ReferenceEquals(a, b)); // False — это два разны�
     public decimal Total { get; init; }            // и это тоже
 }
 
-var id = Guid.NewGuid();
+var id = Guid.NewGuid();                                                                                     // идентификатор для примеров
 
 var o = new Order { Id = id, Total = 100 };        // ✔ инициализатор — разрешённое место
 // o.Total = 200;                                  // ✘ CS8852: свойство объявлено init
@@ -268,13 +268,13 @@ Console.WriteLine(forgotten.Total);                // 0</code></pre>
       показано целиком, чтобы не приходилось листать назад и догадываться, откуда взялось «требуется
       <code>Id</code>»:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class Order
+      <pre><code class="language-csharp">public sealed class Order                                                                                  // класс не заставляет задать Id
 {
     public required Guid Id { get; init; }         // required + init: задать обязательно, менять нельзя
     public decimal Total { get; init; }            // не required: можно забыть → 0
 }
 
-var id = Guid.NewGuid();
+var id = Guid.NewGuid();                                                                                   // идентификатор для инициализатора
 
 var bad = new Order { Total = 100 };               // ✘ компилятор: Id не задан
 var ok  = new Order { Id = id, Total = 100 };      // ✔</code></pre>
@@ -302,11 +302,11 @@ or attribute constructor.
       <code>[SetsRequiredMembers]</code> (пространство имён <code>System.Diagnostics.CodeAnalysis</code>) —
       компилятор верит конструктору и инициализатор не требует:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class Order
+      <pre><code class="language-csharp">public sealed class Order                                                                            // тот же класс, но с required
 {
-    public required Guid Id { get; init; }
+    public required Guid Id { get; init; }                                                           // required: без Id объект не собрать
 
-    [SetsRequiredMembers]
+    [SetsRequiredMembers]                                                                            // конструктор сам закрывает required-поля
     public Order(Guid id) =&gt; Id = id;               // конструктор сам задаёт обязательное поле
 }
 
@@ -341,7 +341,7 @@ var r = new Order(id, 100m);                        // ✔
 
     <h3>Что возвращает по умолчанию</h3>
     <div class="codewrap">
-      <pre><code class="language-csharp">var m = new Money(1000, "RUB");
+      <pre><code class="language-csharp">var m = new Money(1000, "RUB");                                                  // значение без переопределённого ToString
 
 Console.WriteLine(m);        // MyApp.Money   ← полное имя типа, данных нет
 Console.WriteLine($"{m}");   // MyApp.Money   ← интерполяция вызывает ToString
@@ -353,18 +353,18 @@ var s = "Итого: " + m;       // MyApp.Money   ← конкатенация 
 
     <h3>Как переопределить</h3>
     <div class="codewrap">
-      <pre><code class="language-csharp">public readonly struct Money : IEquatable&lt;Money&gt;, IFormattable
+      <pre><code class="language-csharp">public readonly struct Money : IEquatable&lt;Money&gt;, IFormattable                           // добавляем форматирование
 {
-    public long Kopeks { get; }
-    public string Currency { get; }
+    public long Kopeks { get; }                                                                // сумма в копейках
+    public string Currency { get; }                                                            // валюта
 
     // обычный вид: для логов, консоли, отладчика
     public override string ToString() =&gt; $"{Kopeks / 100m:0.00} {Currency}";
 
     // форматируемый вид: ToString("C"), ToString("0.000", CultureInfo.InvariantCulture)
     public string ToString(string? format, IFormatProvider? provider) =&gt;
-        (Kopeks / 100m).ToString(format ?? "0.00", provider ?? CultureInfo.InvariantCulture)
-        + " " + Currency;
+        (Kopeks / 100m).ToString(format ?? "0.00", provider ?? CultureInfo.InvariantCulture)   // формат и культура по умолчанию
+        + " " + Currency;                                                                      // валюта дописывается как есть
 }
 
 Console.WriteLine(new Money(1000, "RUB"));                      // 10.00 RUB

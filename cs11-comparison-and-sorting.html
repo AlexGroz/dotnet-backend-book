@@ -51,13 +51,13 @@ Console.WriteLine(int.MaxValue.CompareTo(int.MinValue));   // 1</code></pre>
     </div>
     <p>Свой тип имеет право вернуть <em>любые</em> числа нужного знака — и это нормально:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class BySign : IComparable&lt;BySign&gt;
+      <pre><code class="language-csharp">public sealed class BySign : IComparable&lt;BySign&gt;                                               // своя реализация сравнения
 {
-    public int Value { get; init; }
+    public int Value { get; init; }                                                                  // сравниваемое значение
 
     // -42 и 7 — законные результаты: важен только знак
     public int CompareTo(BySign? other) =&gt;
-        Value &lt; other!.Value ? -42 : Value &gt; other.Value ? 7 : 0;
+        Value &lt; other!.Value ? -42 : Value &gt; other.Value ? 7 : 0;                              // знак важен, а не величина: -42 и 7 — законно
 }
 
 Console.WriteLine(Math.Sign(new BySign { Value = 1 }.CompareTo(new BySign { Value = 2 })));  // -1</code></pre>
@@ -65,7 +65,7 @@ Console.WriteLine(Math.Sign(new BySign { Value = 1 }.CompareTo(new BySign { Valu
     <p>Отсюда первое правило реализации: <strong>не «я минус он»</strong>. Вычитание переполняется, и порядок
       ломается молча — без исключения, просто неверно:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">int max = int.MaxValue, min = int.MinValue;
+      <pre><code class="language-csharp">int max = int.MaxValue, min = int.MinValue;                                                            // крайние значения int
 Console.WriteLine(unchecked(max - min));      // -1 !
 
 list.Sort((a, b) =&gt; a - b);                   // «работает» на маленьких числах и врёт на больших</code></pre>
@@ -83,14 +83,14 @@ list.Sort((a, b) =&gt; a - b);                   // «работает» на м
     <p>Один и тот же контракт обслуживает и сортировку, и поиск, и «взять крайний». Достаточно, чтобы тип умел
       сравнить себя с другим таким же:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var numbers = new List&lt;int&gt; { 5, 1, 3 };
+      <pre><code class="language-csharp">var numbers = new List&lt;int&gt; { 5, 1, 3 };                                           // список для сортировки
 numbers.Sort();                                   // List&lt;T&gt;.Sort() → CompareTo
 Console.WriteLine(string.Join(",", numbers));      // 1,3,5
 
 Console.WriteLine(Array.BinarySearch(new[] { 1, 3, 5, 7 }, 5));   // 2 — индекс
 // Array.BinarySearch(new[] { 5, 1, 3 }, 5);       // ✘ на неотсортированном — мусор, не исключение
 
-var set = new SortedSet&lt;int&gt; { 5, 1, 3 };
+var set = new SortedSet&lt;int&gt; { 5, 1, 3 };                                          // множество, которое сортируется само
 Console.WriteLine(string.Join(",", set) + " Min=" + set.Min);      // 1,3,5 Min=1
 
 Console.WriteLine(new[] { 3, 1, 2 }.Max());        // 3 — LINQ тоже использует порядок</code></pre>
@@ -139,13 +139,13 @@ Console.WriteLine(string.Join(",", numbers));    // 5,3,1</code></pre>
     <p>Свой компаратор полезен и как отдельный класс — тогда логику можно переиспользовать, тестировать и
       кэшировать:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class ByTotalDescending : IComparer&lt;Order&gt;
+      <pre><code class="language-csharp">public sealed class ByTotalDescending : IComparer&lt;Order&gt;             // внешний компаратор: сам Order не меняем
 {
-    public int Compare(Order? x, Order? y)
+    public int Compare(Order? x, Order? y)                                 // 0 — равны, меньше нуля — x раньше, больше — позже
     {
-        if (ReferenceEquals(x, y)) return 0;
+        if (ReferenceEquals(x, y)) return 0;                               // один и тот же объект — равны
         if (x is null) return 1;      // null — в конец
-        if (y is null) return -1;
+        if (y is null) return -1;                                          // null всегда в конце
         return y.Total.CompareTo(x.Total);      // «y с x» = по убыванию
     }
 }</code></pre>
@@ -183,7 +183,7 @@ bySort.Sort((x, y) =&gt; x.Key.CompareTo(y.Key));      // компаратор-�
 var byLinq = pairs.OrderBy(x =&gt; x.Key).ToList();    // OrderBy не меняет pairs, а возвращает новую последовательность
 
 Console.WriteLine(string.Join(",", bySort.Select(p =&gt; p.Id)));   // печатаем только Id — так виден порядок
-Console.WriteLine(string.Join(",", byLinq.Select(p =&gt; p.Id)));</code></pre>
+Console.WriteLine(string.Join(",", byLinq.Select(p =&gt; p.Id)));                                                          // тот же порядок, что у bySort</code></pre>
       <p class="cap">Вывод (net8.0): внутри каждой группы одинаковых ключей — разный порядок</p>
       <pre><code class="language-text">0,15,12,18,6,9,3,4,7,10,13,1,16,19,8,11,2,14,17,5
 0,3,6,9,12,15,18,1,4,7,10,13,16,19,2,5,8,11,14,17</code></pre>
@@ -203,8 +203,8 @@ Console.WriteLine(string.Join(",", byLinq.Select(p =&gt; p.Id)));</code></pre>
       <pre><code class="language-csharp">var noCopy = pairs;                                  // ✘ не копия: второе имя того же списка
 noCopy.Sort((x, y) =&gt; x.Key.CompareTo(y.Key));       // отсортировали ИСХОДНЫЕ данные
 
-Console.WriteLine(string.Join(",", noCopy.Select(p =&gt; p.Id)));
-Console.WriteLine(string.Join(",", noCopy.OrderBy(x =&gt; x.Key).Select(p =&gt; p.Id)));</code></pre>
+Console.WriteLine(string.Join(",", noCopy.Select(p =&gt; p.Id)));                               // исходный список уже отсортирован
+Console.WriteLine(string.Join(",", noCopy.OrderBy(x =&gt; x.Key).Select(p =&gt; p.Id)));        // повторная сортировка даёт то же самое</code></pre>
       <p class="cap">Вывод: обе строки одинаковые — исходный порядок уже потерян</p>
       <pre><code class="language-text">0,15,12,18,6,9,3,4,7,10,13,1,16,19,8,11,2,14,17,5
 0,15,12,18,6,9,3,4,7,10,13,1,16,19,8,11,2,14,17,5</code></pre>
@@ -218,14 +218,14 @@ Console.WriteLine(string.Join(",", noCopy.OrderBy(x =&gt; x.Key).Select(p =&gt; 
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed record Invoice(int Id, DateTime Date, decimal Total);   // Id и Date — поля записи
 
-var invoices = new[]
+var invoices = new[]                                                                                               // три счёта, у первого и третьего одна дата
 {
-    new Invoice(1, new DateTime(2024, 5, 1), 100m),
-    new Invoice(2, new DateTime(2024, 4, 1), 200m),
+    new Invoice(1, new DateTime(2024, 5, 1), 100m),                                                                // май, Id 1
+    new Invoice(2, new DateTime(2024, 4, 1), 200m),                                                                // апрель, Id 2
     new Invoice(3, new DateTime(2024, 5, 1), 300m),   // та же дата, что у первого
 };
 
-Console.WriteLine(string.Join(",", invoices.OrderBy(x =&gt; x.Date).ThenBy(x =&gt; x.Id).Select(x =&gt; x.Id)));</code></pre>
+Console.WriteLine(string.Join(",", invoices.OrderBy(x =&gt; x.Date).ThenBy(x =&gt; x.Id).Select(x =&gt; x.Id)));   // 2,1,3 — сначала дата, потом Id</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">2,1,3</code></pre>
     </div>
@@ -246,13 +246,13 @@ Console.WriteLine(string.Join(",", invoices.OrderBy(x =&gt; x.Date).ThenBy(x =&g
     <p>У строк порядок зависит от <strong>культуры</strong>: <code>string.CompareTo</code> использует текущую
       культуру потока, а не «побайтовое» сравнение. Один и тот же набор строк сортируется по-разному:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">CultureInfo.CurrentCulture = new CultureInfo("ru-RU");
+      <pre><code class="language-csharp">CultureInfo.CurrentCulture = new CultureInfo("ru-RU");                                          // текущая культура — русская
 
 Console.WriteLine("ёж".CompareTo("ель"));      // -1
 
-var words = new[] { "ёж", "ель", "жизнь" };
-Console.WriteLine(string.Join(",", words.OrderBy(x =&gt; x, StringComparer.CurrentCulture)));
-Console.WriteLine(string.Join(",", words.OrderBy(x =&gt; x, StringComparer.Ordinal)));</code></pre>
+var words = new[] { "ёж", "ель", "жизнь" };                                                     // слова для сравнения
+Console.WriteLine(string.Join(",", words.OrderBy(x =&gt; x, StringComparer.CurrentCulture)));   // ё после е — правило языка
+Console.WriteLine(string.Join(",", words.OrderBy(x =&gt; x, StringComparer.Ordinal)));          // по кодам: ё (U+0451) больше ж</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">-1
 ёж,ель,жизнь
@@ -358,9 +358,9 @@ True</code></pre>
     <p>Минимальная реализация — сравнить одно поле через <code>CompareTo</code> этого поля (не через
       вычитание):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed record Order(int Id, decimal Total) : IComparable&lt;Order&gt;
+      <pre><code class="language-csharp">public sealed record Order(int Id, decimal Total) : IComparable&lt;Order&gt;            // порядок по сумме, равенство — по всем полям
 {
-    public int CompareTo(Order? other) =&gt;
+    public int CompareTo(Order? other) =&gt;                                            // сравнение только по Total
         other is null ? 1 : Total.CompareTo(other.Total);   // null — «больше любого»
 }</code></pre>
     </div>
@@ -368,13 +368,13 @@ True</code></pre>
       <code>0</code>, а <code>Equals</code> при этом <code>false</code> — два разных заказа с одинаковой суммой
       поведут себя по-разному в разных коллекциях:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var a = new Order(1, 100m);
-var b = new Order(2, 100m);
+      <pre><code class="language-csharp">var a = new Order(1, 100m);                                                                           // заказ с Id 1
+var b = new Order(2, 100m);                                                                           // заказ с Id 2, но та же сумма
 
 Console.WriteLine(a.Equals(b) + " " + a.CompareTo(b));    // False 0 — «разные, но порядково равны»
 
-var sorted = new SortedSet&lt;Order&gt; { a, b };
-var hash = new HashSet&lt;Order&gt; { a, b };
+var sorted = new SortedSet&lt;Order&gt; { a, b };                                                     // порядок «равен» — второй не добавится
+var hash = new HashSet&lt;Order&gt; { a, b };                                                         // а по Equals они разные
 
 Console.WriteLine(sorted.Count + " " + hash.Count);       // 1 2</code></pre>
       <p class="cap">Вывод: множество «по порядку» потеряло один элемент</p>
@@ -406,8 +406,8 @@ if (a.CompareTo(b) &gt; 0) { }         // ✔</code></pre>
         тип.</li>
     </ul>
     <div class="codewrap">
-      <pre><code class="language-csharp">try { 1.CompareTo("a"); }
-catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }</code></pre>
+      <pre><code class="language-csharp">try { 1.CompareTo("a"); }                                                         // int не умеет сравниваться со строкой
+catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }   // ArgumentException</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">ArgumentException: Object must be of type Int32.</code></pre>
     </div>

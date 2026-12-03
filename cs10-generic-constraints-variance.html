@@ -103,14 +103,14 @@ error CS0450: 'Entity': cannot specify both a constraint class and the 'class' o
     <div class="codewrap">
       <pre><code class="language-csharp">public interface IEntity { int Id { get; } }        // наш интерфейс, не из BCL
 
-public sealed class Order : IEntity
+public sealed class Order : IEntity                                                    // тип, который подойдёт под ограничения
 {
-    public int Id { get; init; }
+    public int Id { get; init; }                                                       // выполнение контракта IEntity
 }
 
-public static class Factory
+public static class Factory                                                            // статический класс-фабрика
 {
-    public static T Create&lt;T&gt;() where T : class, IEntity, new() =&gt; new T();
+    public static T Create&lt;T&gt;() where T : class, IEntity, new() =&gt; new T();   // три ограничения: ссылочный тип, интерфейс, конструктор
 }
 
 Console.WriteLine(Factory.Create&lt;Order&gt;().Id);       // 0</code></pre>
@@ -128,7 +128,7 @@ Factory.Create&lt;Plain&gt;();             // ✘</code></pre>
     <p>А ещё ограничение может быть <em>самоссылочным</em>, и это не опечатка:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">public static T Max&lt;T&gt;(T a, T b) where T : IComparable&lt;T&gt;   // «T сравним сам с собой»
-    =&gt; a.CompareTo(b) &gt;= 0 ? a : b;</code></pre>
+    =&gt; a.CompareTo(b) &gt;= 0 ? a : b;                                                            // большее из двух — через CompareTo</code></pre>
     </div>
     <p><code>IComparable&lt;T&gt;</code> вместо <code>IComparable</code> — важно: второй принимает
       <code>object</code> и требует приведения, а вместе с ним и упаковки для значимых типов (глава 4).</p>
@@ -151,7 +151,7 @@ Factory.Create&lt;Plain&gt;();             // ✘</code></pre>
         <code>new()</code> этого не гарантирует — нужен интерфейс-фабрика.</li>
     </ul>
     <div class="codewrap">
-      <pre><code class="language-csharp">static T Make&lt;T&gt;() where T : new() =&gt; new T();
+      <pre><code class="language-csharp">static T Make&lt;T&gt;() where T : new() =&gt; new T();                                         // new() даёт право вызвать конструктор
 
 Console.WriteLine(Make&lt;int&gt;());                 // 0
 Console.WriteLine(Make&lt;Guid&gt;());                // 00000000-0000-0000-0000-000000000000
@@ -179,10 +179,10 @@ Console.WriteLine(Make&lt;List&lt;int&gt;&gt;().Count);      // 0 — пусто
       добавляет к возможностям, но запрещает подставлять nullable-типы. Ошибка при этом —
       <em>предупреждение</em>, а не ошибка сборки:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static void Add&lt;T&gt;(Dictionary&lt;string, T&gt; d, string key, T value) where T : notnull
-    =&gt; d[key] = value;
+      <pre><code class="language-csharp">static void Add&lt;T&gt;(Dictionary&lt;string, T&gt; d, string key, T value) where T : notnull   // notnull: null в такой словарь не пускаем
+    =&gt; d[key] = value;                                                                        // запись по ключу
 
-var byId = new Dictionary&lt;string, string?&gt;();
+var byId = new Dictionary&lt;string, string?&gt;();                                              // а здесь значение nullable
 Add&lt;string?&gt;(byId, "a", null);        // ⚠ T = string? не подходит</code></pre>
       <p class="cap">Вывод компилятора (CS8714 — предупреждение)</p>
       <pre><code class="language-text">warning CS8714: The type 'string?' cannot be used as type parameter 'T' in the generic
@@ -203,7 +203,7 @@ static bool IsKnown&lt;T&gt;(T value) where T : struct, Enum =&gt; Enum.IsDefine
 
 // 2. Любой делегат: можно разобрать список подписчиков
 static int HandlerCount&lt;T&gt;(T handler) where T : Delegate
-    =&gt; handler.GetInvocationList().Length;
+    =&gt; handler.GetInvocationList().Length;                                                    // Delegate даёт список подписчиков
 
 // 3. Всё, что умеет Parse: int, double, DateOnly, Guid, свои типы
 static T ParseIt&lt;T&gt;(string text) where T : IParsable&lt;T&gt; =&gt; T.Parse(text, null);
@@ -211,7 +211,7 @@ static T ParseIt&lt;T&gt;(string text) where T : IParsable&lt;T&gt; =&gt; T.Pars
 Console.WriteLine(IsKnown(Color.Green));       // True
 Console.WriteLine(HandlerCount(f));            // 2 — после f += второй подписчик
 Console.WriteLine(ParseIt&lt;int&gt;("42"));        // 42
-Console.WriteLine(ParseIt&lt;Guid&gt;("00000000-0000-0000-0000-000000000001"));</code></pre>
+Console.WriteLine(ParseIt&lt;Guid&gt;("00000000-0000-0000-0000-000000000001"));                  // 00000000-…-0001 — разбор строки</code></pre>
     </div>
     <p>Как это устроено внутри: <code>Enum</code>, <code>Delegate</code>, <code>IParsable&lt;T&gt;</code> —
       обычные ограничения на интерфейсы и классы. Работают они потому, что с C# 11 у интерфейсов появились
@@ -231,14 +231,14 @@ Console.WriteLine(ParseIt&lt;Guid&gt;("00000000-0000-0000-0000-000000000001"));<
       либо приведением к <code>dynamic</code> (медленно, ошибки в рантайме), либо отдельными методами под
       каждый числовой тип. Сейчас нужное поведение описывается интерфейсом <code>INumber&lt;T&gt;</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">using System.Numerics;
+      <pre><code class="language-csharp">using System.Numerics;                                                      // INumber живёт здесь
 
-static T Sum&lt;T&gt;(T a, T b) where T : INumber&lt;T&gt; =&gt; a + b;
-static T Avg&lt;T&gt;(IEnumerable&lt;T&gt; xs) where T : INumber&lt;T&gt;
+static T Sum&lt;T&gt;(T a, T b) where T : INumber&lt;T&gt; =&gt; a + b;     // оператор + доступен через интерфейс
+static T Avg&lt;T&gt;(IEnumerable&lt;T&gt; xs) where T : INumber&lt;T&gt;   // среднее без знания конкретного типа
 {
-    T sum = T.Zero, count = T.Zero;
-    foreach (var x in xs) { sum += x; count++; }
-    return sum / count;
+    T sum = T.Zero, count = T.Zero;                                         // нули берём у самого типа
+    foreach (var x in xs) { sum += x; count++; }                            // копим сумму и количество
+    return sum / count;                                                     // деление — тоже из INumber
 }
 
 Console.WriteLine(Sum(1, 2));              // 3      — int
@@ -276,7 +276,7 @@ Console.WriteLine(Avg(new[] { 1.0, 2.0 }));// 1.5    — double</code></pre>
     <p>Представьте метод, которому нужен «любой список объектов». Логично отдать ему
       <code>List&lt;string&gt;</code> — строка ведь объект. Компилятор это запрещает, и вот почему:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">List&lt;string&gt; strings = new();
+      <pre><code class="language-csharp">List&lt;string&gt; strings = new();               // список строк
 List&lt;object&gt; objects = strings;      // ✘</code></pre>
       <p class="cap">Вывод компилятора</p>
       <pre><code class="language-text">error CS0266: Cannot implicitly convert type 'System.Collections.Generic.List&lt;string&gt;'
@@ -306,16 +306,16 @@ to 'System.Collections.Generic.List&lt;object&gt;'. An explicit conversion exist
       </tbody>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">IEnumerable&lt;string&gt; strings = new List&lt;string&gt; { "a" };
+      <pre><code class="language-csharp">IEnumerable&lt;string&gt; strings = new List&lt;string&gt; { "a" };                            // источник — строки
 IEnumerable&lt;object&gt; objects = strings;                    // ✔ ковариантность
 
-IComparer&lt;object&gt; byObject = Comparer&lt;object&gt;.Default;
+IComparer&lt;object&gt; byObject = Comparer&lt;object&gt;.Default;                             // компаратор для object
 IComparer&lt;string&gt; byString = byObject;                    // ✔ контравариантность
 
-Func&lt;string&gt; getString = () =&gt; "s";
+Func&lt;string&gt; getString = () =&gt; "s";                                                   // возвращает string
 Func&lt;object&gt; getObject = getString;                       // ✔ результат «расширяется»
 
-Action&lt;object&gt; actObject = o =&gt; Console.WriteLine(o);
+Action&lt;object&gt; actObject = o =&gt; Console.WriteLine(o);                                 // принимает object
 Action&lt;string&gt; actString = actObject;                     // ✔ параметр «сужается»
 actString("ok");                                          // ok</code></pre>
     </div>
@@ -345,7 +345,7 @@ error CS1961: Invalid variance: The type parameter 'T' must be contravariantly v
       <p>Массивы в C# ковариантны по ссылочным типам: <code>object[] a = new string[1];</code> компилируется.
         Проверка переносится в рантайм, и запись «не того» типа падает:</p>
       <div class="codewrap">
-        <pre><code class="language-csharp">object[] arr = new string[1];
+        <pre><code class="language-csharp">object[] arr = new string[1];                       // массив строк как массив object
 arr[0] = 42;          // ✘ падение при выполнении</code></pre>
         <p class="cap">Вывод</p>
         <pre><code class="language-text">Unhandled exception. System.ArrayTypeMismatchException: Attempted to access an element
@@ -362,7 +362,7 @@ as a type incompatible with the array.</code></pre>
     <p><strong>Наследник generic-класса обязан повторить ограничения</strong> — иначе компилятор не может
       доказать, что <code>T</code> подходит родителю:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public class Repo&lt;T&gt; where T : Shape { }
+      <pre><code class="language-csharp">public class Repo&lt;T&gt; where T : Shape { }                                          // базовый репозиторий с ограничением
 public class CircleRepo&lt;T&gt; : Repo&lt;T&gt; { }        // ✘ ограничение потеряли</code></pre>
       <p class="cap">Вывод компилятора (CS0314)</p>
       <pre><code class="language-text">error CS0314: The type 'T' cannot be used as type parameter 'T' in the generic type or
@@ -376,12 +376,12 @@ to 'Shape'.</code></pre>
       наследуются от базового метода, и указывать их заново нельзя (исключение — <code>class</code>/
       <code>struct</code>, их разрешено уточнять):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public class Base
+      <pre><code class="language-csharp">public class Base                                                                             // базовый класс с generic-методом
 {
-    public virtual void Run&lt;T&gt;(T x) where T : IComparable&lt;T&gt; { }
+    public virtual void Run&lt;T&gt;(T x) where T : IComparable&lt;T&gt; { }                  // ограничение объявлено здесь
 }
 
-public class Derived : Base
+public class Derived : Base                                                                   // наследник: ограничение повторять НЕЛЬЗЯ
 {
     public override void Run&lt;T&gt;(T x) where T : IComparable&lt;T&gt; { }   // ✘ повтор
 }</code></pre>

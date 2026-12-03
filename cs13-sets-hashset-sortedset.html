@@ -36,7 +36,7 @@
     <p>Главное отличие от списка: <code>Add</code> и <code>Remove</code> возвращают <code>bool</code> —
       изменилось ли множество. Никаких исключений на повтор и на отсутствие элемента здесь нет.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var set = new HashSet&lt;int&gt; { 1, 2, 3 };
+      <pre><code class="language-csharp">var set = new HashSet&lt;int&gt; { 1, 2, 3 };                                                // множество из трёх чисел
 
 Console.WriteLine(set.Add(4) + " " + set.Add(4));      // True False — второй раз уже есть
 Console.WriteLine(set.Remove(2) + " " + set.Remove(42)); // True False — 42 и не было
@@ -44,7 +44,7 @@ Console.WriteLine(set.Contains(3) + " " + set.Count);   // True 3
 
 Console.WriteLine(set.RemoveWhere(x =&gt; x &gt; 2));        // 2 — сколько удалили
 Console.WriteLine(set.Count);                          // 1
-set.Clear();
+set.Clear();                                                                                 // очистить: элементов нет, ёмкость осталась
 Console.WriteLine(set.Count);                          // 0</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">True False
@@ -83,12 +83,12 @@ True 3
       <div class="codewrap">
         <pre><code class="language-csharp">public sealed class Item                                   // равенство по Id (глава 3)
 {
-    public int Id { get; init; }
-    public override bool Equals(object? o) =&gt; o is Item i &amp;&amp; i.Id == Id;
-    public override int GetHashCode() =&gt; Id;
+    public int Id { get; init; }                                                                  // идентификатор — он же и есть равенство
+    public override bool Equals(object? o) =&gt; o is Item i &amp;&amp; i.Id == Id;               // равны, если совпал Id
+    public override int GetHashCode() =&gt; Id;                                                   // хеш — сам Id
 }
 
-var users = new HashSet&lt;Item&gt; { new Item { Id = 1 } };
+var users = new HashSet&lt;Item&gt; { new Item { Id = 1 } };                                      // в множестве лежит объект с Id 1
 var probe = new Item { Id = 1 };                      // новый объект, равен только по Id
 
 users.Contains(probe);                                // True — равенство по значению
@@ -101,8 +101,8 @@ Console.WriteLine(ReferenceEquals(stored, users.First()));   // True</code></pre
     <p>Все четыре операции <strong>меняют само множество</strong> (в отличие от LINQ <code>Union</code>/
       <code>Intersect</code>, которые возвращают новую последовательность) и ничего не возвращают.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var a = new HashSet&lt;int&gt; { 1, 2, 3, 4 };
-var b = new HashSet&lt;int&gt; { 3, 4, 5 };
+      <pre><code class="language-csharp">var a = new HashSet&lt;int&gt; { 1, 2, 3, 4 };                                               // левое множество
+var b = new HashSet&lt;int&gt; { 3, 4, 5 };                                                  // правое множество
 
 var c = new HashSet&lt;int&gt;(a); c.UnionWith(b);            // A ∪ B
 Console.WriteLine(string.Join(",", c.OrderBy(x =&gt; x))); // 1,2,3,4,5
@@ -144,7 +144,7 @@ Console.WriteLine(string.Join(",", c.OrderBy(x =&gt; x))); // 1,2,5</code></pre>
     <h2>Отношения: подмножество, надмножество, пересечение</h2>
     <p>Эти шесть методов ничего не меняют — они отвечают, как соотносятся два множества:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var a = new HashSet&lt;int&gt; { 1, 2, 3, 4 };
+      <pre><code class="language-csharp">var a = new HashSet&lt;int&gt; { 1, 2, 3, 4 };                                                             // исходное множество для проверок отношений
 
 Console.WriteLine(new HashSet&lt;int&gt; { 2, 1 }.SetEquals(new HashSet&lt;int&gt; { 1, 2 })); // True
 Console.WriteLine(new HashSet&lt;int&gt; { 1, 2 }.IsSubsetOf(a));            // True  ⊆
@@ -183,20 +183,20 @@ True</code></pre>
     <p>Как и у словаря, у множества есть внутренние корзины: их можно заказать заранее и ужать после
       заполнения.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var set = new HashSet&lt;int&gt;();
+      <pre><code class="language-csharp">var set = new HashSet&lt;int&gt;();                                                          // пустое множество
 set.EnsureCapacity(100);       // корзины под 100 элементов — без промежуточных расширений
-set.Add(1);
+set.Add(1);                                                                                  // один элемент
 set.TrimExcess();              // ужать под фактический размер
 
-var array = new int[5];
+var array = new int[5];                                                                      // массив-приёмник
 set.CopyTo(array);             // копирование в массив
-Console.WriteLine(array[0] + " " + set.Comparer.GetType().Name);</code></pre>
+Console.WriteLine(array[0] + " " + set.Comparer.GetType().Name);                             // 1 и конкретный тип компаратора</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">1 GenericEqualityComparer`1</code></pre>
     </div>
     <p>Компаратор задаётся в конструкторе и решает, какие элементы считать одинаковыми:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var names = new HashSet&lt;string&gt;(StringComparer.OrdinalIgnoreCase) { "Аня" };
+      <pre><code class="language-csharp">var names = new HashSet&lt;string&gt;(StringComparer.OrdinalIgnoreCase) { "Аня" };   // сравнение без учёта регистра
 
 Console.WriteLine(names.Contains("АНЯ"));                          // True
 Console.WriteLine(new HashSet&lt;string&gt; { "Аня" }.Contains("АНЯ"));   // False</code></pre>
@@ -214,7 +214,7 @@ False</code></pre>
       нельзя (как и с <code>Dictionary</code>, глава 12). Если порядок нужен как часть контракта — берут
       <code>SortedSet&lt;T&gt;</code>. Он умеет всё то же плюс доступ к краям и диапазонам:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var sorted = new SortedSet&lt;int&gt; { 5, 1, 3 };
+      <pre><code class="language-csharp">var sorted = new SortedSet&lt;int&gt; { 5, 1, 3 };                                               // сортированное множество
 
 Console.WriteLine(string.Join(",", sorted));            // 1,3,5 — всегда по возрастанию
 Console.WriteLine(sorted.Min + " " + sorted.Max);       // 1 5
@@ -222,7 +222,7 @@ Console.WriteLine(string.Join(",", sorted.Reverse()));  // 5,3,1
 Console.WriteLine(string.Join(",", sorted.GetViewBetween(2, 4)));   // 3 — только из диапазона
 
 var view = sorted.GetViewBetween(1, 3);      // это ЖИВОЕ представление, а не копия
-sorted.Add(2);
+sorted.Add(2);                                                                                   // добавление видно через живое представление
 Console.WriteLine(string.Join(",", view));   // 1,2,3 — новый элемент виден во view</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">1,3,5
@@ -254,8 +254,8 @@ Console.WriteLine(string.Join(",", view));   // 1,2,3 — новый элеме�
       же чисел, по 2000 проверок «есть ли элемент» (элемент заведомо есть, то есть список каждый раз проходит
       почти до конца).</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var big = Enumerable.Range(0, 100_000).ToList();
-var bigSet = big.ToHashSet();
+      <pre><code class="language-csharp">var big = Enumerable.Range(0, 100_000).ToList();                                                  // сто тысяч чисел списком
+var bigSet = big.ToHashSet();                                                                     // то же содержимое множеством
 
 foreach (var x in Enumerable.Range(0, 2000)) big.Contains(99_999 - x);      // O(n) на проверку
 foreach (var x in Enumerable.Range(0, 2000)) bigSet.Contains(99_999 - x);   // ~O(1)</code></pre>
@@ -275,8 +275,8 @@ HashSet.Contains x2000:  0.08 ms</code></pre>
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed record Key { public int Id { get; set; } }   // хеш считается по Id
 
-var set = new HashSet&lt;Key&gt; { new Key { Id = 1 } };
-var key = set.First();
+var set = new HashSet&lt;Key&gt; { new Key { Id = 1 } };                            // ключ с Id 1
+var key = set.First();                                                              // достали сам объект-ключ
 
 key.Id = 2;                                        // хеш изменился
 
@@ -293,12 +293,12 @@ Console.WriteLine(set.Count + " " + set.Contains(key));       // 1 False</code><
       <code>HashSet</code> избыточен: он тратит память на возможность изменения и не защищает от случайной
       записи. Два варианта на такой случай:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var ids = new[] { 1, 1, 2 };
+      <pre><code class="language-csharp">var ids = new[] { 1, 1, 2 };                                                                              // дубли — для неизменяемых множеств
 
 FrozenSet&lt;int&gt; frozen = ids.ToFrozenSet();                  // System.Collections.Frozen (.NET 8)
 ImmutableHashSet&lt;int&gt; immutable = ids.ToImmutableHashSet(); // System.Collections.Immutable
 
-Console.WriteLine(frozen.Count + " (" + frozen.GetType().Name + ") " + immutable.Count);</code></pre>
+Console.WriteLine(frozen.Count + " (" + frozen.GetType().Name + ") " + immutable.Count);                  // 2 и 2 — размеры двух множеств плюс тип</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">2 (SmallValueTypeComparableFrozenSet`1) 2</code></pre>
     </div>
@@ -327,7 +327,7 @@ Console.WriteLine(frozen.Count + " (" + frozen.GetType().Name + ") " + immutable
         сравнивать.</li>
     </ul>
     <div class="codewrap">
-      <pre><code class="language-csharp">var s = new SortedSet&lt;NoCompare&gt;();
+      <pre><code class="language-csharp">var s = new SortedSet&lt;NoCompare&gt;();                   // тип без IComparable: сравнивать нечем
 s.Add(new NoCompare { Id = 1 });     // ✔ ошибки нет
 s.Add(new NoCompare { Id = 2 });     // ✘ нужно сравнение</code></pre>
       <p class="cap">Вывод</p>
