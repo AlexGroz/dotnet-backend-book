@@ -287,13 +287,13 @@ BaseDirectory   : /tmp/shop/bin/Debug/net8.0</code></pre>
     <div class="codewrap">
       <pre><code class="language-csharp">// using System.ComponentModel.DataAnnotations;
 
-public sealed class OrderOptions
+public sealed class OrderOptions                                                           // опции как обычный класс
 {
     [Range(1, 200)]                            // проверка — атрибутом
-    public int PageSize { get; init; } = 50;
+    public int PageSize { get; init; } = 50;                                               // значение по умолчанию
 }
 
-builder.Services
+builder.Services                                                                           // цепочка настройки опций
     .AddOptions&lt;OrderOptions&gt;()                        // 1) объявить опции класса
     .Bind(builder.Configuration.GetSection("Orders"))   // 2) секция → свойства
     .ValidateDataAnnotations()                          // 3) проверять атрибуты
@@ -346,7 +346,7 @@ DataAnnotation validation failed for 'OrderOptions' members: 'PageSize' with the
     </div>
     <p>Если атрибутов мало, есть <code>Validate</code> с предикатом и своим текстом ошибки (реальный вывод):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">.Validate(o =&gt; o.PageSize &gt; 0, "PageSize должен быть больше нуля")</code></pre>
+      <pre><code class="language-csharp">.Validate(o =&gt; o.PageSize &gt; 0, "PageSize должен быть больше нуля")   // своя проверка с сообщением</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-text">Microsoft.Extensions.Options.OptionsValidationException: PageSize должен быть больше нуля</code></pre>
@@ -355,10 +355,10 @@ DataAnnotation validation failed for 'OrderOptions' members: 'PageSize' with the
     <h2>Сервис, который пользуется настройками</h2>
     <p>В коде настройки запрашивают не классом, а обёрткой <code>IOptions&lt;T&gt;</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class OrderService(IOptions&lt;OrderOptions&gt; options)
+      <pre><code class="language-csharp">public sealed class OrderService(IOptions&lt;OrderOptions&gt; options)                        // снимок настроек на старте
 {
     private readonly OrderOptions _opt = options.Value;   // ← здесь настройки «появляются»
-    public int PageSize =&gt; _opt.PageSize;
+    public int PageSize =&gt; _opt.PageSize;                                                  // читаем готовое значение
 }</code></pre>
     </div>
     <p>Ни пути к файлу, ни ключей в сервисе нет — и это правильно: он просит готовый объект, а откуда тот
@@ -382,12 +382,12 @@ DataAnnotation validation failed for 'OrderOptions' members: 'PageSize' with the
     </ul>
     <p>Вариант с перезагрузкой выглядит так:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class OrderService(IOptionsMonitor&lt;OrderOptions&gt; options)
+      <pre><code class="language-csharp">public sealed class OrderService(IOptionsMonitor&lt;OrderOptions&gt; options)                     // монитор: реагирует на изменения
 {
     public int PageSize =&gt; options.CurrentValue.PageSize;   // читается при каждом обращении
 }
 
-builder.Services.AddScoped&lt;OrderService&gt;();</code></pre>
+builder.Services.AddScoped&lt;OrderService&gt;();                                                 // сервис из контейнера</code></pre>
     </div>
 
     <h2>Что за этим стоит: цепочка до файла</h2>
@@ -482,7 +482,7 @@ IValidateOptions`1           DataAnnotationValidateOptions`1           ← до�
     <p>Строка подключения — такой же ключ, только с префиксом <code>ConnectionStrings:</code>, и для неё есть
       метод-сокращение:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var cs = builder.Configuration.GetConnectionString("Default");
+      <pre><code class="language-csharp">var cs = builder.Configuration.GetConnectionString("Default");   // строка подключения из конфигурации
 // то же, что Configuration["ConnectionStrings:Default"]</code></pre>
     </div>
     <p>В демо-проекте этот ключ задан дважды: в базовом файле стоит прод-база, а файл окружения перекрывает её

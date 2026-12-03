@@ -87,16 +87,17 @@ CREATE INDEX outbox_pending_idx ON outbox (next_attempt) WHERE status = 'new';</
     </div>
     <p>Продюсер (обычный код обработки запроса):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">await using var tx = await db.Database.BeginTransactionAsync(ct);
+      <pre><code class="language-csharp">await using var tx = await db.Database.BeginTransactionAsync(ct);                 // одна транзакция на заказ и событие
 
-db.Orders.Add(order);
+db.Orders.Add(order);                                                             // сам заказ
+// событие в outbox — той же транзакцией
 db.Outbox.Add(new OutboxMessage
 {
     Type    = "order.created",
     Payload = JsonSerializer.SerializeToDocument(new { order.Id, order.Total })
 });
 
-await db.SaveChangesAsync(ct);
+await db.SaveChangesAsync(ct);                                                    // один SaveChanges на оба INSERT
 await tx.CommitAsync(ct);      // заказ и событие — одной транзакцией</code></pre>
     </div>
     <div class="box tip">
@@ -165,10 +166,11 @@ COMMIT;                       -- заказ и событие появились
       Ключевая деталь — <code>FOR UPDATE SKIP LOCKED</code>: строки блокируются на время обработки, но воркеры
       <strong>не мешают друг другу</strong> — каждый берёт свою пачку, а не ждёт чужую блокировку.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">protected override async Task ExecuteAsync(CancellationToken ct)
+      <pre><code class="language-csharp">protected override async Task ExecuteAsync(CancellationToken ct)                                         // воркер рассылки событий
 {
-    while (!ct.IsCancellationRequested)
+    while (!ct.IsCancellationRequested)                                                                  // цикл до остановки
     {
+        // берём только «свободные» строки
         var batch = await db.Outbox.FromSqlRaw("""
             SELECT * FROM outbox
             WHERE status = 'new' AND next_attempt &lt;= now()
@@ -233,7 +235,8 @@ await db.Accounts.Where(a =&gt; a.Id == id).ExecuteUpdateAsync(
 var inserted = await db.Inbox.AnyAsync(x =&gt; x.MessageId == messageId, ct);
 if (inserted) return;                                   // уже обрабатывали — выходим
 
-db.Inbox.Add(new InboxMessage { MessageId = messageId });
+db.Inbox.Add(new InboxMessage { MessageId = messageId });                                                    // отметка «обработано» в той же транзакции
+// эффект применяем вместе с отметкой
 await db.Accounts.Where(a =&gt; a.Id == id).ExecuteUpdateAsync(
     s =&gt; s.SetProperty(a =&gt; a.Balance, a =&gt; a.Balance - amount), ct);
 await db.SaveChangesAsync(ct);                          // запись в inbox и сам эффект — одной транзакцией</code></pre>

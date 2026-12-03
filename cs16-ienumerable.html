@@ -42,10 +42,10 @@ IEnumerable&lt;Order&gt; orders = new List&lt;Order&gt; { new() { Id = 1 }, new(
 IEnumerator&lt;Order&gt; e = orders.GetEnumerator();
 try
 {
-    while (e.MoveNext())
+    while (e.MoveNext())                                                                          // MoveNext: есть ли следующий элемент
     {
-        Order current = e.Current;
-        Console.WriteLine(current.Id);
+        Order current = e.Current;                                                                // взяли текущий
+        Console.WriteLine(current.Id);                                                            // обработали элемент
     }
 }
 finally
@@ -75,13 +75,13 @@ finally
     <p>Писать класс с <code>MoveNext</code> вручную не нужно: компилятор делает это за вас, если метод содержит
       <code>yield return</code>.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static IEnumerable&lt;int&gt; EvenNumbers(int limit)
+      <pre><code class="language-csharp">static IEnumerable&lt;int&gt; EvenNumbers(int limit)                                     // итератор: чётные числа до limit
 {
-    for (int i = 0; i &lt;= limit; i += 2)
+    for (int i = 0; i &lt;= limit; i += 2)                                               // шаг 2 — только чётные
         yield return i;             // «выдать значение и запомнить, где остановились»
 }
 
-foreach (var n in EvenNumbers(6))
+foreach (var n in EvenNumbers(6))                                                        // обход ленивой последовательности
     Console.WriteLine(n);           // 0, 2, 4, 6</code></pre>
     </div>
     <p>Компилятор превращает такой метод в <strong>машину состояний</strong>: она хранит текущую позицию и
@@ -97,8 +97,8 @@ foreach (var n in EvenNumbers(6))
     <p><code>Where</code>, <code>Select</code>, <code>OrderBy</code> <strong>ничего не выполняют</strong> в момент
       вызова — они строят описание запроса. Работа начинается при перечислении:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var query = numbers
-    .Where(n =&gt; { Console.WriteLine($"проверяю {n}"); return n % 2 == 0; });
+      <pre><code class="language-csharp">var query = numbers                                                               // запрос строится, но не выполняется
+    .Where(n =&gt; { Console.WriteLine($"проверяю {n}"); return n % 2 == 0; });   // печать показывает момент выполнения
 
 Console.WriteLine("запрос построен");       // ни одной проверки ещё не было
 
@@ -128,12 +128,12 @@ foreach (var n in query) { }                // вот теперь пошли п
         тот и отвечает за это <code>Dispose</code>.</li>
     </ul>
     <div class="codewrap">
-      <pre><code class="language-csharp">static IEnumerable&lt;string&gt; ReadLines(string path)
+      <pre><code class="language-csharp">static IEnumerable&lt;string&gt; ReadLines(string path)                          // итератор, читающий файл построчно
 {
     using var reader = new StreamReader(path);   // файл закроется при Dispose
-    string? line;
-    while ((line = reader.ReadLine()) is not null)
-        yield return line;
+    string? line;                                                                // сюда придёт очередная строка
+    while ((line = reader.ReadLine()) is not null)                               // null — конец файла
+        yield return line;                                                       // отдаём строку потребителю
 }
 
 // ✔ foreach гарантирует Dispose — файл не «утечёт»
@@ -184,20 +184,20 @@ foreach (var line in ReadLines("log.txt")) { … }</code></pre>
     <div class="codewrap">
       <pre><code class="language-csharp">// источник: итератор, который может ждать
 public async IAsyncEnumerable&lt;OrderRow&gt; StreamAsync(
-    [EnumeratorCancellation] CancellationToken ct = default)
+    [EnumeratorCancellation] CancellationToken ct = default)                              // токен придёт из WithCancellation
 {
-    await foreach (var order in db.Orders.AsAsyncEnumerable().WithCancellation(ct))
+    await foreach (var order in db.Orders.AsAsyncEnumerable().WithCancellation(ct))       // асинхронный обход по одной строке
     {
         yield return ToRow(order);        // отдаём по одному, не загружая всё в память
     }
 }
 
-static OrderRow ToRow(Order order)
-    =&gt; new OrderRow(order.Id, order.Total, order.CreatedAt);
+static OrderRow ToRow(Order order)                                                        // проекция строки БД в DTO
+    =&gt; new OrderRow(order.Id, order.Total, order.CreatedAt);                           // три поля — и всё
 
 // потребитель
 await foreach (var row in StreamAsync(ct))
-    await WriteAsync(row, ct);</code></pre>
+    await WriteAsync(row, ct);                                                            // пишем сразу, без буфера</code></pre>
     </div>
     <p><code>ToRow</code> — обычный метод-преобразователь: в LINQ то же делает
       <code>Select(order =&gt; …)</code>.</p>
@@ -265,9 +265,11 @@ var bad = repo.Query().Where(o =&gt; o.CreatedAt.Year == 2026).ToList();
 
 // ✔ наружу — только готовый результат или «безопасный» интерфейс
 public Task&lt;List&lt;Order&gt;&gt; GetForYearAsync(int year, CancellationToken ct) =&gt;
+    // нижняя граница года уйдёт в SQL
     db.Orders.Where(o =&gt; o.CreatedAt &gt;= new DateTime(year, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+                      // верхняя граница — исключительно
                       &amp;&amp; o.CreatedAt &lt; new DateTime(year + 1, 1, 1, 0, 0, 0, DateTimeKind.Utc))
-             .ToListAsync(ct);</code></pre>
+             .ToListAsync(ct);                                                                               // материализация: запрос выполняется здесь</code></pre>
       </div>
       <p>То же самое с <code>Include</code>, <code>AsNoTracking</code> и пагинацией: их «доклеивают» снаружи, и
         никто уже не отвечает за итоговый запрос. Подробно — .NET-книга, глава 24 (EF Core), и SQL-раздел про планы.</p>

@@ -37,7 +37,7 @@
     </div>
 
     <div class="codewrap">
-      <pre><code class="language-csharp">public async Task&lt;UserDto&gt; GetUserAsync(int id, CancellationToken ct)
+      <pre><code class="language-csharp">public async Task&lt;UserDto&gt; GetUserAsync(int id, CancellationToken ct)         // асинхронный метод целиком
 {
     var user = await _repo.GetByIdAsync(id, ct); // поток освобождён на время I/O
     return user;                                  // продолжение после завершения
@@ -50,7 +50,7 @@
     <p>«Не до конца» — это когда где-то в глубине асинхронный результат достают <strong>синхронно</strong>:</p>
     <div class="codewrap">
       <p class="cap">✘ async не до конца: синхронное ожидание внутри</p>
-      <pre><code class="language-csharp">public Order Get(int id)
+      <pre><code class="language-csharp">public Order Get(int id)                                                        // антипаттерн: синхронная обёртка
 {
     // .Result блокирует поток, пока не придёт ответ из базы
     return _repo.FindAsync(id).Result;
@@ -63,10 +63,10 @@ public Order Get2(int id) =&gt; _repo.FindAsync(id).GetAwaiter().GetResult();</c
       новые запросы встают в очередь — задержка растёт, начинаются таймауты.</p>
     <div class="codewrap">
       <p class="cap">✔ async до конца: ожидание не занимает поток</p>
-      <pre><code class="language-csharp">public async Task&lt;Order&gt; GetAsync(int id, CancellationToken ct)
+      <pre><code class="language-csharp">public async Task&lt;Order&gt; GetAsync(int id, CancellationToken ct)                         // по цепочке вызовов — только async
 {
     var order = await _repo.FindAsync(id, ct);   // поток освобождён на время запроса
-    return order;
+    return order;                                                                             // результат уходит в задачу
 }
 
 // и выше по стеку — тоже await, до самого эндпоинта
@@ -124,14 +124,14 @@ app.MapGet("/orders/{id:int}", async (int id, OrderService svc, CancellationToke
     <p>Токен идёт <strong>по цепочке вызовов</strong>: контроллер → сервис → репозиторий → EF Core / Npgsql /
       <code>HttpClient</code>. Каждый слой передаёт его дальше, а не создаёт свой:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">[HttpGet("/orders/{id:guid}")]
+      <pre><code class="language-csharp">[HttpGet("/orders/{id:guid}")]                                                                         // маршрут одиночного заказа
 public async Task&lt;IActionResult&gt; Get(Guid id, CancellationToken ct)   // ← токен дал фреймворк
 {
     var order = await _service.GetAsync(id, ct);                     // передали в сервис
-    return order is null ? NotFound() : Ok(order);
+    return order is null ? NotFound() : Ok(order);                                                     // 404 или 200
 }
 
-public Task&lt;Order?&gt; GetAsync(Guid id, CancellationToken ct) =&gt;
+public Task&lt;Order?&gt; GetAsync(Guid id, CancellationToken ct) =&gt;                                // без async: возвращаем задачу как есть
     _db.Orders.AsNoTracking().FirstOrDefaultAsync(o =&gt; o.Id == id, ct);   // и в EF Core
 
 // наружу (HTTP-зависимость) — тоже с токеном
@@ -165,9 +165,9 @@ cts.CancelAfter(TimeSpan.FromSeconds(2));      // «не дольше 2 секу
 
 try
 {
-    return await _client.GetStringAsync(url, cts.Token);
+    return await _client.GetStringAsync(url, cts.Token);                 // вызов с дедлайном
 }
-catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+catch (OperationCanceledException) when (!ct.IsCancellationRequested)    // отменил таймаут, а не клиент
 {
     // отменил таймаут, а не клиент → это ошибка зависимости, её можно повторить (гл. 27)
     throw new TimeoutException("зависимость не ответила за 2 с");

@@ -42,7 +42,7 @@ Console.WriteLine(name?.Length);           // ✔ null: вызова не был
     <h2>Оператор <code>?.</code>: вызвать, только если не null</h2>
     <p>Читается буквально: «<strong>если слева не null — вызови/прочитай; иначе верни null</strong>».</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">Check? _next = null;
+      <pre><code class="language-csharp">Check? _next = null;                                      // ссылки на следующее звено ещё нет
 
 // это:
 var result = _next?.Run(amount);
@@ -70,12 +70,12 @@ var result2 = _next is null ? null : _next.Run(amount);</code></pre>
 
     <h2>Родственные операторы</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">string? name = null;
+      <pre><code class="language-csharp">string? name = null;                                                         // nullable-ссылка без значения
 
 string a = name ?? "без имени";          // ?? — «если null, взять правое»
 name ??= "значение по умолчанию";        // ??= — присвоить, если null
 
-int? count = null;
+int? count = null;                                                           // nullable-значение
 int n = count ?? 0;                      // 0
 
 // «получить или упасть» — частая идиома в сервисах
@@ -83,7 +83,7 @@ var order = await repo.FindAsync(id) ?? throw new NotFoundException(id);
 
 // проверки без операторов
 if (order is null) { … }
-if (order is not null) { … }</code></pre>
+if (order is not null) { … }                                                 // противоположная проверка</code></pre>
     </div>
 
     <h2><code>!</code> — «я знаю, что тут не null»</h2>
@@ -97,7 +97,7 @@ if (order is not null) { … }</code></pre>
       <pre><code class="language-csharp">static int Len(string? s) =&gt; s!.Length;     // компилятор молчит
 static int Bad(string? s) =&gt; s.Length;      // а здесь предупредит
 
-Console.WriteLine(Len("abc"));
+Console.WriteLine(Len("abc"));                                             // 3 — обещание выполнено
 Console.WriteLine(Len(null));               // а теперь сломаем обещание</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">3
@@ -114,12 +114,12 @@ Unhandled exception. System.NullReferenceException: Object reference not set to 
       <code>First!.Value</code> даёт тот же <code>NullReferenceException</code> — проверено.</p>
     <p>Третий случай — <code>null!</code> у поля, которое заполняется позже:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">sealed class ReportService
+      <pre><code class="language-csharp">sealed class ReportService                                             // сервис с отложенной инициализацией
 {
     private string _name = null!;      // «поверь, я заполню в Init»
 
-    public void Init(string name) =&gt; _name = name;
-    public int Length() =&gt; _name.Length;
+    public void Init(string name) =&gt; _name = name;                  // здесь поле и заполняется
+    public int Length() =&gt; _name.Length;                            // без «!» компилятор ругался бы
 }</code></pre>
     </div>
     <p>Без <code>= null!</code> компилятор предупредит:
@@ -154,15 +154,15 @@ Unhandled exception. System.NullReferenceException: Object reference not set to 
       <code>private Check? _next</code>, если класса ещё нет?» Ответ: потому что поле — это <strong>ссылка</strong>,
       а не вложенный объект.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class Node
+      <pre><code class="language-csharp">public sealed class Node                                              // узел связного списка
 {
-    public int Value;
+    public int Value;                                                 // полезные данные узла
     public Node? Next;          // ✔ ссылка на тот же тип — законно
 }
 
-var first = new Node { Value = 1 };
-first.Next = new Node { Value = 2 };
-first.Next.Next = new Node { Value = 3 };
+var first = new Node { Value = 1 };                                   // первый узел
+first.Next = new Node { Value = 2 };                                  // за ним второй
+first.Next.Next = new Node { Value = 3 };                             // и третий
 
 // обход: идём по ссылкам, пока не дойдём до null
 for (var node = first; node is not null; node = node.Next)
@@ -184,23 +184,23 @@ for (var node = first; node is not null; node = node.Next)
     <h2>Как это работает в цепочке</h2>
     <p>Соберём цепочку из двух звеньев и посмотрим, что делает <code>_next?.Run(...)</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">abstract class Check
+      <pre><code class="language-csharp">abstract class Check                                                                                                       // звено цепочки проверок
 {
     private Check? _next;                                  // ссылка на следующее звено
-    public Check Next(Check next) { _next = next; return next; }
+    public Check Next(Check next) { _next = next; return next; }                                                           // вернул next — удобно строить цепочку
 
-    public string? Run(int amount)
+    public string? Run(int amount)                                                                                         // null — значит «ошибки нет»
     {
-        var error = Validate(amount);
+        var error = Validate(amount);                                                                                      // спросили своё правило
         if (error is not null) return error;               // 1) нашли проблему — остановились
         return _next?.Run(amount);                         // 2) иначе — спросили следующее звено
     }
 
-    protected abstract string? Validate(int amount);
+    protected abstract string? Validate(int amount);                                                                       // правило конкретного звена
 }
 
-sealed class Positive : Check { protected override string? Validate(int a) =&gt; a &lt;= 0 ? "сумма ≤ 0" : null; }
-sealed class Limit    : Check { protected override string? Validate(int a) =&gt; a &gt; 1000 ? "больше лимита" : null; }
+sealed class Positive : Check { protected override string? Validate(int a) =&gt; a &lt;= 0 ? "сумма ≤ 0" : null; }         // правило первого звена
+sealed class Limit    : Check { protected override string? Validate(int a) =&gt; a &gt; 1000 ? "больше лимита" : null; }   // правило второго звена
 
 var chain = new Positive();          // первое звено
 chain.Next(new Limit());             // прицепили второе
