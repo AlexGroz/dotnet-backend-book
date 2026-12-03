@@ -236,29 +236,29 @@
       <code>[HttpGet]</code>, <code>[ProducesResponseType]</code> и XML-комментарии.</p>
     <div class="codewrap">
       <p class="cap">Program.cs: регистрация генератора и раздача документа</p>
-      <pre><code class="language-csharp">using Microsoft.OpenApi.Models;
+      <pre><code class="language-csharp">using Microsoft.OpenApi.Models;                                                                     // OpenApiInfo и OpenApiSchema живут здесь
 
-var builder = WebApplication.CreateBuilder(args);
+var builder = WebApplication.CreateBuilder(args);                                                   // обычный хост приложения
 
 // собираем метаданные эндпоинтов: из них потом строится документ
 builder.Services.AddEndpointsApiExplorer();
 // генератор OpenAPI-документа; версия и заголовок попадают в блок info
 builder.Services.AddSwaggerGen(c =&gt;
 {
-    c.SwaggerDoc("v1", new OpenApiInfo { Title = "Orders API", Version = "v1" });
+    c.SwaggerDoc("v1", new OpenApiInfo { Title = "Orders API", Version = "v1" });                   // имя документа, заголовок и версия
     // без этой строки Swashbuckle опишет decimal как {"type":"number","format":"double"},
     // и клиент из документа получит double вместо decimal
     c.MapType&lt;decimal&gt;(() =&gt; new OpenApiSchema { Type = "number", Format = "decimal" });
     // схема авторизации: попадёт в components.securitySchemes
     c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
     {
-        Type = SecuritySchemeType.Http,
-        Scheme = "bearer",
-        BearerFormat = "JWT"
+        Type = SecuritySchemeType.Http,                                                             // схема авторизации — HTTP
+        Scheme = "bearer",                                                                          // именно bearer-токен
+        BearerFormat = "JWT"                                                                        // подсказка клиенту: это JWT
     });
 });
 
-var app = builder.Build();
+var app = builder.Build();                                                                          // собираем приложение
 // JSON-документ по адресу /swagger/v1/swagger.json
 app.UseSwagger();
 // и отдельно — интерактивный UI на /swagger: сам он документ не генерирует
@@ -308,11 +308,11 @@ app.MapPost("/api/v1/orders", (OrderCreate req) =&gt;
     {
         // дубликат по customerId+total — конфликт
         if (orders.Any(o =&gt; o.CustomerId == req.CustomerId &amp;&amp; o.Total == req.Total))
-            return Results.Problem(statusCode: 409, title: "Заказ уже есть");
-        var order = new Order(orders.Count + 1, req.Total, req.Currency ?? "RUB", req.CustomerId,
-            DateTime.UtcNow);
-        orders.Add(order);
-        return Results.Created($"/api/v1/orders/{order.Id}", order);
+            return Results.Problem(statusCode: 409, title: "Заказ уже есть");                       // 409 + problem+json
+        var order = new Order(orders.Count + 1, req.Total, req.Currency ?? "RUB", req.CustomerId,   // новый заказ; валюта по умолчанию — RUB
+            DateTime.UtcNow);                                                                       // время создания — UTC
+        orders.Add(order);                                                                          // сохранили в список
+        return Results.Created($"/api/v1/orders/{order.Id}", order);                                // 201 + Location + тело
     })
     .WithName("CreateOrder")                 // → operationId и имя метода в клиенте
     .WithSummary("Создаёт заказ")            // → summary
@@ -373,13 +373,13 @@ $ curl -s -w ' [%{http_code}]\n' http://127.0.0.1:5086/api/v1/orders/1
       сгенерированный по такому документу, к пустому ответу не готов. Лечится двумя штрихами:</p>
     <div class="codewrap">
       <p class="cap">Тот же эндпоинт, но с описанным поведением</p>
-      <pre><code class="language-csharp">app.MapGet("/api/v1/orders/{id:int}", (int id) =&gt;
-        orders.FirstOrDefault(o =&gt; o.Id == id) is { } order
+      <pre><code class="language-csharp">app.MapGet("/api/v1/orders/{id:int}", (int id) =&gt;                                           // тот же маршрут, но с типизированным результатом
+        orders.FirstOrDefault(o =&gt; o.Id == id) is { } order                                 // нашли — значит order не null
             ? Results.Ok(order)              // 200 + Order
             : Results.NotFound())             // 404: заказа нет
-    .WithName("GetOrder")
-    .WithSummary("Заказ по идентификатору")
-    .Produces&lt;Order&gt;(200)
+    .WithName("GetOrder")                                                                      // operationId для генератора клиента
+    .WithSummary("Заказ по идентификатору")                                                    // summary в документе
+    .Produces&lt;Order&gt;(200)                                                                // 200 и схема Order
     .ProducesProblem(404);                    // ← без этой строки 404 не попадёт в документ</code></pre>
     </div>
     <p>Проверено на стенде: с этим кодом в документе появляются <code>operationId: GetOrder</code> и
@@ -427,19 +427,20 @@ public double Total { get; set; }</code></pre>
       <p class="cap">Два заведомо некорректных запроса приняты</p>
       <pre><code class="language-bash"># total ниже минимума из документа (0.01) — всё равно 201
 $ curl -s -w ' [%{http_code}]\n' -X POST -H 'Content-Type: application/json' \
-    -d '{"customerId":7,"total":0.005}' http://127.0.0.1:5086/api/v1/orders
+    -d '{"customerId":7,"total":0.005}' http://127.0.0.1:5086/api/v1/orders                               # сумма 0.005 — потеряется, если decimal описан как double
 {"id":2,"total":0.005,"currency":"RUB","customerId":7,"createdAt":"2026-11-30T19:26:54.6070649Z"} [201]
 # обязательного customerId нет вовсе — и снова 201, поле стало нулём
 $ curl -s -w ' [%{http_code}]\n' -X POST -H 'Content-Type: application/json' \
-    -d '{"total":10}' http://127.0.0.1:5086/api/v1/orders
+    -d '{"total":10}' http://127.0.0.1:5086/api/v1/orders                                                 # customerId не передан — молча 0
 {"id":3,"total":10,"currency":"RUB","customerId":0,"createdAt":"2026-11-30T19:26:54.6225107Z"} [201]</code></pre>
     </div>
     <p>Зато объявленный <code>409</code> работает как обещано — потому что это <em>логика</em> обработчика, а не
       атрибут:</p>
     <div class="codewrap">
       <p class="cap">Конфликт: то, что действительно реализовано</p>
-      <pre><code class="language-bash">$ curl -s -w ' [%{http_code}]\n' -X POST -H 'Content-Type: application/json' \
-    -d '{"customerId":7,"total":0.005}' http://127.0.0.1:5086/api/v1/orders
+      <pre><code class="language-bash"># POST с заголовком Content-Type и выводом кода ответа
+$ curl -s -w ' [%{http_code}]\n' -X POST -H 'Content-Type: application/json' \
+    -d '{"customerId":7,"total":0.005}' http://127.0.0.1:5086/api/v1/orders                                  # тело запроса и адрес
 {"type":"https://tools.ietf.org/html/rfc9110#section-15.5.10","title":"Заказ уже есть","status":409} [409]</code></pre>
     </div>
     <div class="box danger">
@@ -500,12 +501,12 @@ $ curl -s -w ' [%{http_code}]\n' -X POST -H 'Content-Type: application/json' \
       положить в метаданные эндпоинта <code>ObsoleteAttribute</code> — <strong>не работает</strong>:</p>
     <div class="codewrap">
       <p class="cap">Проверка: пометили DELETE как устаревший через метаданные</p>
-      <pre><code class="language-csharp">app.MapDelete("/api/v1/orders/{id:int}", (int id) =&gt;
-        orders.RemoveAll(o =&gt; o.Id == id) &gt; 0 ? Results.NoContent() : Results.NotFound())
+      <pre><code class="language-csharp">app.MapDelete("/api/v1/orders/{id:int}", (int id) =&gt;                                           // удаление: 204 или 404
+        orders.RemoveAll(o =&gt; o.Id == id) &gt; 0 ? Results.NoContent() : Results.NotFound())   // удалили хоть один — 204
     .WithMetadata(new ObsoleteAttribute("удалим в v2"))   // ← в документ это не попадёт
-    .WithName("DeleteOrder")
-    .Produces(204)
-    .ProducesProblem(404);</code></pre>
+    .WithName("DeleteOrder")                                                                      // operationId
+    .Produces(204)                                                                                // 204 в документ
+    .ProducesProblem(404);                                                                        // и 404</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">В документе операции <code>DELETE</code> поля <code>deprecated</code> нет</p>
@@ -533,33 +534,33 @@ $ curl -s -w ' [%{http_code}]\n' -X POST -H 'Content-Type: application/json' \
       <pre><code class="language-csharp">// маркер: сам по себе ничего не делает, его читает фильтр ниже
 public sealed class DeprecatedAttribute(string reason) : Attribute
 {
-    public string Reason { get; } = reason;
+    public string Reason { get; } = reason;                                                         // причина устаревания
 }
 
 // фильтр вызывается для каждой операции при построении документа
 public sealed class DeprecatedFilter : IOperationFilter
 {
-    public void Apply(OpenApiOperation operation, OperationFilterContext context)
+    public void Apply(OpenApiOperation operation, OperationFilterContext context)                   // вызывается для каждой операции
     {
         // ищем маркер в метаданных конкретного эндпоинта
         operation.Deprecated = context.ApiDescription.ActionDescriptor.EndpointMetadata
-            .OfType&lt;DeprecatedAttribute&gt;().Any();
+            .OfType&lt;DeprecatedAttribute&gt;().Any();                                             // маркер есть — операция deprecated
     }
 }
 
 // регистрация фильтра — там же, где остальные настройки генератора
 builder.Services.AddSwaggerGen(c =&gt;
 {
-    c.SwaggerDoc("v1", new OpenApiInfo { Title = "Orders API", Version = "v1" });
-    c.MapType&lt;decimal&gt;(() =&gt; new OpenApiSchema { Type = "number", Format = "decimal" });
+    c.SwaggerDoc("v1", new OpenApiInfo { Title = "Orders API", Version = "v1" });                   // тот же документ v1
+    c.MapType&lt;decimal&gt;(() =&gt; new OpenApiSchema { Type = "number", Format = "decimal" });   // decimal — не double
     // свой фильтр: помечает операцию deprecated по маркеру в метаданных эндпоинта
     c.OperationFilter&lt;DeprecatedFilter&gt;();
     // схема авторизации: попадёт в components.securitySchemes
     c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
     {
-        Type = SecuritySchemeType.Http,
-        Scheme = "bearer",
-        BearerFormat = "JWT"
+        Type = SecuritySchemeType.Http,                                                             // HTTP-авторизация
+        Scheme = "bearer",                                                                          // bearer
+        BearerFormat = "JWT"                                                                        // JWT
     });
 });</code></pre>
 
@@ -579,7 +580,7 @@ error   [api-removed-without-deprecation] at old/swagger.json
         in API DELETE /api/v1/orders/{id}
                 API removed without deprecation
 
-$ echo $?
+$ echo $?                                                              # 1 — есть ломающее изменение
 1</code></pre>
     </div>
     <div class="box warn">
@@ -621,10 +622,10 @@ info    [response-optional-property-added] at new/swagger.json
     <p>Теперь тот же <code>DELETE</code>, но помеченный <code>deprecated</code> (как в предыдущем разделе):</p>
     <div class="codewrap">
       <p class="cap">Удаление устаревшей операции гейт пропускает</p>
-      <pre><code class="language-bash">$ ./oasdiff breaking old-deprecated/swagger.json new/swagger.json --fail-on ERR
+      <pre><code class="language-bash">$ ./oasdiff breaking old-deprecated/swagger.json new/swagger.json --fail-on ERR   # проверка на ломающие изменения
 No breaking changes to report, but the specs are different.
 Run 'oasdiff diff' to see structural differences.
-$ echo $?
+$ echo $?                                                                         # 0 — ломающих изменений нет
 0</code></pre>
     </div>
     <p>В <code>changelog</code> для этой пары уже <code>7 changes: 0 error, 0 warning, 7 info</code>. Смысл
@@ -674,8 +675,8 @@ $ echo $?
       <p class="cap">Генерация C#-клиента по скачанному документу</p>
       <pre><code class="language-bash"># openapi2csclient: документ → классы и методы
 $ nswag openapi2csclient /input:swagger.json /classname:OrdersClient /namespace:OrdersApi \
-    /output:gen1/OrdersClient.cs
-$ wc -l gen1/OrdersClient.cs
+    /output:gen1/OrdersClient.cs                                                              # куда положить сгенерированный клиент
+$ wc -l gen1/OrdersClient.cs                                                                  # сколько строк в клиенте
 727 gen1/OrdersClient.cs</code></pre>
     </div>
     <p>727 строк на четыре операции. Что внутри:</p>
@@ -691,40 +692,45 @@ $ wc -l gen1/OrdersClient.cs
     </ul>
     <div class="codewrap">
       <p class="cap">Фрагмент сгенерированного класса <code>Order</code></p>
-      <pre><code class="language-csharp">public partial class Order
+      <pre><code class="language-csharp">public partial class Order                                                                             // клиентская модель из документа
 {
+    // ID обязателен и не null
     [Newtonsoft.Json.JsonProperty("id", Required = Newtonsoft.Json.Required.DisallowNull,
-        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
-    public int Id { get; set; }
+        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]                                 // null в запрос не попадает
+    public int Id { get; set; }                                                                        // int в клиенте
 
+    // сумма тоже обязательна
     [Newtonsoft.Json.JsonProperty("total", Required = Newtonsoft.Json.Required.DisallowNull,
-        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]                                 // null в запрос не попадает
     public decimal Total { get; set; }            // "format": "decimal" → decimal, а не double
 
+    // валюта необязательна
     [Newtonsoft.Json.JsonProperty("currency", Required = Newtonsoft.Json.Required.Default,
-        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]                                 // null в запрос не попадает
     public string Currency { get; set; }          // "nullable": true → string без NRT-аннотаций
 
+    // дата создания обязательна
     [Newtonsoft.Json.JsonProperty("createdAt", Required = Newtonsoft.Json.Required.DisallowNull,
-        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]                                 // null в запрос не попадает
     public System.DateTimeOffset CreatedAt { get; set; }   // "format": "date-time" → DateTimeOffset
 }</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Тело запроса: границы из контракта превратились в <code>[Range]</code></p>
-      <pre><code class="language-csharp">[Newtonsoft.Json.JsonProperty("total", Required = Newtonsoft.Json.Required.DisallowNull,
-    NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
-[System.ComponentModel.DataAnnotations.Range(typeof(decimal), "0.01", "1000000")]
-public decimal Total { get; set; }</code></pre>
+      <pre><code class="language-csharp">// в request-модели total с ограничением
+[Newtonsoft.Json.JsonProperty("total", Required = Newtonsoft.Json.Required.DisallowNull,
+    NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]                         // null в запрос не попадает
+[System.ComponentModel.DataAnnotations.Range(typeof(decimal), "0.01", "1000000")]          // ограничение пришло из документа
+public decimal Total { get; set; }                                                         // decimal, потому что format = decimal</code></pre>
     </div>
     <p>Теперь код, который этим клиентом пользуется. Ни одного URL, ни одного имени поля:</p>
     <div class="codewrap">
       <p class="cap">Потребитель клиента (Program.cs консольного приложения)</p>
-      <pre><code class="language-csharp">using OrdersApi;
+      <pre><code class="language-csharp">using OrdersApi;                                                                                 // пространство имён сгенерированного клиента
 
 // клиент, сгенерированный из документа: ни одного URL и JSON-поля руками
 var http = new HttpClient();
-var client = new OrdersClient("http://127.0.0.1:5086", http);
+var client = new OrdersClient("http://127.0.0.1:5086", http);                                    // базовый адрес и HttpClient
 
 // создаём заказ: тело — сгенерированный класс OrderCreate из схемы документа
 var order = await client.CreateOrderAsync(new OrderCreate { CustomerId = 7, Total = 99.90m });
@@ -732,7 +738,7 @@ var order = await client.CreateOrderAsync(new OrderCreate { CustomerId = 7, Tota
 Console.WriteLine($"created id={order.Id} total={order.Total} currency={order.Currency}");
 // удаляем заказ: метод появился в клиенте из операции DELETE
 await client.DeleteOrderAsync(order.Id);
-Console.WriteLine($"deleted id={order.Id}");</code></pre>
+Console.WriteLine($"deleted id={order.Id}");                                                     // удалили — печатаем id</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Запуск против живого стенда</p>
@@ -748,9 +754,9 @@ deleted id=2</code></pre>
     <p>Прогоняем ту же команду по новому документу:</p>
     <div class="codewrap">
       <p class="cap">Клиент по контракту v2 — заметно короче</p>
-      <pre><code class="language-bash">$ nswag openapi2csclient /input:swagger-v2.json /classname:OrdersClient /namespace:OrdersApi \
-    /output:gen2/OrdersClient.cs
-$ wc -l gen1/OrdersClient.cs gen2/OrdersClient.cs
+      <pre><code class="language-bash">$ nswag openapi2csclient /input:swagger-v2.json /classname:OrdersClient /namespace:OrdersApi \   # генерация клиента из документа v2
+    /output:gen2/OrdersClient.cs                                                                 # файл результата
+$ wc -l gen1/OrdersClient.cs gen2/OrdersClient.cs                                                # сравниваем размеры двух клиентов
  727 gen1/OrdersClient.cs
  641 gen2/OrdersClient.cs</code></pre>
     </div>
@@ -850,8 +856,8 @@ found (are you missing a using directive or an assembly reference?)</code></pre>
       <pre><code class="language-csharp">// документ и UI — только в разработке: в проде это карта для атакующего
 if (app.Environment.IsDevelopment())
 {
-    app.UseSwagger();
-    app.UseSwaggerUI();
+    app.UseSwagger();                  // отдаёт JSON-документ
+    app.UseSwaggerUI();                // и UI поверх него
 }</code></pre>
     </div>
     <div class="codewrap">
@@ -859,7 +865,7 @@ if (app.Environment.IsDevelopment())
       <pre><code class="language-bash"># ASPNETCORE_ENVIRONMENT=Production — документа нет, API работает
 $ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5086/swagger/v1/swagger.json
 404
-$ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5086/api/v1/orders
+$ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5086/api/v1/orders             # код ответа на GET списка заказов
 200
 # ASPNETCORE_ENVIRONMENT=Development — документ на месте
 $ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5086/swagger/v1/swagger.json

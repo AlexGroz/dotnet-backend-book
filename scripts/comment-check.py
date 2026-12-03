@@ -29,17 +29,51 @@ MAX_SHOW = 6          # сколько примеров показывать н�
 MAX_LINE = 110        # обрезка длинных строк в отчёте
 
 
+def _depth_delta(code):
+    """Сколько ( и [ открыто минус закрыто — вне строковых литералов."""
+    depth = 0
+    quote = None
+    i = 0
+    while i < len(code):
+        c = code[i]
+        if quote:
+            if quote == '"' and code.startswith('\\"', i):
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+        if c in '"\'':
+            quote = c
+        elif c in '([':
+            depth += 1
+        elif c in ')]':
+            depth -= 1
+        i += 1
+    return depth
+
+
 def analyse_block(body, lang):
     """Строки без комментария: [(номер строки в блоке, текст)].
 
     Строка считается объяснённой, если комментарий стоит в конце этой же строки
     или отдельной строкой непосредственно перед ней (стиль «объяснение сверху»).
+
+    Для bash/console различаем команды и вывод: если в блоке есть строки, начинающиеся
+    с «$», то проверяются только они (и их продолжения с обратным слэшем) — остальное
+    это вывод команд, а не команды. Если стиля с «$» в блоке нет, проверяются все
+    непустые строки, кроме строк вывода, начинающихся с типичных признаков вывода.
     """
+    lines = body.split('\n')
+    dollar_style = any(l.strip().startswith('$') for l in lines)
     bad = []
     in_raw = False          # внутри """…"""
     in_verb = False         # внутри @"…"
     prev_explains = False   # предыдущая строка — комментарий целиком
-    for no, line in enumerate(body.split('\n'), 1):
+    prev_continuation = False   # предыдущая строка — команда с «\» на конце
+    bracket_depth = 0       # незакрытые ( и [ — строка внутри них считается продолжением
+    for no, line in enumerate(lines, 1):
         if in_raw:
             if '"""' in line:
                 in_raw = False
@@ -92,10 +126,20 @@ def analyse_block(body, lang):
             i += 1
 
         code = line[:code_end]
+        stripped = code.strip()
+        is_continuation = bracket_depth > 0   # строка внутри (...) или [...] — продолжение
+        bracket_depth = max(0, bracket_depth + _depth_delta(code))
+        is_command = True
+        if lang != 'csharp':
+            if dollar_style:
+                is_command = stripped.startswith('$') or prev_continuation
+            else:
+                is_command = bool(stripped)
         comment_only = has_comment and not code.strip()
-        if (not has_comment and not prev_explains
+        if (is_command and not is_continuation and not has_comment and not prev_explains
                 and not STRUCT_RE.match(code) and not KEYWORD_RE.match(code)):
             bad.append((no, line.strip()))
+        prev_continuation = stripped.endswith('\\')
         prev_explains = comment_only
     return bad
 

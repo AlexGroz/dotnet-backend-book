@@ -28,16 +28,16 @@
     <h2>Разминка: идея на пятнадцати строках</h2>
     <p>Представим, что мы уже написали свой код так, как удобно нам:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed record PaymentRequest(decimal Amount, string Currency);
+      <pre><code class="language-csharp">public sealed record PaymentRequest(decimal Amount, string Currency);                   // запрос: сумма и валюта, без деталей SDK
 
-public interface IPaymentGateway
+public interface IPaymentGateway                                                        // наш интерфейс: его видит приложение
 {
-    Task&lt;PaymentResult&gt; PayAsync(PaymentRequest request, CancellationToken ct);
+    Task&lt;PaymentResult&gt; PayAsync(PaymentRequest request, CancellationToken ct);   // единственный метод — асинхронный и с токеном
 }</code></pre>
     </div>
     <p>А платёжный SDK подрядчика выглядит так:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class LegacyPaymentSdk
+      <pre><code class="language-csharp">public sealed class LegacyPaymentSdk                                        // чужой SDK: так выглядит его API
 {
     // сумма — строкой, результат — int, ошибка — через out
     public int Charge(string amount, string currency, out string? error);
@@ -47,19 +47,19 @@ public interface IPaymentGateway
       Адаптер — класс, который реализует <code>IPaymentGateway</code> и внутри вызывает
       <code>Charge</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class LegacyPaymentAdapter : IPaymentGateway
+      <pre><code class="language-csharp">public sealed class LegacyPaymentAdapter : IPaymentGateway                                    // адаптер реализует наш интерфейс
 {
-    private readonly LegacyPaymentSdk _sdk;
-    public LegacyPaymentAdapter(LegacyPaymentSdk sdk) =&gt; _sdk = sdk;
+    private readonly LegacyPaymentSdk _sdk;                                                   // прячем чужой тип внутрь
+    public LegacyPaymentAdapter(LegacyPaymentSdk sdk) =&gt; _sdk = sdk;                       // SDK приходит снаружи
 
-    public Task&lt;PaymentResult&gt; PayAsync(PaymentRequest request, CancellationToken ct)
+    public Task&lt;PaymentResult&gt; PayAsync(PaymentRequest request, CancellationToken ct)   // наша сигнатура
     {
-        ct.ThrowIfCancellationRequested();
-        var amount = request.Amount.ToString("0.00", CultureInfo.InvariantCulture);
-        var id = _sdk.Charge(amount, request.Currency, out var error);
-        return Task.FromResult(error is null
-            ? new PaymentResult(true, $"TX-{id}", null)
-            : new PaymentResult(false, null, error));
+        ct.ThrowIfCancellationRequested();                                                    // отмена проверяется до вызова SDK
+        var amount = request.Amount.ToString("0.00", CultureInfo.InvariantCulture);           // decimal превращается в строку с точкой
+        var id = _sdk.Charge(amount, request.Currency, out var error);                        // вызов чужого метода
+        return Task.FromResult(error is null                                                  // результат SDK переводим в нашу модель
+            ? new PaymentResult(true, $"TX-{id}", null)                                       // успех: номер транзакции
+            : new PaymentResult(false, null, error));                                         // отказ: код ошибки как есть
     }
 }</code></pre>
     </div>
@@ -77,14 +77,14 @@ public interface IPaymentGateway
       нельзя менять: он <code>sealed</code>, синхронный, сумма приходит строкой, ошибка — через
       <code>out</code>.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class LegacyPaymentSdk
+      <pre><code class="language-csharp">public sealed class LegacyPaymentSdk                                                                               // настоящая реализация SDK
 {
-    private int _seq = 1000;
-    public int Charge(string amount, string currency, out string? error)
+    private int _seq = 1000;                                                                                       // счётчик номеров транзакций
+    public int Charge(string amount, string currency, out string? error)                                           // сумма строкой, ошибка — через out
     {
-        error = null;
-        if (decimal.Parse(amount, CultureInfo.InvariantCulture) &lt;= 0) { error = "invalid_amount"; return 0; }
-        if (currency == "XXX") { error = "unsupported_currency"; return 0; }
+        error = null;                                                                                              // по умолчанию ошибки нет
+        if (decimal.Parse(amount, CultureInfo.InvariantCulture) &lt;= 0) { error = "invalid_amount"; return 0; }   // нулевая сумма — отказ
+        if (currency == "XXX") { error = "unsupported_currency"; return 0; }                                       // неизвестная валюта — отказ
         return ++_seq;                                  // номер транзакции
     }
 }</code></pre>
@@ -105,12 +105,12 @@ public interface IPaymentGateway
     </ul>
     <p>Наш контракт — то, как хотим работать мы. Заметьте: здесь нет ни одного типа из SDK.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed record PaymentRequest(decimal Amount, string Currency);
-public sealed record PaymentResult(bool Success, string? TransactionId, string? ErrorCode);
+      <pre><code class="language-csharp">public sealed record PaymentRequest(decimal Amount, string Currency);                         // запрос в наших терминах
+public sealed record PaymentResult(bool Success, string? TransactionId, string? ErrorCode);   // результат в наших терминах
 
-public interface IPaymentGateway
+public interface IPaymentGateway                                                              // интерфейс-порт
 {
-    Task&lt;PaymentResult&gt; PayAsync(PaymentRequest request, CancellationToken ct);
+    Task&lt;PaymentResult&gt; PayAsync(PaymentRequest request, CancellationToken ct);         // асинхронный метод с токеном отмены
 }</code></pre>
     </div>
     <ul>
@@ -132,19 +132,19 @@ public interface IPaymentGateway
     <p>Самый распространённый вариант — <strong>объектный адаптер</strong>: наш класс <em>содержит</em>
       экземпляр SDK и делегирует ему работу.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class LegacyPaymentAdapter : IPaymentGateway
+      <pre><code class="language-csharp">public sealed class LegacyPaymentAdapter : IPaymentGateway                                    // адаптер целиком
 {
-    private readonly LegacyPaymentSdk _sdk;
-    public LegacyPaymentAdapter(LegacyPaymentSdk sdk) =&gt; _sdk = sdk;
+    private readonly LegacyPaymentSdk _sdk;                                                   // зависимость на чужой тип
+    public LegacyPaymentAdapter(LegacyPaymentSdk sdk) =&gt; _sdk = sdk;                       // внедряем SDK
 
-    public Task&lt;PaymentResult&gt; PayAsync(PaymentRequest request, CancellationToken ct)
+    public Task&lt;PaymentResult&gt; PayAsync(PaymentRequest request, CancellationToken ct)   // порт: наша сигнатура
     {
-        ct.ThrowIfCancellationRequested();
-        var amount = request.Amount.ToString("0.00", CultureInfo.InvariantCulture);
-        var id = _sdk.Charge(amount, request.Currency, out var error);
-        return Task.FromResult(error is null
-            ? new PaymentResult(true, $"TX-{id}", null)
-            : new PaymentResult(false, null, error));
+        ct.ThrowIfCancellationRequested();                                                    // отмену проверяем сами
+        var amount = request.Amount.ToString("0.00", CultureInfo.InvariantCulture);           // формат суммы, который ждёт SDK
+        var id = _sdk.Charge(amount, request.Currency, out var error);                        // единственное место, где SDK используется
+        return Task.FromResult(error is null                                                  // синхронный ответ оборачиваем в Task
+            ? new PaymentResult(true, $"TX-{id}", null)                                       // успех
+            : new PaymentResult(false, null, error));                                         // ошибка
     }
 }</code></pre>
     </div>
@@ -184,24 +184,24 @@ public interface IPaymentGateway
     </div>
     <h2>Запускаем: успех, ошибка, отмена</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">var gateway = new LegacyPaymentAdapter(new LegacyPaymentSdk());
+      <pre><code class="language-csharp">var gateway = new LegacyPaymentAdapter(new LegacyPaymentSdk());                              // приложение видит только интерфейс
 
-var ok = await gateway.PayAsync(new PaymentRequest(1499m, "EUR"), CancellationToken.None);
-Console.WriteLine($"[1] success={ok.Success} txn={ok.TransactionId}");
+var ok = await gateway.PayAsync(new PaymentRequest(1499m, "EUR"), CancellationToken.None);   // обычная оплата
+Console.WriteLine($"[1] success={ok.Success} txn={ok.TransactionId}");                       // [1] success=True txn=TX-1001
 
-var bad = await gateway.PayAsync(new PaymentRequest(10m, "XXX"), CancellationToken.None);
-Console.WriteLine($"[2] success={bad.Success} code={bad.ErrorCode}");
+var bad = await gateway.PayAsync(new PaymentRequest(10m, "XXX"), CancellationToken.None);    // валюта, которую SDK не знает
+Console.WriteLine($"[2] success={bad.Success} code={bad.ErrorCode}");                        // [2] success=False code=unsupported_currency
 
-using var cts = new CancellationTokenSource();
-cts.Cancel();
+using var cts = new CancellationTokenSource();                                               // источник отмены
+cts.Cancel();                                                                                // отменяем сразу
 try
 {
-    await gateway.PayAsync(new PaymentRequest(10m, "EUR"), cts.Token);
-    Console.WriteLine("[3] отмена не сработала");
+    await gateway.PayAsync(new PaymentRequest(10m, "EUR"), cts.Token);                       // вызов с уже отменённым токеном
+    Console.WriteLine("[3] отмена не сработала");                                            // сюда не попадём
 }
-catch (OperationCanceledException)
+catch (OperationCanceledException)                                                           // ожидаемое исключение
 {
-    Console.WriteLine("[3] OperationCanceledException: SDK не вызывался");
+    Console.WriteLine("[3] OperationCanceledException: SDK не вызывался");                   // SDK действительно не тронули
 }</code></pre>
     </div>
     <p>Реальный вывод программы:</p>
@@ -236,14 +236,14 @@ catch (OperationCanceledException)
         <code>enum</code>, а незнакомый код превращают в <code>Unknown</code>, чтобы новая версия SDK не
         ломала обработку:</p>
       <div class="codewrap">
-        <pre><code class="language-csharp">public enum PaymentFailure { None, InsufficientFunds, CardDeclined, UnsupportedCurrency, Unknown }
+        <pre><code class="language-csharp">public enum PaymentFailure { None, InsufficientFunds, CardDeclined, UnsupportedCurrency, Unknown }   // наши коды ошибок вместо строк SDK
 
-public static PaymentFailure Map(string? code) =&gt; code switch
+public static PaymentFailure Map(string? code) =&gt; code switch                                     // перевод кода SDK в наш enum
 {
-    null =&gt; PaymentFailure.None,
-    "insufficient_funds" =&gt; PaymentFailure.InsufficientFunds,
-    "card_declined" =&gt; PaymentFailure.CardDeclined,
-    "unsupported_currency" =&gt; PaymentFailure.UnsupportedCurrency,
+    null =&gt; PaymentFailure.None,                                                                  // ошибки не было
+    "insufficient_funds" =&gt; PaymentFailure.InsufficientFunds,                                     // не хватило денег
+    "card_declined" =&gt; PaymentFailure.CardDeclined,                                               // карта отклонена
+    "unsupported_currency" =&gt; PaymentFailure.UnsupportedCurrency,                                 // валюта не поддерживается
     _ =&gt; PaymentFailure.Unknown          // важно: SDK может добавить новый код
 };</code></pre>
       </div>
@@ -258,12 +258,12 @@ public static PaymentFailure Map(string? code) =&gt; code switch
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed class LegacyRefundSdk                        // sealed — наследовать нельзя
 {
-    public string MakeRefund(decimal amount) =&gt; "R-77";
+    public string MakeRefund(decimal amount) =&gt; "R-77";                                  // метод чужого SDK
 }
 
 public sealed class LegacyRefundAdapter : LegacyRefundSdk, IRefundService   // так нельзя
 {
-    public string Refund(decimal amount) =&gt; MakeRefund(amount);
+    public string Refund(decimal amount) =&gt; MakeRefund(amount);                          // так нельзя: класс sealed
 }</code></pre>
     </div>
     <p>Компилятор не пропускает это — реальное сообщение сборки:</p>
@@ -276,9 +276,9 @@ public sealed class LegacyRefundAdapter : LegacyRefundSdk, IRefundService   // �
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed class LegacyRefundAdapter : IRefundService   // тот же приём, другой SDK
 {
-    private readonly LegacyRefundSdk _sdk;
-    public LegacyRefundAdapter(LegacyRefundSdk sdk) =&gt; _sdk = sdk;
-    public string Refund(decimal amount) =&gt; _sdk.MakeRefund(amount);
+    private readonly LegacyRefundSdk _sdk;                                               // композиция вместо наследования
+    public LegacyRefundAdapter(LegacyRefundSdk sdk) =&gt; _sdk = sdk;                    // SDK внедряется
+    public string Refund(decimal amount) =&gt; _sdk.MakeRefund(amount);                  // переименовали вызов
 }</code></pre>
     </div>
     <p>А для открытого класса <code>LegacyReportSdk</code> наследование работает. Проверяем оба варианта в
@@ -286,10 +286,10 @@ public sealed class LegacyRefundAdapter : LegacyRefundSdk, IRefundService   // �
     <div class="codewrap">
       <pre><code class="language-csharp">public class LegacyReportSdk                               // не sealed — можно наследовать
 {
-    public virtual string BuildReport(int rows) =&gt; $"report({rows} rows)";
+    public virtual string BuildReport(int rows) =&gt; $"report({rows} rows)";                 // метод, который можно переопределить
 }
 
-public sealed class LegacyReportAdapter : LegacyReportSdk, IReportService
+public sealed class LegacyReportAdapter : LegacyReportSdk, IReportService                     // здесь наследование допустимо
 {
     public string GetReport(int rows) =&gt; BuildReport(rows);   // переименовали вызов
 }</code></pre>
@@ -332,9 +332,9 @@ public sealed class LegacyReportAdapter : LegacyReportSdk, IReportService
       <code>IAsyncEnumerable&lt;T&gt;</code>, чтобы отдавать ответ потоком. Переходником служит маленький
       адаптер-итератор:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public static class AsyncEnumerableAdapter
+      <pre><code class="language-csharp">public static class AsyncEnumerableAdapter                                                         // адаптер синхронного источника в асинхронный
 {
-    public static async IAsyncEnumerable&lt;string&gt; ToAsync(IEnumerable&lt;string&gt; source)
+    public static async IAsyncEnumerable&lt;string&gt; ToAsync(IEnumerable&lt;string&gt; source)   // на входе — обычный IEnumerable
     {
         foreach (var item in source)                     // синхронный источник
         {
@@ -355,9 +355,9 @@ public sealed class LegacyReportAdapter : LegacyReportSdk, IReportService
         вызывающая сторона получает первый результат, не дожидаясь последнего.</li>
     </ul>
     <div class="codewrap">
-      <pre><code class="language-csharp">var sw = Stopwatch.StartNew();
-await foreach (var item in AsyncEnumerableAdapter.ToAsync(new[] { "a", "b", "c" }))
-    Console.WriteLine($"[6] {item} на {sw.ElapsedMilliseconds} мс");</code></pre>
+      <pre><code class="language-csharp">var sw = Stopwatch.StartNew();                                                        // таймер, чтобы паузы были видны
+await foreach (var item in AsyncEnumerableAdapter.ToAsync(new[] { "a", "b", "c" }))   // потребитель даже не знает про адаптер
+    Console.WriteLine($"[6] {item} на {sw.ElapsedMilliseconds} мс");                  // элементы приходят с интервалом ~50 мс</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-text">[6] a на 55 мс
@@ -382,15 +382,16 @@ so the cancellation token parameter from the generated 'IAsyncEnumerable&lt;&gt;
 will be unconsumed</code></pre>
       </div>
       <div class="codewrap">
-        <pre><code class="language-csharp">public static async IAsyncEnumerable&lt;string&gt; ToAsync(
+        <pre><code class="language-csharp">// вариант с отменой
+public static async IAsyncEnumerable&lt;string&gt; ToAsync(
     IEnumerable&lt;string&gt; source,
     [EnumeratorCancellation] CancellationToken ct)       // без атрибута токен не дойдёт
 {
-    foreach (var item in source)
+    foreach (var item in source)                                                           // перебираем источник
     {
         ct.ThrowIfCancellationRequested();               // проверяем на каждом шаге
-        await Task.Delay(50, ct);
-        yield return item;
+        await Task.Delay(50, ct);                                                          // пауза, прерываемая отменой
+        yield return item;                                                                 // отдаём элемент потребителю
     }
 }</code></pre>
       </div>
@@ -406,11 +407,11 @@ will be unconsumed</code></pre>
     <p>Самое приятное в адаптере — остальное приложение вообще не меняется: достаточно сказать контейнеру,
       какой класс стоит за интерфейсом.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var services = new ServiceCollection();
-services.AddSingleton&lt;LegacyPaymentSdk&gt;();
-services.AddSingleton&lt;IPaymentGateway, LegacyPaymentAdapter&gt;();
-using var provider = services.BuildServiceProvider();
-Console.WriteLine($"[7] DI: {provider.GetRequiredService&lt;IPaymentGateway&gt;().GetType().Name}");</code></pre>
+      <pre><code class="language-csharp">var services = new ServiceCollection();                                                                // минимальный контейнер
+services.AddSingleton&lt;LegacyPaymentSdk&gt;();                                                       // чужой SDK — singleton
+services.AddSingleton&lt;IPaymentGateway, LegacyPaymentAdapter&gt;();                                  // приложение просит интерфейс
+using var provider = services.BuildServiceProvider();                                                  // провайдер для проверки
+Console.WriteLine($"[7] DI: {provider.GetRequiredService&lt;IPaymentGateway&gt;().GetType().Name}");   // [7] DI: LegacyPaymentAdapter</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-text">[7] DI: LegacyPaymentAdapter</code></pre>
