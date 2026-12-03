@@ -63,19 +63,19 @@
       в руках</strong>. Методы возвращают не «позицию» или «индекс», а сам узел, и пока вы держите узел, вы
       можете вставлять и удалять рядом с ним за O(1), не ища ничего заново.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var list = new LinkedList&lt;string&gt;();
-list.AddLast("b");
-list.AddFirst("a");
-list.AddLast("c");
+      <pre><code class="language-csharp">var list = new LinkedList&lt;string&gt;();      // пустой двусвязный список
+list.AddLast("b");                        // O(1): «b» — единственный элемент
+list.AddFirst("a");                       // O(1): «a» встаёт перед «b»
+list.AddLast("c");                        // O(1): «c» уходит в хвост
 
 var nodeB = list.Find("b");        // O(n): проходит по списку и возвращает узел
 list.AddAfter(nodeB!, "b2");       // O(1): узел уже известен
 
-Console.WriteLine(string.Join(",", list));
-Console.WriteLine("Count=" + list.Count);
-Console.WriteLine("First=" + list.First!.Value + " Last=" + list.Last!.Value);
-Console.WriteLine("nodeB.Value=" + nodeB!.Value
-    + " Next=" + nodeB.Next!.Value + " Prev=" + nodeB.Previous!.Value);</code></pre>
+Console.WriteLine(string.Join(",", list));                                     // a,b,b2,c — обход от головы
+Console.WriteLine("Count=" + list.Count);                                      // Count=4 — размер хранится
+Console.WriteLine("First=" + list.First!.Value + " Last=" + list.Last!.Value);   // First=a Last=c — концы
+var neighbours = "Next=" + nodeB.Next!.Value + " Prev=" + nodeB.Previous!.Value;   // соседи узла: b2 и a
+Console.WriteLine("nodeB.Value=" + nodeB!.Value + " " + neighbours);               // b Next=b2 Prev=a</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">a,b,b2,c
 Count=4
@@ -132,15 +132,15 @@ nodeB.Value=b Next=b2 Prev=a</code></pre>
       берётся узел. Если его надо найти по значению, к O(1) добавляется O(n) на поиск, и вся выгода
       исчезает:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var list = new LinkedList&lt;string&gt;(new[] { "a", "b", "c" });
+      <pre><code class="language-csharp">var list = new LinkedList&lt;string&gt;(new[] { "a", "b", "c" });   // конструктор с готовой последовательностью
 
 // «удалить значение b» — это ДВА шага: найти (O(n)) и удалить (O(1))
-Console.WriteLine(list.Remove("b"));      // True
+Console.WriteLine(list.Remove("b"));      // True — нашли и удалили
 Console.WriteLine(list.Remove("нет"));    // False — и это не ошибка
 
 // а вот если узел сохранён заранее, повторные операции бесплатны
-var node = list.Find("c");
-Console.WriteLine(node!.List is not null ? "узел в списке" : "узел свободен");</code></pre>
+var node = list.Find("c");                                                        // O(n) — один поиск
+Console.WriteLine(node!.List is not null ? "узел в списке" : "узел свободен");     // узел помнит свой список</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">True
 False
@@ -167,17 +167,17 @@ False
       <code>List</code> становится <code>null</code>, а попытка использовать его в операциях списка даёт
       исключение (проверено на .NET 8):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var list = new LinkedList&lt;string&gt;(new[] { "a", "b", "c" });
-var nodeB = list.Find("b")!;
-list.Remove(nodeB);
+      <pre><code class="language-csharp">var list = new LinkedList&lt;string&gt;(new[] { "a", "b", "c" });   // три элемента
+var nodeB = list.Find("b")!;                                   // узел «b» — понадобится ниже
+list.Remove(nodeB);                                            // O(1): удаляем по узлу, не по значению
 
-Console.WriteLine("nodeB.List is null: " + (nodeB.List is null));
+Console.WriteLine("nodeB.List is null: " + (nodeB.List is null));   // True — узел отвязан от списка
 
-try { list.AddBefore(nodeB, "x"); }
-catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }
+try { list.AddBefore(nodeB, "x"); }                                // вставка узла, которого в списке нет
+catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }   // InvalidOperationException
 
-try { new LinkedList&lt;string&gt;().RemoveFirst(); }
-catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }</code></pre>
+try { new LinkedList&lt;string&gt;().RemoveFirst(); }                     // удаление из пустого списка
+catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }   // тоже исключение</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">nodeB.List is null: True
 InvalidOperationException: The LinkedList node does not belong to current LinkedList.
@@ -206,35 +206,35 @@ InvalidOperationException: The LinkedList is empty.</code></pre>
     <h2>Сколько это стоит: замер</h2>
     <p>Цифры важнее слов, поэтому — один и тот же миллион <code>int</code> в двух коллекциях:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">const int N = 1_000_000;
+      <pre><code class="language-csharp">const int N = 1_000_000;                                       // размер, на котором разница видна
 
 // память считаем вместе с созданием самой коллекции — иначе сравнение нечестное
-long before = GC.GetAllocatedBytesForCurrentThread();
-var list = new List&lt;int&gt;(N);
-for (int i = 0; i &lt; N; i++) list.Add(i);
-long listBytes = GC.GetAllocatedBytesForCurrentThread() - before;
+long before = GC.GetAllocatedBytesForCurrentThread();          // счётчик выделенной памяти
+var list = new List&lt;int&gt;(N);                                  // ёмкость задана: перераспределений не будет
+for (int i = 0; i &lt; N; i++) list.Add(i);                       // просто заполняем
+long listBytes = GC.GetAllocatedBytesForCurrentThread() - before;   // сколько ушло на List
 
-before = GC.GetAllocatedBytesForCurrentThread();
-var linked = new LinkedList&lt;int&gt;();
-for (int i = 0; i &lt; N; i++) linked.AddLast(i);
-long linkedBytes = GC.GetAllocatedBytesForCurrentThread() - before;
+before = GC.GetAllocatedBytesForCurrentThread();               // сбрасываем счётчик
+var linked = new LinkedList&lt;int&gt;();                            // без ёмкости: узлы создаются по одному
+for (int i = 0; i &lt; N; i++) linked.AddLast(i);                 // каждый AddLast — новый узел
+long linkedBytes = GC.GetAllocatedBytesForCurrentThread() - before; // сколько ушло на LinkedList
 
-static long SumList(List&lt;int&gt; xs) { long s = 0; foreach (var x in xs) s += x; return s; }
-static long SumLinked(LinkedList&lt;int&gt; xs) { long s = 0; foreach (var x in xs) s += x; return s; }
+static long SumList(List&lt;int&gt; xs) { long s = 0; foreach (var x in xs) s += x; return s; }        // сумма по массиву
+static long SumLinked(LinkedList&lt;int&gt; xs) { long s = 0; foreach (var x in xs) s += x; return s; } // по узлам
 
 SumList(list); SumLinked(linked);              // прогрев: JIT и кэши
 
-var sw = Stopwatch.StartNew();
-SumList(list);
-sw.Stop();
-var listMs = sw.Elapsed.TotalMilliseconds;
+var sw = Stopwatch.StartNew();                 // таймер на первый замер
+SumList(list);                                 // перебор List: элементы лежат подряд
+sw.Stop();                                     // фиксируем время
+var listMs = sw.Elapsed.TotalMilliseconds;     // и запоминаем его
 
-sw.Restart();
-SumLinked(linked);
-sw.Stop();
+sw.Restart();                                  // тот же таймер на второй замер
+SumLinked(linked);                             // перебор LinkedList: на каждом шаге переход по ссылке
+sw.Stop();                                     // фиксируем время
 
-Console.WriteLine($"перебор: List {listMs:F2} ms, LinkedList {sw.Elapsed.TotalMilliseconds:F2} ms");
-Console.WriteLine($"память:  List {listBytes / 1024 / 1024.0:F1} МБ, LinkedList {linkedBytes / 1024 / 1024.0:F1} МБ");</code></pre>
+Console.WriteLine($"перебор: List {listMs:F2} ms, LinkedList {sw.Elapsed.TotalMilliseconds:F2} ms");   // время
+Console.WriteLine($"память:  List {listBytes / 1024 / 1024.0:F1} МБ, LinkedList {linkedBytes / 1024 / 1024.0:F1} МБ");   // память</code></pre>
       <p class="cap">Вывод (net8.0, Release)</p>
       <pre><code class="language-text">перебор: List 0.85 ms, LinkedList 4.19 ms
 память:  List 3.8 МБ, LinkedList 45.8 МБ</code></pre>
@@ -253,43 +253,43 @@ Console.WriteLine($"память:  List {listBytes / 1024 / 1024.0:F1} МБ, Lin
       «самой свежей» и выбросить самую старую — всё без сдвигов. Словарь даёт первую, связный список — две
       другие, если хранить в словаре не значения, а <strong>узлы</strong>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class LruCache&lt;TKey, TValue&gt; where TKey : notnull
+      <pre><code class="language-csharp">public sealed class LruCache&lt;TKey, TValue&gt; where TKey : notnull   // TKey не null: он идёт ключом в Dictionary
 {
-    private readonly int _capacity;
-    private readonly Dictionary&lt;TKey, LinkedListNode&lt;(TKey Key, TValue Value)&gt;&gt; _map = new();
+    private readonly int _capacity;                                  // сколько записей держим
+    private readonly Dictionary&lt;TKey, LinkedListNode&lt;(TKey Key, TValue Value)&gt;&gt; _map = new();   // ключ → узел
     private readonly LinkedList&lt;(TKey Key, TValue Value)&gt; _order = new();   // голова — самый свежий
 
-    public LruCache(int capacity) =&gt; _capacity = capacity;
+    public LruCache(int capacity) =&gt; _capacity = capacity;            // ёмкость задаётся при создании
 
-    public IEnumerable&lt;TKey&gt; Keys =&gt; _order.Select(e =&gt; e.Key);
+    public IEnumerable&lt;TKey&gt; Keys =&gt; _order.Select(e =&gt; e.Key);        // ключи в порядке «свежести»
 
-    public TValue Get(TKey key)
+    public TValue Get(TKey key)                                       // чтение с повышением приоритета
     {
-        if (!_map.TryGetValue(key, out var node))
-            throw new KeyNotFoundException($"нет ключа {key}");
+        if (!_map.TryGetValue(key, out var node))                     // ищем узел за O(1)
+            throw new KeyNotFoundException($"нет ключа {key}");       // ключа нет — ошибка вызывающего
 
         _order.Remove(node);        // O(1): узел уже известен, искать не надо
         _order.AddFirst(node);      // теперь он самый свежий
-        return node.Value.Value;
+        return node.Value.Value;    // значение лежало в узле вместе с ключом
     }
 
-    public void Set(TKey key, TValue value)
+    public void Set(TKey key, TValue value)                           // запись и вытеснение
     {
-        if (_map.TryGetValue(key, out var node))
+        if (_map.TryGetValue(key, out var node))                      // ключ уже есть — обновляем
         {
-            _order.Remove(node);
-            _map.Remove(key);
+            _order.Remove(node);                                      // снимаем старую позицию
+            _map.Remove(key);                                         // и старое соответствие
         }
-        else if (_map.Count == _capacity)
+        else if (_map.Count == _capacity)                             // места нет — вытесняем
         {
             var oldest = _order.Last!;              // хвост — то, что дольше всего не трогали
-            _map.Remove(oldest.Value.Key);
-            _order.RemoveLast();
+            _map.Remove(oldest.Value.Key);          // убираем из словаря
+            _order.RemoveLast();                    // и из списка
         }
 
-        var fresh = new LinkedListNode&lt;(TKey, TValue)&gt;((key, value));
-        _order.AddFirst(fresh);
-        _map[key] = fresh;
+        var fresh = new LinkedListNode&lt;(TKey, TValue)&gt;((key, value));   // узел хранит и ключ, и значение
+        _order.AddFirst(fresh);                                         // он самый свежий
+        _map[key] = fresh;                                              // словарь указывает на этот узел
     }
 }</code></pre>
       <p class="cap">Проверка: ёмкость 2, «a» и «b», затем читаем «a», затем добавляем «c»</p>
@@ -307,21 +307,20 @@ b в кэше: False, a в кэше: True</code></pre>
     <p><strong>1. Найти середину за один проход.</strong> Соблазн — узнать <code>Count</code> и пройти
       <code>Count / 2</code> шагов, но это два прохода. Классика — «медленный и быстрый» указатели:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var nums = new LinkedList&lt;int&gt;(new[] { 1, 2, 3, 4, 5, 6 });
-Console.WriteLine("середина: " + Middle(nums));
+      <pre><code class="language-csharp">var nums = new LinkedList&lt;int&gt;(new[] { 1, 2, 3, 4, 5, 6 });   // чётная длина: средних два
+Console.WriteLine("середина: " + Middle(nums));                 // 4 — второй из двух средних
 
-static int Middle(LinkedList&lt;int&gt; list)
+static int Middle(LinkedList&lt;int&gt; list)                          // два указателя вместо подсчёта длины
 {
-    var slow = list.First!;
-    var fast = list.First!;
-
-    while (fast.Next is not null &amp;&amp; fast.Next.Next is not null)
+    var slow = list.First!;                                      // медленный идёт по одному
+    var fast = list.First!;                                      // быстрый — по два
+    while (fast.Next is not null &amp;&amp; fast.Next.Next is not null)   // пока быстрому есть куда шагнуть дважды
     {
         slow = slow.Next!;          // шаг 1
         fast = fast.Next.Next!;     // шаг 2
     }
 
-    return slow.Value;
+    return slow.Value;                                           // быстрый у хвоста — медленный в середине
 }</code></pre>
       <p class="cap">Вывод (у чётного списка берётся левая середина)</p>
       <pre><code class="language-text">середина: 3</code></pre>
@@ -345,19 +344,19 @@ static int Middle(LinkedList&lt;int&gt; list)
     <p><strong>2. Развернуть список.</strong> Здесь видно главное преимущество: узлы можно переставлять, не
       создавая новых объектов — ни одной аллокации на весь разворот:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var list = new LinkedList&lt;int&gt;(new[] { 1, 2, 3, 4 });
-Reverse(list);
-Console.WriteLine(string.Join(",", list));
+      <pre><code class="language-csharp">var list = new LinkedList&lt;int&gt;(new[] { 1, 2, 3, 4 });   // исходный порядок
+Reverse(list);                                           // разворот на месте, без нового списка
+Console.WriteLine(string.Join(",", list));               // 4,3,2,1
 
-static void Reverse(LinkedList&lt;int&gt; list)
+static void Reverse(LinkedList&lt;int&gt; list)                 // переставляем существующие узлы
 {
-    var node = list.First;
-    while (node is not null)
+    var node = list.First;                                // идём от головы
+    while (node is not null)                              // пока не дошли до конца
     {
         var next = node.Next;   // запомнили, иначе потеряем хвост
         list.Remove(node);      // O(1): узел уже в руках
         list.AddFirst(node);    // тот же самый узел, без new
-        node = next;
+        node = next;            // дальше по сохранённой ссылке
     }
 }</code></pre>
       <p class="cap">Вывод</p>

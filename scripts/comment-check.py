@@ -2,10 +2,12 @@
 '''Проверка правила «каждая значащая строка кода — с комментарием».
 
 Правило книги: в блоках language-csharp / language-bash / language-shell /
-language-console каждая значащая строка заканчивается комментарием (// или #).
+language-console каждая значащая строка объяснена комментарием (// или #) — в конце
+этой же строки или отдельной строкой непосредственно над ней.
 Значащей не считается строка, в которой после отрезания комментария остаются только
-скобки, запятые и точка с запятой ({, }, });), а также пустые строки и строки
-внутри многострочных строк (verbatim @"..." и raw string из трёх кавычек).
+скобки, запятые и точка с запятой ({, }, });), а также пустые строки, строки из одного
+ключевого слова (else, try, finally, do) и строки внутри многострочных строк
+(verbatim @"..." и raw string из трёх кавычек).
 Блоки language-text — это вывод, а не код, они не проверяются.
 
 Использование:
@@ -21,15 +23,22 @@ import sys
 
 BLOCK_RE = re.compile(r'<pre><code class="language-(csharp|bash|shell|console)">(.*?)</code></pre>', re.S)
 STRUCT_RE = re.compile(r'^[\s{}()\[\];,]*$')
+# Ключевые слова-«продолжения»: объяснение стоит у if/try выше, своей строке не нужно.
+KEYWORD_RE = re.compile(r'^\s*(else|try|finally|do)\s*$')
 MAX_SHOW = 6          # сколько примеров показывать на файл
 MAX_LINE = 110        # обрезка длинных строк в отчёте
 
 
 def analyse_block(body, lang):
-    """Строки без комментария: [(номер строки в блоке, текст)]."""
+    """Строки без комментария: [(номер строки в блоке, текст)].
+
+    Строка считается объяснённой, если комментарий стоит в конце этой же строки
+    или отдельной строкой непосредственно перед ней (стиль «объяснение сверху»).
+    """
     bad = []
     in_raw = False          # внутри """…"""
     in_verb = False         # внутри @"…"
+    prev_explains = False   # предыдущая строка — комментарий целиком
     for no, line in enumerate(body.split('\n'), 1):
         if in_raw:
             if '"""' in line:
@@ -40,6 +49,7 @@ def analyse_block(body, lang):
                 in_verb = False
             continue
         if lang == 'csharp' and line.lstrip().startswith('#'):
+            prev_explains = False
             continue        # директива препроцессора (#if, #nullable, …)
 
         has_comment = False
@@ -81,11 +91,12 @@ def analyse_block(body, lang):
                 quote = c
             i += 1
 
-        if has_comment:
-            continue        # строка закомментирована
-        if STRUCT_RE.match(line[:code_end]):
-            continue        # только скобки/запятые — комментировать нечего
-        bad.append((no, line.strip()))
+        code = line[:code_end]
+        comment_only = has_comment and not code.strip()
+        if (not has_comment and not prev_explains
+                and not STRUCT_RE.match(code) and not KEYWORD_RE.match(code)):
+            bad.append((no, line.strip()))
+        prev_explains = comment_only
     return bad
 
 

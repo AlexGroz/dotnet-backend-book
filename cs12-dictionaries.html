@@ -37,13 +37,13 @@
     <p>Записать в словарь можно двумя способами: индексатором <code>d[key] = value</code> или методом
       <code>d.Add(key, value)</code>. Ведут они себя по-разному, и в этом первая ловушка:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var byId = new Dictionary&lt;int, string&gt;();
+      <pre><code class="language-csharp">var byId = new Dictionary&lt;int, string&gt;();   // пустой словарь: ключ int, значение string
 
 byId[1] = "один";          // индексатор: вставит ИЛИ перезапишет — ошибки не будет
 byId.Add(2, "два");        // Add: вставит, а если ключ уже есть — исключение
 byId[1] = "ОДИН";          // ✔ тихо перезаписали значение
-Console.WriteLine(byId[1]);          // ОДИН
-Console.WriteLine(byId.Count);       // 2
+Console.WriteLine(byId[1]);          // ОДИН — чтение по ключу
+Console.WriteLine(byId.Count);       // 2 — записей две
 
 byId.Add(2, "снова");      // ✘ ключ занят</code></pre>
       <p class="cap">Вывод: исключение на последней строке</p>
@@ -56,7 +56,7 @@ been added. Key: 2</code></pre>
     <p>А теперь обратная сторона: <strong>чтение индексатором ключа, которого нет, бросает исключение, а не
       возвращает <code>null</code></strong>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">string v = byId[1];        // ✔ ОДИН
+      <pre><code class="language-csharp">string v = byId[1];        // ✔ ОДИН — ключ есть, вернулось значение
 string x = byId[3];        // ✘ падение</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">Unhandled exception. System.Collections.Generic.KeyNotFoundException:
@@ -68,13 +68,13 @@ The given key '3' was not present in the dictionary.</code></pre>
 
     <h2>Чтение без исключений: <code>TryGetValue</code>, <code>GetValueOrDefault</code></h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">if (byId.TryGetValue(1, out var name))
+      <pre><code class="language-csharp">if (byId.TryGetValue(1, out var name))            // один поиск: нашли — и сразу получили значение
     Console.WriteLine($"нашли: {name}");     // нашли: ОДИН
 else
-    Console.WriteLine("ключа нет");
+    Console.WriteLine("ключа нет");               // сюда попадаем, только если ключа нет
 
 // ✘ так делать не нужно: два поиска вместо одного
-if (byId.ContainsKey(1))
+if (byId.ContainsKey(1))                          // первый проход по хеш-таблице
 {
     string value = byId[1];                   // второй проход по хеш-таблице
 }
@@ -132,8 +132,8 @@ Console.WriteLine(byId.GetValueOrDefault(1, "нет"));        // ключ ес�
     <p>Отсюда главное ограничение: если <code>default</code> для типа — «нормальное» значение, то ответ
       «ключа нет» <strong>неотличим</strong> от ответа «ключ есть, значение по умолчанию»:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var counters = new Dictionary&lt;string, int&gt; { ["есть"] = 0 };
-var texts = new Dictionary&lt;string, string&gt; { ["есть"] = null };
+      <pre><code class="language-csharp">var counters = new Dictionary&lt;string, int&gt; { ["есть"] = 0 };      // ключ есть, значение 0
+var texts = new Dictionary&lt;string, string&gt; { ["есть"] = null };   // ключ есть, значение null
 
 Console.WriteLine(counters.GetValueOrDefault("есть"));            // 0 — ключ есть, значение 0
 Console.WriteLine(counters.GetValueOrDefault("нет"));             // 0 — ключа нет: то же самое
@@ -141,7 +141,7 @@ Console.WriteLine(texts.GetValueOrDefault("есть") ?? "null");     // null �
 Console.WriteLine(texts.GetValueOrDefault("нет") ?? "null");      // null — ключа нет
 
 // различить два случая можно только отдельной проверкой
-Console.WriteLine(counters.ContainsKey("есть") + " " + counters.ContainsKey("нет"));</code></pre>
+Console.WriteLine(counters.ContainsKey("есть") + " " + counters.ContainsKey("нет"));   // True False</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">0
 0
@@ -162,19 +162,19 @@ True False</code></pre>
       <code>Key</code> и <code>Value</code> (в примерах переменную обычно называют <code>kvp</code> — от
       <em>key-value pair</em>):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var hits = new Dictionary&lt;string, int&gt; { ["/a"] = 2 };
+      <pre><code class="language-csharp">var hits = new Dictionary&lt;string, int&gt; { ["/a"] = 2 };   // одна запись для примера
 
 // 1. полная форма: тип элемента указан явно
-foreach (KeyValuePair&lt;string, int&gt; kvp in hits)
-    Console.WriteLine(kvp.Key + " = " + kvp.Value);
+foreach (KeyValuePair&lt;string, int&gt; kvp in hits)          // Element — это KeyValuePair<,>
+    Console.WriteLine(kvp.Key + " = " + kvp.Value);       // читаем оба поля пары
 
 // 2. то же, но тип выведен — самая частая запись
-foreach (var kvp in hits)
-    Console.WriteLine(kvp.Key + " = " + kvp.Value);
+foreach (var kvp in hits)                                 // тот же обход, тип не пишем
+    Console.WriteLine(kvp.Key + " = " + kvp.Value);        // /a = 2 — результат тот же
 
 // 3. Deconstruct: пара раскладывается на две переменные
-foreach (var (url, count) in hits)
-    Console.WriteLine(url + " = " + count);</code></pre>
+foreach (var (url, count) in hits)                        // Key → url, Value → count
+    Console.WriteLine(url + " = " + count);                // /a = 2 — без обращения к полям пары</code></pre>
       <p class="cap">Вывод: три одинаковые строки</p>
       <pre><code class="language-text">/a = 2
 /a = 2
@@ -184,8 +184,8 @@ foreach (var (url, count) in hits)
       <code>KeyValuePair</code> раскладывает пару на ключ и значение. Порядок не произвольный: первая
       переменная получает <code>Key</code>, вторая — <code>Value</code>. Работает это и вне цикла:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var pair = new KeyValuePair&lt;string, int&gt;("/b", 5);
-var (key, value) = pair;
+      <pre><code class="language-csharp">var pair = new KeyValuePair&lt;string, int&gt;("/b", 5);   // пара — обычная структура
+var (key, value) = pair;                               // Deconstruct: Key и Value в переменные
 
 Console.WriteLine(key + " = " + value);      // /b = 5</code></pre>
     </div>
@@ -210,13 +210,13 @@ Console.WriteLine(byId.Count);                 // 0</code></pre>
       снова два прохода.</p>
     <p>Классическая идиома на <code>GetValueOrDefault</code> — <strong>счётчик без ветвления</strong>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var hits = new Dictionary&lt;string, int&gt;();
+      <pre><code class="language-csharp">var hits = new Dictionary&lt;string, int&gt;();      // счётчик по URL
 
-foreach (var url in new[] { "/a", "/b", "/a" })
+foreach (var url in new[] { "/a", "/b", "/a" })                // три обращения, /a повторяется
     hits[url] = hits.GetValueOrDefault(url) + 1;   // «нет ключа» = 0, дальше просто +1
 
-foreach (var (url, count) in hits)
-    Console.WriteLine($"{url} = {count}");</code></pre>
+foreach (var (url, count) in hits)                              // обход результата
+    Console.WriteLine($"{url} = {count}");                      // /a = 2, /b = 1</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">/a = 2
 /b = 1</code></pre>
@@ -230,13 +230,13 @@ foreach (var (url, count) in hits)
       обычно совпадает с порядком добавления, но стоит что-то удалить — и совпадение заканчивается:
       освободившуюся ячейку переиспользует следующий добавленный элемент.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var d = new Dictionary&lt;int, string&gt;();
-for (int i = 1; i &lt;= 5; i++) d[i] = "v" + i;
+      <pre><code class="language-csharp">var d = new Dictionary&lt;int, string&gt;();                 // пустой словарь
+for (int i = 1; i &lt;= 5; i++) d[i] = "v" + i;           // ключи 1..5 по порядку добавления
 
-d.Remove(1);
-d[6] = "v6";
+d.Remove(1);                                           // удалили первый
+d[6] = "v6";                                           // добавили шестой
 
-Console.WriteLine(string.Join(",", d.Keys));</code></pre>
+Console.WriteLine(string.Join(",", d.Keys));           // порядок не гарантирован: 2,3,4,5,6</code></pre>
       <p class="cap">Вывод (net8.0): шестёрка встала на место удалённой единицы</p>
       <pre><code class="language-text">6,2,3,4,5</code></pre>
     </div>
@@ -255,21 +255,21 @@ Console.WriteLine(string.Join(",", d.Keys));</code></pre>
     <p>Оба держат ключи отсортированными не «когда-нибудь при переборе», а всегда, поэтому перебор идёт по
       возрастанию ключа, а поиск и вставка стоят O(log n) вместо O(1):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var dict = new Dictionary&lt;int, string&gt; { [3] = "c", [1] = "a", [2] = "b" };
-var sortedDict = new SortedDictionary&lt;int, string&gt; { [3] = "c", [1] = "a", [2] = "b" };
-var sortedList = new SortedList&lt;int, string&gt; { [3] = "c", [1] = "a", [2] = "b" };
+      <pre><code class="language-csharp">var dict = new Dictionary&lt;int, string&gt; { [3] = "c", [1] = "a", [2] = "b" };                 // хеш-таблица
+var sortedDict = new SortedDictionary&lt;int, string&gt; { [3] = "c", [1] = "a", [2] = "b" };     // дерево по ключу
+var sortedList = new SortedList&lt;int, string&gt; { [3] = "c", [1] = "a", [2] = "b" };           // два массива
 
 Console.WriteLine(string.Join(",", dict.Keys));          // у Dictionary порядка нет
 Console.WriteLine(string.Join(",", sortedDict.Keys));    // всегда по возрастанию ключа
-Console.WriteLine(string.Join(",", sortedList.Keys));
+Console.WriteLine(string.Join(",", sortedList.Keys));    // 1,2,3 — тот же порядок, другая структура
 
 // обратный порядок задаётся компаратором (глава 11)
-var desc = new SortedDictionary&lt;int, string&gt;(Comparer&lt;int&gt;.Create((a, b) =&gt; b.CompareTo(a)));
-desc[1] = "a"; desc[2] = "b"; desc[3] = "c";
-Console.WriteLine(string.Join(",", desc.Keys));
+var desc = new SortedDictionary&lt;int, string&gt;(Comparer&lt;int&gt;.Create((a, b) =&gt; b.CompareTo(a)));   // b.CompareTo(a) — наоборот
+desc[1] = "a"; desc[2] = "b"; desc[3] = "c";                                                    // заполняем как обычно
+Console.WriteLine(string.Join(",", desc.Keys));                                                 // 3,2,1 — порядок задал компаратор
 
 // у SortedList есть доступ по номеру — он и есть массив
-Console.WriteLine(sortedList.Keys[0] + " = " + sortedList.Values[0]);</code></pre>
+Console.WriteLine(sortedList.Keys[0] + " = " + sortedList.Values[0]);   // 1 = a — первый по порядку</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">3,1,2
 1,2,3
@@ -307,19 +307,19 @@ Console.WriteLine(sortedList.Keys[0] + " = " + sortedList.Values[0]);</code></pr
       <pre><code class="language-csharp">var order = new List&lt;string&gt;();              // порядок вставки
 var byKey = new Dictionary&lt;string, int&gt;();   // поиск за ~O(1)
 
-void Set(string key, int value)
+void Set(string key, int value)               // один вход для обеих структур
 {
     if (!byKey.ContainsKey(key)) order.Add(key);   // новый ключ — в конец списка
     byKey[key] = value;                            // существующий — обновляем на месте
 }
 
-Set("a", 1); Set("b", 2); Set("c", 3); Set("a", 10);
+Set("a", 1); Set("b", 2); Set("c", 3); Set("a", 10);   // первый ключ повторяется — порядок не меняется
 
-Console.WriteLine(string.Join(" ", order.Select(k =&gt; k + "=" + byKey[k])));
+Console.WriteLine(string.Join(" ", order.Select(k =&gt; k + "=" + byKey[k])));   // a=10 b=2 c=3
 
-order.Remove("b");
-byKey.Remove("b");
-Console.WriteLine(string.Join(" ", order.Select(k =&gt; k + "=" + byKey[k])) + " | " + byKey.Count);</code></pre>
+order.Remove("b");                                     // убираем из списка порядка
+byKey.Remove("b");                                     // и из словаря значений
+Console.WriteLine(string.Join(" ", order.Select(k =&gt; k + "=" + byKey[k])) + " | " + byKey.Count);   // a=10 c=3 | 2</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">a=10 b=2 c=3
 a=10 c=3 | 2</code></pre>
@@ -338,8 +338,8 @@ a=10 c=3 | 2</code></pre>
     <div class="codewrap">
       <pre><code class="language-csharp">public record Key { public int Id { get; set; } }   // хеш считается по Id
 
-var key = new Key { Id = 1 };
-var map = new Dictionary&lt;Key, string&gt; { [key] = "a" };
+var key = new Key { Id = 1 };                       // ключ со «своим» хешем
+var map = new Dictionary&lt;Key, string&gt; { [key] = "a" };   // положили по хешу Id = 1
 
 key.Id = 2;                                        // хеш изменился — запись «уехала»
 
@@ -356,12 +356,12 @@ Console.WriteLine(map.TryGetValue(key, out _));    // False — найти её 
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed class MutableKey { public int Id { get; set; } }   // без Equals/GetHashCode
 
-var map = new Dictionary&lt;MutableKey, string&gt;();
-var key = new MutableKey { Id = 1 };
-map[key] = "a";
+var map = new Dictionary&lt;MutableKey, string&gt;();   // равенство — по ссылке
+var key = new MutableKey { Id = 1 };                // экземпляр-ключ
+map[key] = "a";                                     // хеш от ссылки, Id в нём не участвует
 
-key.Id = 2;
-Console.WriteLine(map.TryGetValue(key, out _));                       // True — хеш по ссылке
+key.Id = 2;                                         // меняем поле — хеш не изменился
+Console.WriteLine(map.TryGetValue(key, out _));                       // True — нашли по той же ссылке
 Console.WriteLine(map.ContainsKey(new MutableKey { Id = 2 }));        // False — «равный» не находится</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">True
@@ -375,9 +375,9 @@ False</code></pre>
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed record OrderKey(int Id);        // Id — init-only
 
-var map = new Dictionary&lt;OrderKey, string&gt;();
-var key = new OrderKey(1);
-map[key] = "a";
+var map = new Dictionary&lt;OrderKey, string&gt;(); // хеш по значению Id
+var key = new OrderKey(1);                    // ключ с Id = 1
+map[key] = "a";                               // положили по хешу 1
 
 Console.WriteLine(map.TryGetValue(key, out var value) + " " + value);   // True a
 
@@ -399,10 +399,10 @@ object initializer, or on 'this' or 'base' in an instance constructor or an 'ini
     <p><strong>2. Не делать ключом сам объект — брать его идентификатор.</strong> Так работает код с
       сущностями: меняются поля (сумма, статус), ключ — <code>Id</code> — остаётся.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var byId = new Dictionary&lt;int, Order&gt;();
-var order = new Order { Id = 7, Total = 100m };
+      <pre><code class="language-csharp">var byId = new Dictionary&lt;int, Order&gt;();          // ключ — int
+var order = new Order { Id = 7, Total = 100m };   // объект-значение
 
-byId[order.Id] = order;
+byId[order.Id] = order;                // ключ вычислен один раз: 7
 order.Total = 200m;                 // объект меняется — ключ нет
 
 Console.WriteLine(byId[7].Total);   // 200 — запись на месте</code></pre>
@@ -413,9 +413,9 @@ Console.WriteLine(byId[7].Total);   // 200 — запись на месте</cod
       <em>до</em> мутации и вставить заново под новым ключом. Уже испорченную запись удалить не получится:
       <code>Remove</code> ищет по тому же хешу, что и <code>TryGetValue</code>.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">map.Remove(key);         // ✔ пока ключ ещё «старый»
-key = key with { Id = 2 };
-map[key] = "a";
+      <pre><code class="language-csharp">map.Remove(key);             // ✔ пока ключ ещё «старый»
+key = key with { Id = 2 };   // «изменили» ключ: получился новый объект
+map[key] = "a";              // поэтому это добавление, а не перезапись
 
 Console.WriteLine(map.Count + " " + map.TryGetValue(key, out var v) + " " + v);   // 1 True a</code></pre>
       <p class="cap">Вывод</p>
@@ -427,12 +427,12 @@ Console.WriteLine(map.Count + " " + map.TryGetValue(key, out var v) + " " + v); 
       есть в перечислении, но недостижима и неудаляема.</p>
     <p>Второй инструмент — <strong>компаратор</strong>: он задаёт, какие ключи считать одинаковыми.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var byName = new Dictionary&lt;string, int&gt;(StringComparer.OrdinalIgnoreCase);
-byName["Аня"] = 1;
+      <pre><code class="language-csharp">var byName = new Dictionary&lt;string, int&gt;(StringComparer.OrdinalIgnoreCase);   // сравнение без учёта регистра
+byName["Аня"] = 1;                                                           // кладём ключ как есть
 
-Console.WriteLine(byName.TryGetValue("АНЯ", out var n) + " " + n);   // True 1
+Console.WriteLine(byName.TryGetValue("АНЯ", out var n) + " " + n);   // True 1 — нашлось в другом регистре
 
-var plain = new Dictionary&lt;string, int&gt; { ["Аня"] = 1 };
+var plain = new Dictionary&lt;string, int&gt; { ["Аня"] = 1 };   // обычный компаратор
 Console.WriteLine(plain.ContainsKey("АНЯ"));                        // False</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">True 1
@@ -451,7 +451,7 @@ False</code></pre>
       <em>какой именно</em> элемент взят. Полноценной модели заказа здесь нет: только два поля, которых хватает
       для примеров.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var orders = new[]
+      <pre><code class="language-csharp">var orders = new[]                     // три заказа
 {
     (Id: 1, Name: "a"),     // первый заказ
     (Id: 2, Name: "b"),     // второй
@@ -459,7 +459,7 @@ False</code></pre>
 };
 
 var byKey = orders.ToDictionary(o =&gt; o.Id);   // ✘ Id = 1 встречается дважды
-Console.WriteLine(byKey.Count);</code></pre>
+Console.WriteLine(byKey.Count);                // сюда не доходим: ToDictionary упадёт на дубле</code></pre>
       <p class="cap">Вывод: то же исключение, что у <code>Add</code></p>
       <pre><code class="language-text">Unhandled exception. System.ArgumentException: An item with the same key has already
 been added. Key: 1</code></pre>
@@ -481,8 +481,8 @@ been added. Key: 1</code></pre>
       применять <code>Select</code>). На наших трёх заказах групп получается две — по числу разных
       <code>Id</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">foreach (var g in orders.GroupBy(o =&gt; o.Id))
-    Console.WriteLine($"Key = {g.Key}: {string.Join(", ", g.Select(o =&gt; o.Name))}");</code></pre>
+      <pre><code class="language-csharp">foreach (var g in orders.GroupBy(o =&gt; o.Id))                                          // по группе на ключ
+    Console.WriteLine($"Key = {g.Key}: {string.Join(", ", g.Select(o =&gt; o.Name))}");  // Key = 1: a, c; Key = 2: b</code></pre>
       <p class="cap">Вывод: ключ группы — это <code>Id</code>, внутри — все элементы с этим <code>Id</code></p>
       <pre><code class="language-text">Key = 1: a, c
 Key = 2: b</code></pre>
@@ -503,8 +503,8 @@ Key = 2: b</code></pre>
     <p>Ошибка вернётся, если селектор ключа снова сделает ключи одинаковыми:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// группы уникальны по g.Key, но не по длине Name первого элемента: у групп 1 и 2 это 1 и 1
-var bad = orders.GroupBy(o =&gt; o.Id)
-                .ToDictionary(g =&gt; g.First().Name.Length, g =&gt; g.Key);</code></pre>
+var bad = orders.GroupBy(o =&gt; o.Id)                                    // две группы
+                .ToDictionary(g =&gt; g.First().Name.Length, g =&gt; g.Key);   // ✘ ключи длины совпали — исключение</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">Unhandled exception. System.ArgumentException: An item with the same key has already
 been added. Key: 1</code></pre>
@@ -525,7 +525,7 @@ Console.WriteLine(last[1]);                        // c — «последний
 Console.WriteLine(last[2]);                        // b — в группе один элемент
 
 // 3. на ключ приходится несколько значений — GroupBy + ToDictionary
-var grouped = orders.GroupBy(o =&gt; o.Id)
+var grouped = orders.GroupBy(o =&gt; o.Id)                 // снова две группы
                     .ToDictionary(g =&gt; g.Key,                // ключ — снова Id
                                   g =&gt; g.Select(o =&gt; o.Name) // значения — ВСЕ Name группы...
                                         .ToList());          // ...свёрнутые в List&lt;string&gt;
@@ -533,7 +533,7 @@ Console.WriteLine(string.Join(",", grouped[1]));             // a,c — оба �
 Console.WriteLine(string.Join(",", grouped[2]));             // b
 
 // 4. читать «по ключу → много значений» — сразу ILookup, без промежуточного словаря
-ILookup&lt;int, string&gt; lookup = orders.ToLookup(o =&gt; o.Id, o =&gt; o.Name);
+ILookup&lt;int, string&gt; lookup = orders.ToLookup(o =&gt; o.Id, o =&gt; o.Name);   // одна операция вместо двух
 Console.WriteLine(string.Join(",", lookup[1]));              // a,c — то же, что grouped[1]
 Console.WriteLine(lookup.Count);                             // 2 — число ключей, а не элементов
 Console.WriteLine(lookup[99].Count());                       // 0 — пустая последовательность, не null</code></pre>
@@ -573,12 +573,12 @@ Console.WriteLine(lookup[99].Count());                       // 0 — пуста
         один раз при старте.</li>
     </ul>
     <div class="codewrap">
-      <pre><code class="language-csharp">var cache = new ConcurrentDictionary&lt;int, int&gt;();
+      <pre><code class="language-csharp">var cache = new ConcurrentDictionary&lt;int, int&gt;();   // потокобезопасный словарь
 
-Console.WriteLine(cache.GetOrAdd(1, _ =&gt; 1));                  // 1 — положил
-Console.WriteLine(cache.GetOrAdd(1, _ =&gt; 999));                // 1 — уже есть, значение не меняется
-Console.WriteLine(cache.AddOrUpdate(1, 10, (_, old) =&gt; old + 10));  // 11 — «прочитать и изменить» атомарно
-Console.WriteLine(cache.TryRemove(1, out var rm) + " " + rm);   // True 11</code></pre>
+Console.WriteLine(cache.GetOrAdd(1, _ =&gt; 1));                        // 1 — ключа не было, положили
+Console.WriteLine(cache.GetOrAdd(1, _ =&gt; 999));                      // 1 — уже есть, значение не меняется
+Console.WriteLine(cache.AddOrUpdate(1, 10, (_, old) =&gt; old + 10));   // 11 — «прочитать и изменить» атомарно
+Console.WriteLine(cache.TryRemove(1, out var rm) + " " + rm);        // True 11 — сняли значение</code></pre>
     </div>
     <div class="box warn">
       <span class="t">Ловушка <code>GetOrAdd</code></span>

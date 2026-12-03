@@ -47,14 +47,14 @@
 
     <h2><code>Queue&lt;T&gt;</code>: <code>Peek</code> смотрит, <code>Dequeue</code> забирает</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">var q = new Queue&lt;string&gt;();
-q.Enqueue("первый");
-q.Enqueue("второй");
-q.Enqueue("третий");
+      <pre><code class="language-csharp">var q = new Queue&lt;string&gt;();                 // FIFO: кто первый вошёл, тот первый вышел
+q.Enqueue("первый");                          // в конец очереди
+q.Enqueue("второй");                          // за ним
+q.Enqueue("третий");                          // и последний
 
 Console.WriteLine(q.Count + " " + q.Peek() + " " + q.Count);   // 3 первый 3 — Peek НЕ удаляет
 Console.WriteLine(q.Dequeue() + " " + q.Count);                // первый 2 — Dequeue удалил
-Console.WriteLine(q.Contains("третий"));                       // True
+Console.WriteLine(q.Contains("третий"));                       // True — поиск по всей очереди
 Console.WriteLine(string.Join(",", q.ToArray()));              // второй,третий</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">3 первый 3
@@ -142,13 +142,14 @@ True
     <div class="box tip">
       <span class="t">Как посмотреть внутрь самому</span>
       <p>Поля приватные, но рефлексией их видно — годится только для экспериментов:</p>
-      <pre><code class="language-csharp">var t = typeof(Queue&lt;string&gt;);
-var flags = BindingFlags.NonPublic | BindingFlags.Instance;
-object? Field(string n) =&gt; t.GetField(n, flags)!.GetValue(q);
+      <pre><code class="language-csharp">var t = typeof(Queue&lt;string&gt;);                                // метаданные закрытого типа
+var flags = BindingFlags.NonPublic | BindingFlags.Instance;     // приватные поля экземпляра
+object? Field(string n) =&gt; t.GetField(n, flags)!.GetValue(q);    // локальная функция: поле по имени
 
-var arr = (string[])Field("_array")!;
-Console.WriteLine(string.Join(",", arr.Select(x =&gt; x ?? "·"))
-    + " head=" + Field("_head") + " tail=" + Field("_tail") + " size=" + Field("_size"));</code></pre>
+var arr = (string[])Field("_array")!;                                   // кольцевой буфер внутри очереди
+var slots = string.Join(",", arr.Select(x =&gt; x ?? "·"));                 // · — пустой слот массива
+var meta = " head=" + Field("_head") + " tail=" + Field("_tail") + " size=" + Field("_size");   // позиции и размер
+Console.WriteLine(slots + meta);                                        // что лежит в буфере и где границы</code></pre>
       <p>Имена полей — внутренняя деталь реализации: в другой версии .NET они могут называться иначе. Для
         понимания это не важно, важно что <code>head</code>, <code>tail</code> и <code>size</code> есть
         всегда.</p>
@@ -158,11 +159,11 @@ Console.WriteLine(string.Join(",", arr.Select(x =&gt; x ?? "·"))
     <p><code>Peek</code> и <code>Dequeue</code> на пустой коллекции бросают исключение, и текст у него общий
       для обычной и приоритетной очереди:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var empty = new Queue&lt;string&gt;();
-Console.WriteLine(empty.TryPeek(out _) + " " + empty.TryDequeue(out _));   // False False
+      <pre><code class="language-csharp">var empty = new Queue&lt;string&gt;();                                             // пустая очередь
+Console.WriteLine(empty.TryPeek(out _) + " " + empty.TryDequeue(out _));   // False False — без исключений
 
-try { empty.Dequeue(); }
-catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }</code></pre>
+try { empty.Dequeue(); }                                                     // Dequeue на пустой очереди
+catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }   // InvalidOperationException</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">False False
 InvalidOperationException: Queue empty.</code></pre>
@@ -170,7 +171,7 @@ InvalidOperationException: Queue empty.</code></pre>
     <p>Поэтому обработку в цикле пишут через <code>TryDequeue</code> — цикл закончится сам, когда очередь
       опустеет, и проверка <code>Count &gt; 0</code> не нужна:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">while (q.TryDequeue(out var item))
+      <pre><code class="language-csharp">while (q.TryDequeue(out var item))                      // TryDequeue: False, когда очередь опустела
     Console.WriteLine("обрабатываю: " + item);     // ровно столько итераций, сколько элементов</code></pre>
     </div>
 
@@ -178,14 +179,14 @@ InvalidOperationException: Queue empty.</code></pre>
     <p>Стек — та же идея, но с другого конца: <code>Push</code> кладёт наверх, <code>Pop</code> снимает
       верхний, <code>Peek</code> смотрит верхний, не снимая.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var stack = new Stack&lt;int&gt;();
-stack.Push(1);
-stack.Push(2);
-stack.Push(3);
+      <pre><code class="language-csharp">var stack = new Stack&lt;int&gt;();      // LIFO: последний вошёл — первый вышел
+stack.Push(1);                      // низ стека
+stack.Push(2);                      // выше
+stack.Push(3);                      // вершина
 
 Console.WriteLine(stack.Count + " " + stack.Peek() + " " + stack.Count);   // 3 3 3 — Peek не снимает
 Console.WriteLine(stack.Pop() + " " + stack.Count);                        // 3 2 — Pop снял
-Console.WriteLine(stack.Contains(1));                                      // True
+Console.WriteLine(stack.Contains(1));                                      // True — поиск от вершины
 Console.WriteLine(string.Join(",", stack.ToArray()));                      // 2,1 — сверху вниз</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">3 3 3
@@ -211,9 +212,9 @@ True
       </tbody>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">var s = new Stack&lt;int&gt;();
-try { s.Pop(); }
-catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }</code></pre>
+      <pre><code class="language-csharp">var s = new Stack&lt;int&gt;();                                                       // пустой стек
+try { s.Pop(); }                                                                 // Pop на пустом стеке
+catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }   // InvalidOperationException</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">InvalidOperationException: Stack empty.</code></pre>
     </div>
@@ -228,11 +229,11 @@ catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }<
       значение — массив детей, у листьев массив пустой. Ничего специфически «словарного» тут не происходит,
       это просто способ хранить граф в коде:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var tree = new Dictionary&lt;string, string[]&gt;
+      <pre><code class="language-csharp">var tree = new Dictionary&lt;string, string[]&gt;                  // граф в виде списков смежности
 {
-    ["A"] = new[] { "B", "C" }, ["B"] = new[] { "D" },
-    ["C"] = new[] { "E" },      ["D"] = Array.Empty&lt;string&gt;(),
-    ["E"] = Array.Empty&lt;string&gt;(),
+    ["A"] = new[] { "B", "C" }, ["B"] = new[] { "D" },          // у A два ребёнка, у B один
+    ["C"] = new[] { "E" },      ["D"] = Array.Empty&lt;string&gt;(),   // у C ребёнок E, D — лист
+    ["E"] = Array.Empty&lt;string&gt;(),                              // E — тоже лист
 };
 
 // A
@@ -268,28 +269,28 @@ catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }<
     <div class="codewrap">
       <pre><code class="language-csharp">// очередь: обход «в ширину» — уровень за уровнем
 var bfsOrder = new List&lt;string&gt;();       // тетрадка для ответа, к обходу не относится
-var q = new Queue&lt;string&gt;();
+var q = new Queue&lt;string&gt;();              // очередь узлов, которые ждут посещения
 q.Enqueue("A");                            // стартуем с корня
 while (q.TryDequeue(out var node))         // пока в очереди есть узлы
 {
     bfsOrder.Add(node);                    // посетили узел
     foreach (var child in tree[node])      // а его детей — в конец очереди
-        q.Enqueue(child);
+        q.Enqueue(child);                  // они будут посещены после всех текущих
 }
 
 // стек: обход «в глубину» — до самого низа, потом сосед
-var dfsOrder = new List&lt;string&gt;();
-var stack = new Stack&lt;string&gt;();
-stack.Push("A");
-while (stack.TryPop(out var node))
+var dfsOrder = new List&lt;string&gt;();        // результат второго обхода
+var stack = new Stack&lt;string&gt;();          // стек узлов-кандидатов
+stack.Push("A");                           // корень — первый
+while (stack.TryPop(out var node))         // пока стек не пуст
 {
-    dfsOrder.Add(node);
-    foreach (var child in tree[node])
+    dfsOrder.Add(node);                    // посетили узел
+    foreach (var child in tree[node])      // дети идут наверх стека
         stack.Push(child);                 // дети ложатся наверх — их возьмут сразу
 }
 
-Console.WriteLine(string.Join(" ", bfsOrder));
-Console.WriteLine(string.Join(" ", dfsOrder));</code></pre>
+Console.WriteLine(string.Join(" ", bfsOrder));   // A B C D E — уровень за уровнем
+Console.WriteLine(string.Join(" ", dfsOrder));   // A C E B D — вглубь, порядок задаёт стек</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">A B C D E
 A C E B D</code></pre>
@@ -348,17 +349,17 @@ A C E B D</code></pre>
     <p>С .NET 6 в BCL есть приоритетная очередь: при добавлении указываются элемент и его приоритет, а
       извлекается всегда <strong>минимальный</strong> приоритет.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var pq = new PriorityQueue&lt;string, int&gt;();
-pq.Enqueue("низкий", 5);
-pq.Enqueue("критичный", 1);
-pq.Enqueue("средний", 3);
+      <pre><code class="language-csharp">var pq = new PriorityQueue&lt;string, int&gt;();   // куча: меньшее число — выше приоритет
+pq.Enqueue("низкий", 5);                      // приоритет 5
+pq.Enqueue("критичный", 1);                   // приоритет 1 — выйдет первым
+pq.Enqueue("средний", 3);                     // приоритет 3
 
-Console.WriteLine(pq.Count + " " + pq.Peek() + " " + pq.Count);          // Peek не забирает
-Console.WriteLine(pq.TryPeek(out var e, out var p) + " " + e + "/" + p);
-Console.WriteLine(pq.TryDequeue(out var d, out var dp) + " " + d + "/" + dp);
+Console.WriteLine(pq.Count + " " + pq.Peek() + " " + pq.Count);                  // Peek не забирает
+Console.WriteLine(pq.TryPeek(out var e, out var p) + " " + e + "/" + p);         // элемент и приоритет
+Console.WriteLine(pq.TryDequeue(out var d, out var dp) + " " + d + "/" + dp);    // извлекли лучший
 
-pq.Enqueue("ещё-средний", 3);
-Console.WriteLine(string.Join(", ", pq.UnorderedItems.Select(i =&gt; i.Element + "(" + i.Priority + ")")));</code></pre>
+pq.Enqueue("ещё-средний", 3);                                                    // снова приоритет 3
+Console.WriteLine(string.Join(", ", pq.UnorderedItems.Select(i =&gt; i.Element + "(" + i.Priority + ")")));   // порядок кучи</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">3 критичный 3
 True критичный/1
@@ -388,18 +389,18 @@ True критичный/1
     <p>Два поведения, которые чаще всего удивляют:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// 1. Максимум вместо минимума — обратный компаратор (глава 11)
-var maxHeap = new PriorityQueue&lt;string, int&gt;(Comparer&lt;int&gt;.Create((a, b) =&gt; b.CompareTo(a)));
-maxHeap.Enqueue("a", 1); maxHeap.Enqueue("c", 3); maxHeap.Enqueue("b", 2);
-while (maxHeap.TryDequeue(out var el, out _)) Console.Write(el + " ");
+var maxHeap = new PriorityQueue&lt;string, int&gt;(Comparer&lt;int&gt;.Create((a, b) =&gt; b.CompareTo(a)));   // сравнение наоборот
+maxHeap.Enqueue("a", 1); maxHeap.Enqueue("c", 3); maxHeap.Enqueue("b", 2);                        // те же три элемента
+while (maxHeap.TryDequeue(out var el, out _)) Console.Write(el + " ");                            // c b a — по убыванию
 
 // 2. Равные приоритеты: порядок НЕ гарантирован — это куча, а не стабильная сортировка
-var same = new PriorityQueue&lt;string, int&gt;();
-same.Enqueue("первый", 1); same.Enqueue("второй", 1); same.Enqueue("третий", 1);
-var order = new List&lt;string&gt;();
-while (same.TryDequeue(out var el, out _)) order.Add(el);
+var same = new PriorityQueue&lt;string, int&gt;();                                                     // приоритет у всех 1
+same.Enqueue("первый", 1); same.Enqueue("второй", 1); same.Enqueue("третий", 1);                  // три равных
+var order = new List&lt;string&gt;();                                                                 // сюда соберём порядок
+while (same.TryDequeue(out var el, out _)) order.Add(el);                                        // вынимаем всё
 
-Console.WriteLine();
-Console.WriteLine(string.Join(",", order));</code></pre>
+Console.WriteLine();                                        // перевод строки после первого списка
+Console.WriteLine(string.Join(",", order));                 // порядок мог быть любым из шести</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">c b a
 первый,третий,второй</code></pre>
