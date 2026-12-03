@@ -52,30 +52,30 @@
     <div class="codewrap">
       <pre><code class="language-csharp">using (var file = File.OpenRead(path))     // Dispose вызовется на закрывающей скобке
 {
-    var buffer = new byte[1024];
-    file.Read(buffer);
+    var buffer = new byte[1024];           // буфер для чтения
+    file.Read(buffer);                     // читаем в буфер (перегрузка со Span)
 }   // ← здесь file.Dispose(), даже если внутри было исключение
 
 // во что это превращается:
-var file2 = File.OpenRead(path);
-try
+var file2 = File.OpenRead(path);           // открыли так же
+try                                        // тело using
 {
-    var buffer = new byte[1024];
-    file2.Read(buffer);
+    var buffer = new byte[1024];           // тот же буфер
+    file2.Read(buffer);                    // то же чтение
 }
-finally
+finally                                    // гарантированное освобождение
 {
-    file2?.Dispose();
+    file2?.Dispose();                      // вызывается всегда — и при исключении
 }</code></pre>
     </div>
     <p>Проверим, <em>когда</em> именно вызывается <code>Dispose</code> — с метками времени:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">using (new Probe("braces", sw))
+      <pre><code class="language-csharp">using (new Probe("braces", sw))                                          // Probe пишет в лог моменты Dispose
 {
-    Console.WriteLine($"[{sw.ElapsedMilliseconds,3} мс] внутри скобок");
-    Thread.Sleep(50);
+    Console.WriteLine($"[{sw.ElapsedMilliseconds,3} мс] внутри скобок");   // отметка «внутри»
+    Thread.Sleep(50);                                                     // имитация работы
 }
-Console.WriteLine($"[{sw.ElapsedMilliseconds,3} мс] после скобок");</code></pre>
+Console.WriteLine($"[{sw.ElapsedMilliseconds,3} мс] после скобок");       // здесь Dispose уже был</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-text">[  0 мс] старт
@@ -89,12 +89,12 @@ Console.WriteLine($"[{sw.ElapsedMilliseconds,3} мс] после скобок");
       текущего блока</strong> — того <code>{ }</code>, внутри которого стоит объявление. Не до конца строки и
       не до конца метода обязательно: до конца именно этого блока.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static void WithDeclaration(Stopwatch sw)
+      <pre><code class="language-csharp">static void WithDeclaration(Stopwatch sw)                  // вариант «using var»
 {
     using var p = new Probe("declaration", sw);      // объявили здесь
-    Console.WriteLine($"[{sw.ElapsedMilliseconds,3} мс] внутри метода");
-    Thread.Sleep(50);
-    Console.WriteLine($"[{sw.ElapsedMilliseconds,3} мс] метод заканчивается");
+    Console.WriteLine($"[{sw.ElapsedMilliseconds,3} мс] внутри метода");           // отметка «внутри»
+    Thread.Sleep(50);                                                              // работа
+    Console.WriteLine($"[{sw.ElapsedMilliseconds,3} мс] метод заканчивается");     // до Dispose
 }   // ← Dispose(p) только здесь</code></pre>
     </div>
     <div class="codewrap">
@@ -108,10 +108,10 @@ Console.WriteLine($"[{sw.ElapsedMilliseconds,3} мс] после скобок");
 
     <h3>1. Порядок Dispose — обратный порядку объявления</h3>
     <div class="codewrap">
-      <pre><code class="language-csharp">void Run()
+      <pre><code class="language-csharp">void Run()                          // две декларации в одном блоке
 {
-    using var a = new Probe("a");
-    using var b = new Probe("b");
+    using var a = new Probe("a");       // объявлен первым
+    using var b = new Probe("b");       // объявлен вторым
 }   // сначала b, потом a</code></pre>
     </div>
     <div class="codewrap">
@@ -123,10 +123,10 @@ Console.WriteLine($"[{sw.ElapsedMilliseconds,3} мс] после скобок");
 
     <h3>2. В цикле <code>using var</code> живёт до конца итерации</h3>
     <div class="codewrap">
-      <pre><code class="language-csharp">for (var i = 1; i &lt;= 3; i++)
+      <pre><code class="language-csharp">for (var i = 1; i &lt;= 3; i++)                               // три итерации
 {
-    using var c = new Probe($"c{i}");
-    Console.WriteLine($"   итерация {i}, до конца блока");
+    using var c = new Probe($"c{i}");                       // ресурс создаётся в теле цикла
+    Console.WriteLine($"   итерация {i}, до конца блока");   // работа с ним
 }   // ← Dispose на каждой итерации</code></pre>
     </div>
     <div class="codewrap">
@@ -143,12 +143,12 @@ Dispose: Dispose(c1), Dispose(c2), Dispose(c3)</code></pre>
       <strong>держится до конца блока</strong>, включая ожидания, HTTP-вызовы и <code>Task.Delay</code>.
       Замер на том же <code>Probe</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">for (var i = 1; i &lt;= 2; i++)
+      <pre><code class="language-csharp">for (var i = 1; i &lt;= 2; i++)                          // две итерации
 {
     using var db = new Probe($"db-итерация-{i}", sw);   // объявили в начале
-    Console.WriteLine($"итерация {i}: работа");
+    Console.WriteLine($"итерация {i}: работа");         // полезная работа
     Thread.Sleep(100);                                  // «сон» внутри области жизни
-    Console.WriteLine($"итерация {i}: сон закончился");
+    Console.WriteLine($"итерация {i}: сон закончился"); // ресурс всё ещё занят
 }   // ← Dispose только здесь</code></pre>
     </div>
     <div class="codewrap">
@@ -165,21 +165,21 @@ Dispose: Dispose(c1), Dispose(c2), Dispose(c3)</code></pre>
       блока» — это про ресурсы объекта, а не только про память. Если нужно отпустить раньше — сузьте блок:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ контекст живёт весь цикл, включая паузу
-while (!ct.IsCancellationRequested)
+while (!ct.IsCancellationRequested)                              // пока не отменили
 {
-    await using var db = await factory.CreateDbContextAsync(ct);
-    await ProcessAsync(db, ct);
+    await using var db = await factory.CreateDbContextAsync(ct);  // объявлен на весь блок цикла
+    await ProcessAsync(db, ct);                                   // работа
     await Task.Delay(1000, ct);        // контекст (и его ChangeTracker) всё ещё жив
 }
 
 // ✔ контекст живёт только работу
-while (!ct.IsCancellationRequested)
+while (!ct.IsCancellationRequested)                                       // тот же цикл
 {
-    await using (var db = await factory.CreateDbContextAsync(ct))
+    await using (var db = await factory.CreateDbContextAsync(ct))         // область — только работа
     {
-        await ProcessAsync(db, ct);
+        await ProcessAsync(db, ct);                                       // работа с контекстом
     }                                   // ← Dispose здесь, пауза уже без контекста
-    await Task.Delay(1000, ct);
+    await Task.Delay(1000, ct);                                           // пауза между итерациями
 }</code></pre>
     </div>
     <h2><code>await using</code>: асинхронное освобождение</h2>
@@ -188,19 +188,19 @@ while (!ct.IsCancellationRequested)
       <code>DisposeAsync()</code>, возвращающим <code>ValueTask</code>, и конструкция
       <code>await using</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class AsyncProbe(string name, List&lt;string&gt; log) : IAsyncDisposable
+      <pre><code class="language-csharp">public sealed class AsyncProbe(string name, List&lt;string&gt; log) : IAsyncDisposable   // первичный конструктор
 {
-    public ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()                 // асинхронное освобождение
     {
-        log.Add($"DisposeAsync({name})");
-        return ValueTask.CompletedTask;
+        log.Add($"DisposeAsync({name})");           // отметка в общем логе
+        return ValueTask.CompletedTask;             // освобождать ничего не нужно
     }
 }
 
-async Task UseAsync()
+async Task UseAsync()                               // сценарий использования
 {
     await using var e = new AsyncProbe("async", log);   // вызовет DisposeAsync, а не Dispose
-    Console.WriteLine("тело await using");
+    Console.WriteLine("тело await using");              // работа с ресурсом
 }</code></pre>
     </div>
     <div class="codewrap">
@@ -278,16 +278,15 @@ G) после Dispose scope: освобождено 2              ← конт�
       <code>using</code> не нужен: освободит контейнер. А вот если singleton (фоновый воркер) создаёт
       scoped-сервис <em>сам</em>, границу нужно создать вручную:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class Worker(IServiceScopeFactory scopeFactory) : BackgroundService
+      <pre><code class="language-csharp">public sealed class Worker(IServiceScopeFactory scopeFactory) : BackgroundService   // фоновая служба
 {
-    protected override async Task ExecuteAsync(CancellationToken ct)
+    protected override async Task ExecuteAsync(CancellationToken ct)                // её главный цикл
     {
-        while (!ct.IsCancellationRequested)
+        while (!ct.IsCancellationRequested)                                         // пока приложение живёт
         {
-            await using var scope = scopeFactory.CreateAsyncScope();     // граница владения
-            var repo = scope.ServiceProvider.GetRequiredService&lt;IOrdersRepository&gt;();
-
-            await repo.DoWorkAsync(ct);
+            await using var scope = scopeFactory.CreateAsyncScope();                // граница владения
+            var repo = scope.ServiceProvider.GetRequiredService&lt;IOrdersRepository&gt;();   // scoped-зависимость
+            await repo.DoWorkAsync(ct);                                             // работа в этой области
         }   // DisposeAsync(scope) → контейнер освободит repo и всё scoped внутри
     }
 }</code></pre>

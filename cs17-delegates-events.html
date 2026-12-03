@@ -30,8 +30,8 @@
     <div class="codewrap">
       <pre><code class="language-csharp">delegate int Op(int x);        // «метод, который берёт int и возвращает int»
 
-static int Double(int x) =&gt; x * 2;
-static int Square(int x) =&gt; x * x;
+static int Double(int x) =&gt; x * 2;      // подходит под сигнатуру Op
+static int Square(int x) =&gt; x * x;      // и этот тоже
 
 Op op = Double;                // в переменной лежит метод, а не число
 Console.WriteLine(op(21));     // 42   ← вызов через переменную
@@ -80,10 +80,10 @@ Console.WriteLine(op(8));      // 64</code></pre>
       имя метода без скобок, а компилятор сам делает из него делегат.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">Func&lt;int, int&gt; twice = Double;              // имя метода без скобок — стал делегатом
-Action&lt;string&gt; log = Console.WriteLine;      // работает и с чужим методом
+Action&lt;string&gt; log = Console.WriteLine;      // работает и с чужим методом: сигнатура совпала
 Predicate&lt;int&gt; positive = n =&gt; n &gt; 0;       // свой «фильтр»: лямбда, о ней ниже
 
-var nums = new List&lt;int&gt; { -2, 5, 0, 7 };
+var nums = new List&lt;int&gt; { -2, 5, 0, 7 };   // данные для Where
 Console.WriteLine(string.Join(", ", nums.Where(n =&gt; n &gt; 0)));   // Where ждёт Func&lt;int, bool&gt;</code></pre>
     </div>
     <div class="codewrap">
@@ -106,7 +106,7 @@ Func&lt;int, int, int&gt; add = (a, b) =&gt; a + b;           // парамет�
 Func&lt;int, int&gt; inc = x =&gt; { return x + 1; };         // тело-блок: можно несколько строк
 Action&lt;string&gt; print = s =&gt; Console.WriteLine(s);     // ничего не возвращает
 
-Console.WriteLine(square(9));    // 81
+Console.WriteLine(square(9));    // 81 — вызов как у обычного метода
 Console.WriteLine(add(2, 3));    // 5</code></pre>
     </div>
     <div class="codewrap">
@@ -136,13 +136,13 @@ Console.WriteLine(add(2, 3));    // 5</code></pre>
       в куче объект-«замыкание», кладёт туда эти переменные и передаёт его делегату в <code>Target</code> —
       поэтому переменная живёт дольше своего метода:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static Func&lt;int&gt; MakeCounter()
+      <pre><code class="language-csharp">static Func&lt;int&gt; MakeCounter()      // возвращает делегат, а не число
 {
-    int count = 0;
+    int count = 0;                  // локальная переменная, живёт в замыкании
     return () =&gt; ++count;        // лямбда захватила count
 }
 
-var next = MakeCounter();
+var next = MakeCounter();        // свой экземпляр счётчика
 Console.WriteLine(next());       // 1
 Console.WriteLine(next());       // 2   ← count жив, хотя MakeCounter уже завершился
 
@@ -161,12 +161,12 @@ Console.WriteLine(other());      // 1</code></pre>
     <p><strong>Классическая ловушка:</strong> у цикла <code>for</code> переменная одна на все итерации, поэтому
       все лямбды видят её <em>последнее</em> значение:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var actions = new List&lt;Action&gt;();
+      <pre><code class="language-csharp">var actions = new List&lt;Action&gt;();        // сюда соберём три лямбды
 
-for (int i = 0; i &lt; 3; i++)
+for (int i = 0; i &lt; 3; i++)              // переменная цикла одна на все итерации
     actions.Add(() =&gt; Console.WriteLine(i));   // ✘ все три захватили ОДНУ переменную i
 
-foreach (var a in actions) a();</code></pre>
+foreach (var a in actions) a();          // 3 3 3 — печатается последнее значение</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Что окажется на консоли</p>
@@ -175,10 +175,10 @@ foreach (var a in actions) a();</code></pre>
 3</code></pre>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">for (int i = 0; i &lt; 3; i++)
+      <pre><code class="language-csharp">for (int i = 0; i &lt; 3; i++)                      // тот же цикл
 {
     int copy = i;                                // ✔ копия внутри тела — у каждой лямбды своя
-    actions.Add(() =&gt; Console.WriteLine(copy));
+    actions.Add(() =&gt; Console.WriteLine(copy));  // печатает своё значение: 0 1 2
 }</code></pre>
     </div>
     <p>Теперь печатается <code>0 1 2</code>. У <code>foreach</code> такой проблемы нет с C# 5: переменная
@@ -190,14 +190,14 @@ foreach (var a in actions) a();</code></pre>
     <p>Делегат может хранить не один метод, а список. <code>+=</code> дописывает метод в конец списка,
       <code>-=</code> убирает, а вызов обходит всех по очереди:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">Action&lt;string&gt; log = Console.WriteLine;
+      <pre><code class="language-csharp">Action&lt;string&gt; log = Console.WriteLine;                                // первая подписка
 Action&lt;string&gt; toError = s =&gt; Console.Error.WriteLine($"[err] {s}");   // в переменной — чтобы потом снять
-log += toError;
-log += s =&gt; Console.WriteLine($"[file] {s}");
+log += toError;                                                        // вторая подписка
+log += s =&gt; Console.WriteLine($"[file] {s}");                          // третья, безымянная
 
 log("готово");       // один вызов — три метода
 log -= toError;      // сняли подписку, осталось два
-log("ещё");</code></pre>
+log("ещё");          // снова вызов — теперь два метода</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Что окажется на консоли (порядок — как подписывались)</p>
@@ -230,13 +230,13 @@ log("ещё");</code></pre>
     <p>Две ловушки, которые сразу видно на этом примере:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// 1) возвращается значение ПОСЛЕДНЕГО делегата, остальные результаты теряются
-Func&lt;int&gt; f = () =&gt; 1;
-f += () =&gt; 2;
+Func&lt;int&gt; f = () =&gt; 1;       // первая подписка
+f += () =&gt; 2;                 // вторая
 Console.WriteLine(f());     // 2, а не 3 и не «оба»
 
 // 2) исключение в середине списка обрывает остальные вызовы
-Action a = () =&gt; throw new InvalidOperationException("первый");
-a += () =&gt; Console.WriteLine("второй");
+Action a = () =&gt; throw new InvalidOperationException("первый");   // падает сразу
+a += () =&gt; Console.WriteLine("второй");                            // до этого дело не дойдёт
 a();                        // «второй» уже НЕ выполнится</code></pre>
     </div>
     <div class="codewrap">
@@ -255,8 +255,8 @@ Unhandled exception. System.InvalidOperationException: первый
            .Select(d =&gt; d())                  // вызываем каждого по очереди
            .ToList();                         // 1, 2
 
-Console.WriteLine(string.Join(", ", all));       // 1, 2
-Console.WriteLine(all.Sum());                    // 3
+Console.WriteLine(string.Join(", ", all));       // 1, 2 — все результаты
+Console.WriteLine(all.Sum());                    // 3 — сложили сами
 Console.WriteLine(f.GetInvocationList().Length); // 2 — столько подписок реально висит</code></pre>
     </div>
     <p>Поэтому мультикаст берут там, где нужен «веер уведомлений» (события), а не «вычислить результат»: для
@@ -266,16 +266,16 @@ Console.WriteLine(f.GetInvocationList().Length); // 2 — столько под�
     <p>Событие — это поле-делегат с замком: снаружи разрешены только <code>+=</code> и <code>-=</code>, а
       вызвать (<code>Invoke</code>) может лишь сам класс-издатель. Объявляется словом <code>event</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class Order
+      <pre><code class="language-csharp">public sealed class Order                            // владелец события: только он умеет его поднять
 {
-    public decimal Total { get; init; }
+    public decimal Total { get; init; }          // сумма заказа, задаётся при создании
 
     // EventHandler&lt;decimal&gt; = void (object? sender, decimal e)
-    public event EventHandler&lt;decimal&gt;? Paid;
+    public event EventHandler&lt;decimal&gt;? Paid;    // ? — подписчиков может и не быть
 
-    public void Pay()
+    public void Pay()                            // единственное место, где событие поднимается
     {
-        Console.WriteLine($"списываем {Total}");
+        Console.WriteLine($"списываем {Total}");   // имитация списания
         Paid?.Invoke(this, Total);      // this → sender, Total → total
     }                                   // ?. — если подписчиков нет, ничего не падает
 }</code></pre>
@@ -288,7 +288,7 @@ Console.WriteLine(f.GetInvocationList().Length); // 2 — столько под�
     <div class="codewrap">
       <pre><code class="language-csharp">// короткая запись выше — это сахар для такой пары аксессоров (как get/set у свойства)
 private EventHandler&lt;decimal&gt;? _paid;        // здесь и хранятся подписчики
-public event EventHandler&lt;decimal&gt;? Paid
+public event EventHandler&lt;decimal&gt;? Paid     // то же событие, но аксессоры написаны вручную
 {
     add    =&gt; _paid += value;                // value — обработчик, пришедший из +=
     remove =&gt; _paid -= value;                // он же приходит и в -=
@@ -300,13 +300,13 @@ public event EventHandler&lt;decimal&gt;? Paid
       того же обработчика (это ловушка «повторная подписка» — ниже) или писать в лог, кто подписался. А почему у
       обработчика ровно два параметра — в следующем разделе: их задаёт тип события, а не лямбда.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var order = new Order { Total = 1500m };
+      <pre><code class="language-csharp">var order = new Order { Total = 1500m };     // заказ на 1500
 
-order.Paid += (sender, total) =&gt; Console.WriteLine($"[письмо] оплачен заказ на {total}");
-order.Paid += (sender, total) =&gt; Console.WriteLine($"[склад] зарезервировать товары");
-order.Paid += (_, total) =&gt; Console.WriteLine($"[аналитика] +1 оплата на {total}");
+order.Paid += (sender, total) =&gt; Console.WriteLine($"[письмо] оплачен заказ на {total}");    // первый подписчик
+order.Paid += (sender, total) =&gt; Console.WriteLine($"[склад] зарезервировать товары");       // второй
+order.Paid += (_, total) =&gt; Console.WriteLine($"[аналитика] +1 оплата на {total}");          // третий
 
-order.Pay();
+order.Pay();                                  // одно событие — три обработчика
 
 // order.Paid = null;        // ✘ CS0070: снаружи только += и -=
 // order.Paid.Invoke(…);     // ✘ CS0070: поднять событие может только сам Order</code></pre>
@@ -327,19 +327,18 @@ order.Pay();
       «кто поднял событие», второй «данные». Лямбда только даёт этим параметрам имена — или не даёт: в BCL
       второй параметр называется <code>e</code>, в наших лямбдах он <code>total</code>.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var order = new Order { Total = 1500m };
+      <pre><code class="language-csharp">var order = new Order { Total = 1500m };      // тот же заказ
 
-order.Paid += (sender, total) =&gt; Console.WriteLine($"[sender] {sender}");
-order.Paid += (sender, total) =&gt; Console.WriteLine($"[тот же объект?] {ReferenceEquals(sender, order)}");
-order.Paid += (sender, total) =&gt;
+order.Paid += (sender, total) =&gt; Console.WriteLine($"[sender] {sender}");                       // печатаем sender
+order.Paid += (sender, total) =&gt; Console.WriteLine($"[тот же объект?] {ReferenceEquals(sender, order)}");   // тот же экземпляр
+order.Paid += (sender, total) =&gt;                       // тело-блок вместо выражения
 {
     if (sender is Order o)                    // тип sender — object?, нужен разбор
-        Console.WriteLine($"[разобрали sender] заказ на {o.Total}");
+        Console.WriteLine($"[разобрали sender] заказ на {o.Total}");   // читаем Total через приведение
 };
-order.Paid += (_, total) =&gt; Console.WriteLine($"[аналитика] +1 оплата на {total}");
-order.Paid += (_, _) =&gt; Console.WriteLine("[оба не нужны]");        // C# 9+
-
-order.Pay();</code></pre>
+order.Paid += (_, total) =&gt; Console.WriteLine($"[аналитика] +1 оплата на {total}");   // sender не нужен
+order.Paid += (_, _) =&gt; Console.WriteLine("[оба не нужны]");        // C# 9+: два дискарда
+order.Pay();                                                        // поднимаем событие: пять обработчиков</code></pre>
       <p class="cap">Что окажется на консоли</p>
       <pre><code class="language-text">списываем 1500
 [sender] Order
@@ -410,19 +409,19 @@ error CS1593: Delegate 'EventHandler&lt;decimal&gt;' does not take 3 arguments</
       </tbody>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">static int SumPositive(List&lt;int&gt; nums)
+      <pre><code class="language-csharp">static int SumPositive(List&lt;int&gt; nums)      // сумма положительных
 {
-    int total = 0;
+    int total = 0;                          // накопитель
 
     void Add(int n) =&gt; total += n;        // локальная функция: тоже захватывает total
 
-    foreach (var n in nums)
-        if (n &gt; 0) Add(n);
+    foreach (var n in nums)                 // перебираем значения
+        if (n &gt; 0) Add(n);                  // берём только положительные
 
-    return total;
+    return total;                           // 12 — это 5 + 7
 }
 
-Console.WriteLine(SumPositive(new List&lt;int&gt; { -2, 5, 0, 7 }));   // 12</code></pre>
+Console.WriteLine(SumPositive(new List&lt;int&gt; { -2, 5, 0, 7 }));   // 12 — проверка</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Что окажется на консоли</p>
@@ -475,20 +474,20 @@ Console.WriteLine(SumPositive(new List&lt;int&gt; { -2, 5, 0, 7 }));   // 12</co
       </tbody>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class PriceView : IDisposable
+      <pre><code class="language-csharp">public sealed class PriceView : IDisposable                  // подписан на singleton — значит, обязан отписаться
 {
     private readonly PriceCache _cache;                      // singleton: живёт всё приложение
     private readonly EventHandler&lt;decimal&gt; _onInvalidated;   // ← храним, чтобы было чем отписаться
 
-    public PriceView(PriceCache cache)
+    public PriceView(PriceCache cache)                        // конструктор сразу подписывается
     {
-        _cache = cache;
+        _cache = cache;                                       // запомнили источник
         _onInvalidated = (_, price) =&gt; Render(price);          // = : поле заполняется, складывать не с чем
         _cache.Invalidated += _onInvalidated;                  // а вот здесь — подписка (у события)
     }
 
     public void Dispose() =&gt; _cache.Invalidated -= _onInvalidated;   // без этой строки PriceView жив вечно
-    private void Render(decimal price) { /* перерисовать цену */ }
+    private void Render(decimal price) { /* перерисовать цену */ }   // тело для примера не важно
 }</code></pre>
     </div>
     <p>Про <code>=</code> и <code>+=</code> здесь: <code>_onInvalidated</code> — обычное поле, и <code>=</code>
@@ -501,11 +500,11 @@ Console.WriteLine(SumPositive(new List&lt;int&gt; { -2, 5, 0, 7 }));   // 12</co
     <div class="codewrap">
       <pre><code class="language-csharp">order.Paid += async (_, total) =&gt;          // это async void: никто не ждёт этот Task
 {
-    try
+    try                                                    // ловим внутри: снаружи поймать некому
     {
-        await email.SendReceiptAsync(total);
+        await email.SendReceiptAsync(total);               // единственный await — отправка письма
     }
-    catch (Exception ex)
+    catch (Exception ex)                                   // сюда придёт любая ошибка отправки
     {
         logger.LogError(ex, "письмо по заказу не ушло");   // иначе ошибка уронит процесс
     }
