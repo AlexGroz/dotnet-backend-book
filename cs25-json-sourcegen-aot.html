@@ -55,18 +55,19 @@
       планом сериализации. Нужен <code>partial</code>-класс, унаследованный от <code>JsonSerializerContext</code>,
       с атрибутами <code>[JsonSerializable]</code> на каждый корневой тип:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
-                             UseStringEnumConverter = true)]
-[JsonSerializable(typeof(OrderDto))]
-[JsonSerializable(typeof(List&lt;OrderDto&gt;))]
+      <pre><code class="language-csharp">// настройки генератора: camelCase
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+                             UseStringEnumConverter = true)]                                       // перечисления — строками
+[JsonSerializable(typeof(OrderDto))]                                                               // какой тип умеем сериализовать
+[JsonSerializable(typeof(List&lt;OrderDto&gt;))]                                                   // и список таких типов
 internal partial class AppJsonContext : JsonSerializerContext;   // вторая половина генерируется</code></pre>
     </div>
     <p>Сгенерированный код появляется в <code>obj/Release/net9.0/System.Text.Json.SourceGeneration/…</code> —
       это обычный C#, его можно открыть и посмотреть. Использование — через <code>Default</code>, где на каждый
       тип есть свойство <code>JsonTypeInfo&lt;T&gt;</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var json = JsonSerializer.Serialize(order, AppJsonContext.Default.OrderDto);
-var dto  = JsonSerializer.Deserialize(json, AppJsonContext.Default.OrderDto);
+      <pre><code class="language-csharp">var json = JsonSerializer.Serialize(order, AppJsonContext.Default.OrderDto);             // контекст вместо рефлексии
+var dto  = JsonSerializer.Deserialize(json, AppJsonContext.Default.OrderDto);            // десериализация тем же контекстом
 
 // вариант «по типу»: план берётся из контекста, а не из рефлексии
 var loose = JsonSerializer.Serialize(order, typeof(OrderDto), AppJsonContext.Default);</code></pre>
@@ -74,8 +75,9 @@ var loose = JsonSerializer.Serialize(order, typeof(OrderDto), AppJsonContext.Def
     <p>В ASP.NET Core контекст подключается к Minimal API одной строкой (проверено: компилируется и
       работает):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.ConfigureHttpJsonOptions(o =&gt;
-    o.SerializerOptions.TypeInfoResolverChain.Insert(0, AppJsonContext.Default));</code></pre>
+      <pre><code class="language-csharp">// подключаем контекст к HTTP
+builder.Services.ConfigureHttpJsonOptions(o =&gt;
+    o.SerializerOptions.TypeInfoResolverChain.Insert(0, AppJsonContext.Default));   // первым в цепочке — наш генератор</code></pre>
     </div>
     <div class="box note">
       <span class="t">Что такое <code>TypeInfoResolverChain</code></span>
@@ -108,11 +110,11 @@ types that might be serialized polymorphically.</code></pre>
     <p>В первом случае <code>pan</code> исчез <strong>молча</strong> — ни ошибки, ни предупреждения в рантайме.
       Лечится явным описанием иерархии:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
-[JsonDerivedType(typeof(CardPaymentDto), "card")]
-public abstract record PaymentDto(decimal Amount);
+      <pre><code class="language-csharp">[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]                               // имя дискриминатора — kind
+[JsonDerivedType(typeof(CardPaymentDto), "card")]                                       // тег для наследника
+public abstract record PaymentDto(decimal Amount);                                      // базовый тип иерархии
 
-public sealed record CardPaymentDto(string Pan, decimal Amount) : PaymentDto(Amount);
+public sealed record CardPaymentDto(string Pan, decimal Amount) : PaymentDto(Amount);   // конкретный наследник
 // в JSON появится "kind":"card" — по нему при десериализации выбирается наследник</code></pre>
     </div>
 
@@ -136,8 +138,9 @@ public sealed record CardPaymentDto(string Pan, decimal Amount) : PaymentDto(Amo
     <p>Без настройки перечисление уходит числом — <code>"status":0</code>. Чтобы строками, нужен флаг
       (проверено):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
-                             UseStringEnumConverter = true)]
+      <pre><code class="language-csharp">// второй контекст: те же настройки
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+                             UseStringEnumConverter = true)]                           // продолжение настроек
 // → "status":"New"   (значения перечисления политикой именования не меняются)</code></pre>
     </div>
     <p>Мелочь, но именно она чаще всего ломает контракт при переходе с рефлексии на генератор: раньше

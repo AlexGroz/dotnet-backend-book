@@ -30,7 +30,7 @@
       Значит, объект строки всегда живёт <strong>в куче</strong>. В стеке (если переменная локальная) лежит
       только <em>ссылка</em> на этот объект — четыре или восемь байт адреса.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var name = "Алексей";
+      <pre><code class="language-csharp">var name = "Алексей";                                                      // литерал: объект уже в пуле строк
 
 // что реально произошло:
 // 1) в куче существует объект-строка "Алексей";
@@ -51,7 +51,7 @@ Console.WriteLine(name.Length);   // 7 — вызываем метод у объ
     <p>Объект строки после создания <strong>нельзя изменить</strong>. Любая «модификация» возвращает
       <em>новую</em> строку, а старая остаётся в куче до сборки мусора.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">string a = "abc";
+      <pre><code class="language-csharp">string a = "abc";                                                               // исходная строка
 string b = a.ToUpper();     // НЕ меняет a: создаётся новый объект "ABC"
 
 Console.WriteLine(a);       // abc — исходная строка цела
@@ -63,13 +63,13 @@ Console.WriteLine(ReferenceEquals(a, b));   // false — это два разн�
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ 1000 раз создаём новую строку: 1 + 2 + … + 1000 копий символов
 string s = "";
-for (int i = 0; i &lt; 1000; i++)
-    s += i + ",";
+for (int i = 0; i &lt; 1000; i++)                            // тысяча итераций
+    s += i + ",";                                            // каждая итерация создаёт новую строку
 
 // ✔ один буфер, который меняется на месте
 var sb = new StringBuilder(4096);
-for (int i = 0; i &lt; 1000; i++)
-    sb.Append(i).Append(',');
+for (int i = 0; i &lt; 1000; i++)                            // тот же цикл, но в буфер
+    sb.Append(i).Append(',');                                // дописывание без создания строк
 string result = sb.ToString();     // одна итоговая строка</code></pre>
     </div>
     <div class="box tip">
@@ -157,8 +157,8 @@ string.Create(5, 0, (span, _) =&gt; span.Fill('x'));   // "xxxxx" — без п�
     <p>Знак <code>$</code> перед кавычками включает <strong>интерполяцию</strong>: внутри строки можно писать
       выражения в фигурных скобках, и они подставятся в текст.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">int count = 3;
-string name = "Алексей";
+      <pre><code class="language-csharp">int count = 3;                                                                               // число для примера интерполяции
+string name = "Алексей";                                                                     // значение для интерполяции
 
 string s1 = $"{name}: {count} заказа";          // "Алексей: 3 заказа"
 string s2 = $"Итого: {count * 100:N0} ₽";       // "Итого: 300 ₽" (формат N0 — без копеек)
@@ -228,7 +228,7 @@ string.Equals(email, "admin@example.com", StringComparison.OrdinalIgnoreCase)
     <p><code>Substring</code> создаёт новую строку. Если часть нужно только <em>прочитать</em> — берут «окно»
       без аллокации (подробнее — глава 7 .NET-раздела):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">string line = "10,20,30";
+      <pre><code class="language-csharp">string line = "10,20,30";                                                       // строка, которую будем разбирать
 
 string part = line.Substring(0, 2);             // новая строка
 ReadOnlySpan&lt;char&gt; window = line.AsSpan(0, 2);   // окно, без аллокации

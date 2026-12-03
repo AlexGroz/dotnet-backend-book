@@ -152,10 +152,10 @@
     <p>Короткий ответ: <strong>ни на стеке, ни в обычном объекте, который вы создавали</strong>. У каждого типа есть
       собственная «статика», и она выделяется один раз на тип.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class Config
+      <pre><code class="language-csharp">public sealed class Config                                                               // обычный класс со статическим полем
 {
     public static string DefaultPath = "/etc/app";   // статическая память типа Config
-    public static readonly int Version = 3;
+    public static readonly int Version = 3;                                              // readonly-статик: значение не меняется
 }
 
 // сколько бы объектов Config вы ни создали, DefaultPath — один на всех.</code></pre>
@@ -243,15 +243,15 @@
       <code>int</code>, возвращает <code>int</code>». Подробно делегаты, лямбды и замыкания разобраны в
       главе 17; правило «последний параметр типа — то, что метод возвращает» понадобится уже в главе 5.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static Func&lt;int&gt; MakeCounter()
+      <pre><code class="language-csharp">static Func&lt;int&gt; MakeCounter()                                            // метод, возвращающий замыкание
 {
     int counter = 0;                    // обычная локальная переменная
     Func&lt;int&gt; next = () =&gt; ++counter;   // лямбда ИСПОЛЬЗУЕТ counter
     return next;                        // и мы возвращаем её наружу
 }
 
-var c1 = MakeCounter();
-var c2 = MakeCounter();
+var c1 = MakeCounter();                                                         // первый счётчик
+var c2 = MakeCounter();                                                         // второй, независимый
 
 Console.WriteLine(c1());   // 1
 Console.WriteLine(c1());   // 2   ← помнит предыдущее значение
@@ -309,15 +309,15 @@ static Func&lt;int&gt; MakeCounter()
       <div class="codewrap">
         <pre><code class="language-csharp">// ✘ все три лямбды захватили ОДНУ переменную i
 var actions = new List&lt;Action&gt;();
-for (int i = 0; i &lt; 3; i++)
-    actions.Add(() =&gt; Console.WriteLine(i));
+for (int i = 0; i &lt; 3; i++)                       // переменная цикла одна на все итерации
+    actions.Add(() =&gt; Console.WriteLine(i));      // все лямбды смотрят на одну i
 actions.ForEach(a =&gt; a());          // 3 3 3
 
 // ✔ копия внутри тела цикла — у каждой лямбды своя переменная
 for (int i = 0; i &lt; 3; i++)
 {
-    int copy = i;
-    actions.Add(() =&gt; Console.WriteLine(copy));
+    int copy = i;                                    // своя переменная на каждую итерацию
+    actions.Add(() =&gt; Console.WriteLine(copy));   // каждая лямбда захватила свою
 }
 // 0 1 2</code></pre>
       </div>
@@ -327,10 +327,10 @@ for (int i = 0; i &lt; 3; i++)
     <p>Вторая «невидимая» аллокация — машина состояний <code>async</code>-метода. Как именно компилятор её
       строит — в C# гл. 10; здесь важна только сторона памяти.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">async Task&lt;int&gt; LoadAsync(Guid id, CancellationToken ct)
+      <pre><code class="language-csharp">async Task&lt;int&gt; LoadAsync(Guid id, CancellationToken ct)                                   // async-метод: состояние живёт в куче
 {
     var order = await _db.Orders.FirstAsync(o =&gt; o.Id == id, ct);   // ← точка приостановки
-    return order.Total;
+    return order.Total;                                                                          // результат уходит в задачу
 }</code></pre>
     </div>
     <p>Компилятор превращает метод в машину состояний, у которой:</p>

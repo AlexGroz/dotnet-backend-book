@@ -32,7 +32,7 @@
     <div class="codewrap">
       <pre><code class="language-csharp">// generic: тип элемента известен компилятору
 var numbers = new List&lt;int&gt;();
-numbers.Add(42);
+numbers.Add(42);                                              // добавляем элемент
 int first = numbers[0];        // никаких приведений
 
 // non-generic: хранит object, тип «стирается»
@@ -50,10 +50,10 @@ int old = (int)legacy[0];      // приведение вручную</code></pr
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ non-generic: компилятор пропустит, упадёт в рантайме
 var list = new ArrayList();
-list.Add(1);
+list.Add(1);                                                           // первое значение — int
 list.Add("два");                    // никто не запретил
-int sum = 0;
-foreach (object item in list)
+int sum = 0;                                                           // накопитель суммы
+foreach (object item in list)                                          // всё приходит как object
     sum += (int)item;               // InvalidCastException на "два"
 
 // ✔ generic: не скомпилируется — и это хорошо
@@ -78,12 +78,12 @@ list2.Add("два");                   // ошибка компиляции</cod
     <div class="codewrap">
       <p class="cap">2. Использование: вместо <code>T</code> подставлен конкретный тип</p>
       <pre><code class="language-csharp">var ints = new Box&lt;int&gt;();      // компилятор подставил T = int
-ints.Add(42);
+ints.Add(42);                                                                       // int в int-коллекцию
 int x = ints.Get(0);            // Get вернул int — как будто так и было написано
 
 var names = new Box&lt;string&gt;();  // другой закрытый тип: T = string
-names.Add("Аня");
-string s = names.Get(0);
+names.Add("Аня");                                                                   // строка в string-коллекцию
+string s = names.Get(0);                                                            // результат уже string, приведение не нужно
 // names.Add(42);               // ✘ CS1503: cannot convert from 'int' to 'string'</code></pre>
     </div>
     <p><strong>Что именно делает компилятор.</strong> Он подставляет тип-аргумент во <em>все</em> места, где
@@ -136,8 +136,8 @@ constructor in order to use it as parameter 'T' in the generic type or method
       ограничения не требует — он ищет конструктор <em>в рантайме</em>, рефлексией. Ошибка не исчезает, она
       просто переезжает из сборки в прод:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">try { Activator.CreateInstance&lt;NoCtor&gt;(); }
-catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }</code></pre>
+      <pre><code class="language-csharp">try { Activator.CreateInstance&lt;NoCtor&gt;(); }                                 // конструктора без параметров нет
+catch (Exception e) { Console.WriteLine(e.GetType().Name + ": " + e.Message); }   // MissingMethodException</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">MissingMethodException: Cannot dynamically create an instance of type 'NoCtor'.
 Reason: No parameterless constructor defined.</code></pre>
@@ -247,7 +247,7 @@ the usage. Try specifying the type arguments explicitly.</code></pre>
     <div class="codewrap">
       <pre><code class="language-csharp">var raw = new List&lt;&gt;();          // ✘ открытый (unbound) тип — создать не из чего
 
-static void Fill&lt;T&gt;()
+static void Fill&lt;T&gt;()                                                               // открытый метод: T подставится при вызове
 {
     var list = new List&lt;T&gt;();      // ✔ T — параметр типа, подставится при вызове
     Console.WriteLine(list.Count);                             // 0
@@ -277,7 +277,7 @@ True</code></pre>
     <div class="codewrap">
       <pre><code class="language-csharp">Console.WriteLine(typeof(List&lt;&gt;));        // открытый
 Console.WriteLine(typeof(List&lt;int&gt;));     // закрытый
-Console.WriteLine(typeof(List&lt;string&gt;));
+Console.WriteLine(typeof(List&lt;string&gt;));                                                      // имя закрытого типа
 Console.WriteLine(typeof(Box&lt;int&gt;) == typeof(Box&lt;string&gt;));    // это разные типы?
 Console.WriteLine(typeof(Box&lt;int&gt;) == typeof(Box&lt;int&gt;));       // а это тот же самый?
 Console.WriteLine(typeof(Box&lt;int&gt;).GetGenericArguments()[0]);  // что подставлено</code></pre>
@@ -317,8 +317,8 @@ System.Int32</code></pre>
     <p>Параметр типа бывает не только у класса. У метода его часто даже не пишут руками — компилятор выводит
       подстановку из аргументов:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public static T Max&lt;T&gt;(T a, T b) where T : IComparable&lt;T&gt;
-    =&gt; a.CompareTo(b) &gt;= 0 ? a : b;
+      <pre><code class="language-csharp">public static T Max&lt;T&gt;(T a, T b) where T : IComparable&lt;T&gt;             // ограничение: T сравним сам с собой
+    =&gt; a.CompareTo(b) &gt;= 0 ? a : b;                                         // большее из двух значений
 
 var m1 = Max(3, 5);           // T выведен из аргументов: int → и результат int
 var m2 = Max("a", "b");       // T = string: строки сравнимы со строками → "b"
@@ -376,7 +376,7 @@ to 'System.IComparable&lt;object&gt;'.</code></pre>
 // но изменить нашу коллекцию он не сможет.
 public IReadOnlyList&lt;OrderRow&gt; GetPage(int page) { … }
 
-var page1 = service.GetPage(1);
+var page1 = service.GetPage(1);                                                         // первая страница
 foreach (var row in page1) Console.WriteLine(row.Total);   // ✔ читать можно
 Console.WriteLine(page1.Count);                            // ✔ размер известен
 // page1.Add(…)                                            // ✘ метода нет — данные защищены
@@ -461,7 +461,7 @@ foreach (var order in list) { … }
 // ✘ параметр объявлен как IEnumerable&lt;T&gt; — энумератор будет упакован
 void Print(IEnumerable&lt;Order&gt; orders)
 {
-    foreach (var order in orders) { … }
+    foreach (var order in orders) { … }       // обход всех заказов
 }</code></pre>
     </div>
 

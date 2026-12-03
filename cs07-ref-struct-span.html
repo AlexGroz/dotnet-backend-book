@@ -25,7 +25,7 @@
 
     <h2>Проблема: «прочитать часть» обычно значит «скопировать»</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">string line = "10,20,30";
+      <pre><code class="language-csharp">string line = "10,20,30";                                                                      // исходная строка лежит в куче
 
 // Split(',') — разбить строку по запятой. Возвращает МАССИВ строк,
 // и каждая часть — НОВАЯ строка в куче (здесь их три: "10", "20", "30").
@@ -40,7 +40,7 @@ string first = line.Substring(0, 2);
 // (адрес символа «1» + длина 2) на уже существующей строке в куче.
 ReadOnlySpan&lt;char&gt; window = line.AsSpan(0, 2);
 
-Console.WriteLine($"{parts.Length} части, первая = {parts[0]}, окно = {window.ToString()}");</code></pre>
+Console.WriteLine($"{parts.Length} части, первая = {parts[0]}, окно = {window.ToString()}");   // 3 части, первая = 10, окно = 10</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Что окажется на консоли</p>
@@ -86,7 +86,7 @@ Console.WriteLine($"{parts.Length} части, первая = {parts[0]}, окн
         внутри того же участка.</li>
     </ul>
     <div class="codewrap">
-      <pre><code class="language-csharp">string line = "10,20,30";
+      <pre><code class="language-csharp">string line = "10,20,30";                                                       // то же исходное значение
 ReadOnlySpan&lt;char&gt; all = line.AsSpan();          // всё окно
 
 ReadOnlySpan&lt;char&gt; first = all.Slice(0, 2);      // "10" — без копии
@@ -107,23 +107,23 @@ Console.WriteLine(value + 1);                    // 11</code></pre>
       <pre><code class="language-csharp">// считает непустые поля в CSV-строке, ничего не копируя
 static int CountNotEmpty(ReadOnlySpan&lt;char&gt; line)
 {
-    int count = 0;
+    int count = 0;                                                                     // счётчик непустых полей
 
-    while (!line.IsEmpty)
+    while (!line.IsEmpty)                                                              // пока окно не пустое
     {
-        int comma = line.IndexOf(',');
-        ReadOnlySpan&lt;char&gt; field = comma &lt; 0 ? line : line.Slice(0, comma);
+        int comma = line.IndexOf(',');                                                 // позиция запятой или -1
+        ReadOnlySpan&lt;char&gt; field = comma &lt; 0 ? line : line.Slice(0, comma);   // поле до запятой — снова окно, без копии
 
-        if (!field.IsWhiteSpace())
-            count++;
+        if (!field.IsWhiteSpace())                                                     // поле из одних пробелов не считаем
+            count++;                                                                   // нашли ещё одно значение
 
-        if (comma &lt; 0)
-            break;
+        if (comma &lt; 0)                                                              // запятой больше нет
+            break;                                                                     // последнее поле уже посчитано
 
         line = line.Slice(comma + 1);     // сдвигаем окно, а не строку
     }
 
-    return count;
+    return count;                                                                      // итог обхода
 }
 
 string csv = "10, ,30,";      // три поля с данными + пустое
@@ -140,12 +140,12 @@ Console.WriteLine(CountNotEmpty(csv));   // 2</code></pre>
     <p>Если нужен временный массив, его можно вообще не выделять в куче:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">Span&lt;int&gt; buffer = stackalloc int[64];        // память на стеке, GC не участвует
-for (int i = 0; i &lt; buffer.Length; i++)
-    buffer[i] = i;
+for (int i = 0; i &lt; buffer.Length; i++)                                                // заполняем стековый буфер
+    buffer[i] = i;                                                                        // значение по индексу
 
 // временный буфер символов для форматирования числа
 Span&lt;char&gt; chars = stackalloc char[8];
-if (123.TryFormat(chars, out int written))
+if (123.TryFormat(chars, out int written))                                                // печатаем число прямо в стековый буфер
     Console.WriteLine(new string(chars[..written]));   // "123"</code></pre>
     </div>
     <div class="box warn">
@@ -175,8 +175,8 @@ var list = new List&lt;ReadOnlySpan&lt;char&gt;&gt;();   // CS0306
 // ✘ в async-методе: окно «переживёт» await
 async Task&lt;int&gt; CountAsync(ReadOnlySpan&lt;char&gt; line)   // ошибка компиляции
 {
-    await Task.Delay(1);
-    return line.Length;
+    await Task.Delay(1);                                                                 // окно не переживёт await — отсюда и запрет
+    return line.Length;                                                                  // до этой строки компилятор не дойдёт
 }
 
 // ✘ захват в лямбду: переменная уедет в объект-замыкание в куче
