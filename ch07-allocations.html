@@ -245,42 +245,64 @@ foreach (char c in span)                                                        
 
     <h2>Разбор бинарного потока: <code>PipeReader</code> и <code>SequenceReader</code></h2>
     <p>Самый частый «горячий» сценарий на сервере — разобрать поток данных, который не влезает в память
-      целиком: бинарный лог, файл телеметрии, ответ чужого протокола. Наивный путь — прочитать всё в
-      <code>byte[]</code> и на каждую запись создать строку. Проверим цену на реальном файле:</p>
+      целиком: бинарный лог, файл телеметрии, ответ чужого протокола. Возьмём конкретную задачу: файл
+      телеметрии складских роботов, который пишет другой сервис. Формат известен из его документации —
+      это подряд идущие записи <strong>фиксированной</strong> длины, без заголовка, выравнивания и
+      разделителей. Раскладка одной записи:</p>
+    <table>
+      <thead><tr><th>Смещение</th><th>Размер</th><th>Тип</th><th>Что лежит</th></tr></thead>
+      <tbody>
+        <tr><td>0</td><td>4 байта</td><td><code>int32</code></td><td>id робота</td></tr>
+        <tr><td>4</td><td>8 байт</td><td><code>double</code></td><td>измеренное значение</td></tr>
+        <tr><td>12</td><td>8 байт</td><td>ASCII</td><td>код операции — ровно 8 символов, без завершающего нуля</td></tr>
+      </tbody>
+    </table>
+    <p>Из этой таблицы берутся все числа в коде ниже, ничего не «подобрано на глаз»:
+      <strong>4 + 8 + 8 = 20</strong> байт на запись (отсюда <code>i += 20</code> и
+      <code>seq.Remaining &gt;= 20</code>); смещения полей 0, 4 и 12 (отсюда <code>i</code>,
+      <code>i + 4</code>, <code>i + 12</code>); буферы в потоковом разборе — 8 байт, потому что ровно столько
+      занимают <code>double</code> и код операции. Поменяется раскладка у поставщика — поменяются и эти
+      константы, и парсер вместе с ними. Файл, на котором меряем: 200 000 записей по 20 байт =
+      4 000 000 байт (3 906 КиБ, ~3,8 МиБ). Это больше 85 000 байт, поэтому массив сразу попадает в LOH
+      (глава 6) — ещё до того, как мы создадим первую строку. Числа в файле — <strong>little-endian</strong>:
+      поэтому в потоковом разборе вызывается именно <code>TryReadLittleEndian</code>, а <code>BitConverter</code>
+      в наивном варианте даёт тот же результат на машинах с little-endian (x86, ARM) — суммы обоих разборов
+      в замере ниже совпали.</p>
     <div class="codewrap">
-      <p class="cap">Формат: 20 байт на запись — <code>int32</code> id, <code>double</code> value, 8 байт ASCII-кода</p>
-      <pre><code class="language-text">файл: 3906 КБ, записей: 200000</code></pre>
+      <p class="cap">Тот же файл: 200 000 записей по 20 байт</p>
+      <pre><code class="language-text">файл: 3906 КиБ, записей: 200000</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">✘ Наивно: весь файл в память + строка на запись</p>
-      <pre><code class="language-csharp">var data = File.ReadAllBytes(path);                       // ~3,9 МБ в LOH
-for (var i = 0; i + 20 &lt;= data.Length; i += 20)                                   // запись фиксированной длины 20
+      <pre><code class="language-csharp">var data = File.ReadAllBytes(path);                       // 4 000 000 байт — сразу LOH
+for (var i = 0; i + 20 &lt;= data.Length; i += 20)                                   // шаг = длина записи: 4 + 8 + 8
 {
-    var id = BitConverter.ToInt32(data, i);                                          // первые 4 байта — id
-    var value = BitConverter.ToDouble(data, i + 4);                                  // следующие 8 байт — double
-    var code = Encoding.ASCII.GetString(data, i + 12, 8);  // 200 000 строк в куче
+    var id = BitConverter.ToInt32(data, i);                                          // смещение 0, 4 байта — id
+    var value = BitConverter.ToDouble(data, i + 4);                                  // смещение 4, 8 байт — value
+    var code = Encoding.ASCII.GetString(data, i + 12, 8);  // смещение 12, 8 байт → строка (200 000 аллокаций)
     count++;                                                                         // записей стало больше
     sum += id + (long)value + code[0];                                               // сумма для контроля
 }</code></pre>
     </div>
     <div class="codewrap">
-      <p class="cap">✔ Потоково: <code>PipeReader</code> читает порциями, <code>SequenceReader</code> разбирает без копий</p>
+      <p class="cap">✔ Потоково: <code>PipeReader</code> читает порциями, <code>SequenceReader</code> разбирает без аллокаций в куче</p>
       <pre><code class="language-csharp">// using System.Buffers;  // ReadOnlySequence, SequenceReader, SequencePosition
 static SequencePosition ParseBuffer(ReadOnlySequence&lt;byte&gt; buffer, ref int count, ref long sum)
 {
     var seq = new SequenceReader&lt;byte&gt;(buffer);          // ref struct: живёт только на стеке
-    Span&lt;byte&gt; raw  = stackalloc byte[8];                                                            // 8 байт на стеке под double
-    Span&lt;byte&gt; code = stackalloc byte[8];                                                            // 8 байт под код — без строки
+    Span&lt;byte&gt; code = stackalloc byte[8];                // под код операции — ровно 8 байт по формату
 
-    while (seq.Remaining &gt;= 20)                                                                         // пока в буфере есть целая запись
+    while (seq.Remaining &gt;= 20)                          // в буфере есть целая запись: 4 + 8 + 8
     {
-        seq.TryReadLittleEndian(out int id);              // 4 байта
-        seq.TryCopyTo(raw);  seq.Advance(8);              // 8 байт double
-        var value = BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(raw));           // те же 8 байт читаем как long
-        seq.TryCopyTo(code); seq.Advance(8);              // 8 байт кода — без строки
-        count++;                                                                                           // счётчик записей
-        sum += id + (long)value + code[0];                                                                 // накапливаем контрольную сумму
+        seq.TryReadLittleEndian(out int id);              // смещение 0: читает 4 байта и сдвигает позицию на 4
+        seq.TryReadLittleEndian(out long bits);           // смещение 4: читает 8 байт и сдвигает позицию на 8
+        var value = BitConverter.Int64BitsToDouble(bits); // те же 8 байт как double — без копии и без строки
+        seq.TryCopyTo(code);                              // смещение 12: копирует 8 байт, позицию НЕ сдвигает
+        seq.Advance(8);                                   // поэтому сдвигаем вручную — ровно 8 байт
+        count++;                                          // счётчик записей
+        sum += id + (long)value + code[0];                // накапливаем контрольную сумму
     }
+
     return seq.Position;                                  // сколько реально разобрали
 }
 
@@ -294,6 +316,27 @@ while (true)                                                                    
 }
 await reader.CompleteAsync();                                                                              // закрываем reader</code></pre>
     </div>
+    <p>Почему <code>TryCopyTo</code> и <code>Advance</code> стоят двумя вызовами, а для чисел хватает одного.
+      У <code>SequenceReader&lt;byte&gt;</code> разные методы ведут себя по-разному, и это видно по остатку
+      <code>Remaining</code> (проверено):</p>
+    <ul>
+      <li><code>TryReadLittleEndian(out …)</code> — читает число <strong>и сдвигает</strong> позицию: после
+        <code>out int</code> остаток уменьшается на 4, после <code>out long</code> — на 8. Поэтому после него
+        никакой <code>Advance</code> не нужен: лишний <code>Advance</code> «съест» байты следующего поля.</li>
+      <li><code>TryCopyTo(Span&lt;byte&gt;)</code> — только копирует байты в ваш буфер, позицию
+        <strong>не меняет</strong> (остаток до и после вызова одинаковый). Для кода операции отсюда и нужны
+        две строки: <code>TryCopyTo(code)</code> кладёт 8 байт на стек, <code>Advance(8)</code> двигает читатель
+        на те же 8 байт. Забыть <code>Advance</code> нельзя — цикл будет разбирать одну и ту же запись.</li>
+      <li><code>TryReadExact(8, out ReadOnlySequence&lt;byte&gt;)</code> — «прочитать 8 байт и сдвинуться» одним
+        вызовом, но наружу отдаёт <em>последовательность</em> (на границе сегментов она из двух кусков), а не
+        <code>Span</code>. Для записи в стековый буфер всё равно нужна копия, поэтому пара
+        <code>TryCopyTo</code> + <code>Advance</code> короче и без лишних шагов.</li>
+    </ul>
+    <p>Почему <code>double</code> читается как <code>long</code>: это те же 8 байт, просто другой взгляд на
+      них. <code>BitConverter.Int64BitsToDouble</code> переинтерпретирует биты обратно в <code>double</code>, и
+      результат совпадает с <code>BitConverter.ToDouble</code> того же буфера (проверено). Поэтому второй
+      <code>stackalloc</code> под значение не нужен — буфер на стеке только один, под код операции, и его
+      размер 8 задан форматом: восемь ASCII-символов — восемь байт.</p>
     <div class="codewrap">
       <p class="cap">Замер (.NET 8, Release, после прогрева; аллокации — <code>GC.GetTotalAllocatedBytes</code>)</p>
       <pre><code class="language-text">naive        записей=200000  сумма=30016700000  аллокации=11719  КБ  gen0=4  время=8 мс
@@ -301,9 +344,9 @@ pipe         записей=200000  сумма=30016700000  аллокации=2
     </div>
     <ul>
       <li><strong>Сумма совпала</strong> — оба разбора корректны; разница только в мусоре.</li>
-      <li><strong>11,7 МБ против 2 КБ.</strong> Основное — 3,9 МБ массива (это уже LOH, глава 6) плюс
-        <strong>200 000 строк</strong>, каждая из которых отдельный объект в куче. Строки — самый дорогой
-        подарок: их ещё и собирает Gen0.</li>
+      <li><strong>11,7 МБ против 2 КБ.</strong> Основное — те самые 4 000 000 байт массива (3 906 КиБ, уже LOH,
+        глава 6) плюс <strong>200 000 строк</strong>, каждая из которых отдельный объект в куче. Строки — самый
+        дорогой подарок: их ещё и собирает Gen0.</li>
       <li><strong><code>AdvanceTo(consumed, buffer.End)</code></strong> — ключевая строка: разобрали сколько
         смогли, неполный «хвост» остался в буфере до следующего чтения. Поэтому запись может спокойно
         пересекать границу порции — код этого даже не замечает.</li>
@@ -325,7 +368,7 @@ pipe         записей=200000  сумма=30016700000  аллокации=2
     <p>Подводные камни, о которых стоит помнить: <code>SequenceReader&lt;byte&gt;</code> —
       <code>ref struct</code>, поэтому его нельзя объявить в <code>async</code>-методе (компилятор скажет
       <code>CS4012</code>) — отсюда отдельный синхронный <code>ParseBuffer</code>; <code>stackalloc</code>
-      внутри цикла копит стек (предупреждение <code>CA2014</code>), поэтому буферы вынесены наружу; а
+      внутри цикла копит стек (предупреждение <code>CA2014</code>), поэтому буфер под код вынесен наружу; а
       <code>AdvanceTo</code> нужно вызывать на <em>каждой</em> итерации, иначе <code>PipeReader</code>
       заблокируется, ожидая освобождения буфера.</p>
 
