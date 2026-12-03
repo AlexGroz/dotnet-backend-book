@@ -28,9 +28,9 @@
       <pre><code class="language-csharp">// ✘ OrderService жёстко связан с SqlRepository и строкой подключения
 public class OrderService
 {
-    private readonly SqlRepository _repo = new("Host=db;...");
+    private readonly SqlRepository _repo = new("Host=db;...");   // строка подключения зашита в код
 
-    public Order Get(int id) =&gt; _repo.Find(id);
+    public Order Get(int id) =&gt; _repo.Find(id);               // работаем с конкретным классом
 }</code></pre>
     </div>
     <p>Что здесь плохо:</p>
@@ -44,15 +44,15 @@ public class OrderService
     <h2>Интерфейс как контракт</h2>
     <p>Решение — зависеть от <strong>абстракции</strong> (интерфейса), а не от конкретного класса:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public interface IOrderRepository
+      <pre><code class="language-csharp">public interface IOrderRepository                    // контракт, а не реализация
 {
-    Order? Find(int id);
+    Order? Find(int id);                             // единственный нужный метод
 }
 
 // ✔ класс зависит от контракта и получает его извне
 public class OrderService(IOrderRepository repo)
 {
-    public Order? Get(int id) =&gt; repo.Find(id);
+    public Order? Get(int id) =&gt; repo.Find(id);   // зависимость пришла в конструкторе
 }</code></pre>
     </div>
     <p>Теперь <code>OrderService</code> не знает, откуда приходят данные: база, кэш или заглушка в тесте.
@@ -76,36 +76,36 @@ public class OrderService(IOrderRepository repo)
 
 public class OrderService(IOrderRepository repo)    // ← этот класс не меняется нигде ниже
 {
-    public Order? Get(int id) =&gt; repo.Find(id);
+    public Order? Get(int id) =&gt; repo.Find(id);                                           // и этот класс не изменится
 }</code></pre>
     </div>
     <p>И три реализации контракта, которые понадобятся ниже (каждая в жизни лежит в своём файле):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class DbOrderRepository : IOrderRepository
+      <pre><code class="language-csharp">public sealed class DbOrderRepository : IOrderRepository                                             // реализация: база
 {
-    public int Calls { get; private set; }
+    public int Calls { get; private set; }                                                           // счётчик обращений к «базе»
 
-    public Order? Find(int id)
+    public Order? Find(int id)                                                                       // читаем заказ
     {
         Calls++;                                  // считаем обращения, чтобы показать эффект кэша
         return new Order(id, 100m);               // здесь был бы EF Core
     }
 }
 
-public sealed class CachedOrderRepository(IOrderRepository inner) : IOrderRepository
+public sealed class CachedOrderRepository(IOrderRepository inner) : IOrderRepository                 // декоратор: тот же контракт
 {
-    private readonly Dictionary&lt;int, Order&gt; _cache = new();
+    private readonly Dictionary&lt;int, Order&gt; _cache = new();                                    // кэш внутри декоратора
 
-    public Order? Find(int id)
+    public Order? Find(int id)                                                                       // сначала смотрим в кэш
     {
-        if (_cache.TryGetValue(id, out var cached)) return cached;
-        var order = inner.Find(id);
-        if (order is not null) _cache[id] = order;
-        return order;
+        if (_cache.TryGetValue(id, out var cached)) return cached;                                   // попадание — наружу без базы
+        var order = inner.Find(id);                                                                  // промах — спрашиваем inner
+        if (order is not null) _cache[id] = order;                                                   // запоминаем найденное
+        return order;                                                                                // отдаём вызывающему
     }
 }
 
-public sealed class HttpOrderRepository : IOrderRepository
+public sealed class HttpOrderRepository : IOrderRepository                                           // третья реализация: HTTP
 {
     public Order? Find(int id) =&gt; new(id, 100m);  // здесь был бы HTTP-вызов
 }</code></pre>
@@ -118,21 +118,21 @@ public sealed class HttpOrderRepository : IOrderRepository
       <pre><code class="language-csharp">// «подделка»: без базы, без сети, ещё и считает обращения
 public sealed class FakeOrderRepository(Order? preset) : IOrderRepository
 {
-    public int Calls { get; private set; }
+    public int Calls { get; private set; }                                  // сколько раз тест сходил в подделку
 
-    public Order? Find(int id)
+    public Order? Find(int id)                                              // подделка отвечает мгновенно
     {
-        Calls++;
-        return preset;
+        Calls++;                                                            // фиксируем обращение
+        return preset;                                                      // и возвращаем заранее заданное
     }
 }
 
 // сам тест
 var fake = new FakeOrderRepository(new Order(42, 199.90m));
-var service = new OrderService(fake);
+var service = new OrderService(fake);                                       // тест подставил свою реализацию
 
-Console.WriteLine(service.Get(42));
-Console.WriteLine($"обращений к подделке: {fake.Calls}");</code></pre>
+Console.WriteLine(service.Get(42));                                         // вернулся заказ с Id = 42
+Console.WriteLine($"обращений к подделке: {fake.Calls}");                   // обращений к подделке: 1</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">Order { Id = 42, Total = 199.90 }
 обращений к подделке: 1</code></pre>
@@ -143,15 +143,15 @@ Console.WriteLine($"обращений к подделке: {fake.Calls}");</cod
 
     <h3>2. Заменяемость: база → кэш → внешний API</h3>
     <div class="codewrap">
-      <pre><code class="language-csharp">IOrderRepository[] variants =
+      <pre><code class="language-csharp">IOrderRepository[] variants =                                                                // три реализации — один тип переменной
 {
     new DbOrderRepository(),                              // читаем из базы
     new CachedOrderRepository(new DbOrderRepository()),   // база + кэш
     new HttpOrderRepository()                             // внешний сервис
 };
 
-foreach (var repo in variants)
-    Console.WriteLine($"{repo.GetType().Name,-22} -&gt; {new OrderService(repo).Get(5)}");</code></pre>
+foreach (var repo in variants)                                                               // один и тот же код работает со всеми
+    Console.WriteLine($"{repo.GetType().Name,-22} -&gt; {new OrderService(repo).Get(5)}");   // печатаем реализацию и результат</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">DbOrderRepository      -> Order { Id = 5, Total = 100 }
 CachedOrderRepository  -> Order { Id = 5, Total = 100 }
@@ -162,13 +162,13 @@ HttpOrderRepository    -> Order { Id = 5, Total = 100 }</code></pre>
 
     <h3>3. Изоляция изменений: правка заперта в одном классе</h3>
     <div class="codewrap">
-      <pre><code class="language-csharp">var db = new DbOrderRepository();
+      <pre><code class="language-csharp">var db = new DbOrderRepository();                                                      // настоящая реализация
 var repo = new CachedOrderRepository(db);          // добавили кэш...
-var service = new OrderService(repo);
+var service = new OrderService(repo);                                                  // сервис не менялся
 
-service.Get(5);
+service.Get(5);                                                                        // первое обращение
 service.Get(5);                                    // ...и второй раз в базу не идём
-Console.WriteLine($"в «базу» сходили {db.Calls} раз(а)");</code></pre>
+Console.WriteLine($"в «базу» сходили {db.Calls} раз(а)");                              // в «базу» сходили 1 раз</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">в «базу» сходили 1 раз(а)</code></pre>
     </div>
@@ -178,10 +178,10 @@ Console.WriteLine($"в «базу» сходили {db.Calls} раз(а)");</cod
 
     <h3>4. Параллельная работа: два класса на одном контракте</h3>
     <div class="codewrap">
-      <pre><code class="language-csharp">IOrderRepository cached = new CachedOrderRepository(new DbOrderRepository());
-IOrderRepository http   = new HttpOrderRepository();
+      <pre><code class="language-csharp">IOrderRepository cached = new CachedOrderRepository(new DbOrderRepository());                     // база, обёрнутая кэшем
+IOrderRepository http   = new HttpOrderRepository();                                              // внешний сервис
 
-Console.WriteLine($"{cached.GetType().Name} и {http.GetType().Name}: общего только Find(int)");</code></pre>
+Console.WriteLine($"{cached.GetType().Name} и {http.GetType().Name}: общего только Find(int)");   // общего у них только контракт</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">CachedOrderRepository и HttpOrderRepository: общего только Find(int)</code></pre>
     </div>

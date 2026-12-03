@@ -31,7 +31,8 @@
     </div>
     <p>Компонент выглядит как функция с «следующим» компонентом внутри:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">app.Use(async (context, next) =&gt;
+      <pre><code class="language-csharp">// middleware: своя работа до и после next
+app.Use(async (context, next) =&gt;
 {
     var sw = Stopwatch.StartNew();
 
@@ -101,16 +102,17 @@ app.MapGet("/orders/{id:int}", (int id) =&gt; Results.Ok(new { id }));</code></p
     <p><strong>Minimal API</strong> — это способ объявить эндпоинт <em>прямо в</em> <code>Program.cs</code>,
       функцией, без контроллеров и без отдельных классов:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var builder = WebApplication.CreateBuilder(args);
-var app = builder.Build();
+      <pre><code class="language-csharp">var builder = WebApplication.CreateBuilder(args);                                        // хост с готовым конвейером
+var app = builder.Build();                                                               // конвейер собирается здесь
 
+// конечная точка: id из маршрута, db из DI
 app.MapGet("/orders/{id:int}", async (int id, OrdersDb db, CancellationToken ct) =&gt;
 {
     var order = await db.Orders.FindAsync(new object[] { id }, ct);
     return order is null ? Results.NotFound() : Results.Ok(order);
 });
 
-app.Run();</code></pre>
+app.Run();                                                                               // запуск приложения</code></pre>
     </div>
     <p>Зависимости (<code>OrdersDb</code>, <code>CancellationToken</code>) подставляются в параметры
       автоматически — контейнер и привязка модели работают и здесь. <code>OrdersDb</code> — контекст EF Core
@@ -121,18 +123,18 @@ app.Run();</code></pre>
       работы на себя:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">[ApiController]                       // ← включает автоматическую валидацию модели
-[Route("api/orders")]
-public sealed class OrdersController : ControllerBase
+[Route("api/orders")]                                                                         // префикс всех маршрутов контроллера
+public sealed class OrdersController : ControllerBase                                         // контроллер вместо минимального API
 {
-    [HttpGet("{id:int}")]
-    public async Task&lt;ActionResult&lt;Order&gt;&gt; Get(int id, CancellationToken ct)
+    [HttpGet("{id:int}")]                                                                     // GET /api/orders/{id}
+    public async Task&lt;ActionResult&lt;Order&gt;&gt; Get(int id, CancellationToken ct)      // сам обработчик
     {
-        var order = await _db.Orders.FindAsync(new object[] { id }, ct);
-        return order is null ? NotFound() : Ok(order);
+        var order = await _db.Orders.FindAsync(new object[] { id }, ct);                      // ищем заказ по ключу
+        return order is null ? NotFound() : Ok(order);                                        // 404 или 200
     }
 
-    [HttpPost]
-    public async Task&lt;IActionResult&gt; Create(CreateOrderDto dto, CancellationToken ct)
+    [HttpPost]                                                                                // POST /api/orders
+    public async Task&lt;IActionResult&gt; Create(CreateOrderDto dto, CancellationToken ct)   // dto уже проверен атрибутами
     {
         // если dto невалиден, [ApiController] уже вернул 400 — сюда управление не дошло
         …
@@ -160,7 +162,8 @@ public sealed class OrdersController : ControllerBase
     <p>Правила вешаются атрибутами <code>System.ComponentModel.DataAnnotations</code> — теми же, что понимает
       <code>[ApiController]</code> в MVC:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed record CreateOrderDto(
+      <pre><code class="language-csharp">// DTO с атрибутами валидации
+public sealed record CreateOrderDto(
     [property: Range(1, int.MaxValue, ErrorMessage = "CustomerId должен быть больше 0")]
     int CustomerId,
 
@@ -177,24 +180,25 @@ public sealed class OrdersController : ControllerBase
     <div class="codewrap">
       <pre><code class="language-csharp">// using System.ComponentModel.DataAnnotations;
 
-static Dictionary&lt;string, string[]&gt; Validate(object dto)
+static Dictionary&lt;string, string[]&gt; Validate(object dto)                                                // ручная валидация: dto приходит как object
 {
-    var results = new List&lt;ValidationResult&gt;();
+    var results = new List&lt;ValidationResult&gt;();                                                         // сюда сложатся все ошибки
 
     // validateAllProperties: true — иначе проверятся только [Required]
     if (Validator.TryValidateObject(dto, new ValidationContext(dto), results, validateAllProperties: true))
-        return new Dictionary&lt;string, string[]&gt;();
+        return new Dictionary&lt;string, string[]&gt;();                                                      // ошибок нет — пустой словарь
 
-    return results
-        .SelectMany(r =&gt; (r.MemberNames.Any() ? r.MemberNames : new[] { "" })
+    return results                                                                                            // иначе собираем ошибки по полям
+        .SelectMany(r =&gt; (r.MemberNames.Any() ? r.MemberNames : new[] { "" })                              // поле, к которому относится ошибка
             .Select(member =&gt; (Member: member, Message: r.ErrorMessage ?? "неверное значение")))
-        .GroupBy(x =&gt; x.Member)
-        .ToDictionary(g =&gt; g.Key, g =&gt; g.Select(x =&gt; x.Message).ToArray());
+        .GroupBy(x =&gt; x.Member)                                                                            // группируем по имени поля
+        .ToDictionary(g =&gt; g.Key, g =&gt; g.Select(x =&gt; x.Message).ToArray());                          // поле → массив сообщений
 }</code></pre>
     </div>
     <p>Эндпоинт: проверили — вернули <code>400</code>; ошибок нет — идём дальше.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">app.MapPost("/orders", (CreateOrderDto dto) =&gt;
+      <pre><code class="language-csharp">// валидация внутри обработчика
+app.MapPost("/orders", (CreateOrderDto dto) =&gt;
 {
     var errors = Validate(dto);
     if (errors.Count &gt; 0)
@@ -235,34 +239,35 @@ static Dictionary&lt;string, string[]&gt; Validate(object dto)
     <div class="codewrap">
       <pre><code class="language-csharp">// using FluentValidation;
 
-public sealed class CreateOrderValidator : AbstractValidator&lt;CreateOrderDto&gt;
+public sealed class CreateOrderValidator : AbstractValidator&lt;CreateOrderDto&gt;                               // правила FluentValidation
 {
-    public CreateOrderValidator()
+    public CreateOrderValidator()                                                                                // правила задаются в конструкторе
     {
-        RuleFor(x =&gt; x.CustomerId).GreaterThan(0).WithMessage("CustomerId должен быть больше 0");
-        RuleFor(x =&gt; x.Total).GreaterThan(0).WithMessage("Total должен быть положительным");
+        RuleFor(x =&gt; x.CustomerId).GreaterThan(0).WithMessage("CustomerId должен быть больше 0");             // CustomerId больше нуля
+        RuleFor(x =&gt; x.Total).GreaterThan(0).WithMessage("Total должен быть положительным");                  // Total положительный
     }
 }
 
 // один фильтр на все DTO: IValidator&lt;T&gt; приходит из контейнера
 public sealed class ValidationFilter&lt;T&gt;(IValidator&lt;T&gt; validator) : IEndpointFilter where T : class
 {
+    // фильтр вызывается до обработчика
     public async ValueTask&lt;object?&gt; InvokeAsync(EndpointFilterInvocationContext ctx,
                                               EndpointFilterDelegate next)
     {
-        var dto = ctx.Arguments.OfType&lt;T&gt;().FirstOrDefault();
-        if (dto is null) return await next(ctx);
+        var dto = ctx.Arguments.OfType&lt;T&gt;().FirstOrDefault();                                              // достаём аргумент нужного типа
+        if (dto is null) return await next(ctx);                                                                 // не наш аргумент — пропускаем
 
-        var result = await validator.ValidateAsync(dto);
-        return result.IsValid ? await next(ctx) : Results.ValidationProblem(result.ToDictionary());
+        var result = await validator.ValidateAsync(dto);                                                         // прогоняем правила
+        return result.IsValid ? await next(ctx) : Results.ValidationProblem(result.ToDictionary());              // невалидно — 400 с деталями
     }
 }</code></pre>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddValidatorsFromAssemblyContaining&lt;CreateOrderValidator&gt;();
+      <pre><code class="language-csharp">builder.Services.AddValidatorsFromAssemblyContaining&lt;CreateOrderValidator&gt;();                     // все валидаторы из сборки
 builder.Services.AddScoped(typeof(ValidationFilter&lt;&gt;));       // открытый generic — под любой T
 
-app.MapPost("/orders", (CreateOrderDto dto) =&gt; Results.Ok(dto))
+app.MapPost("/orders", (CreateOrderDto dto) =&gt; Results.Ok(dto))                                      // обработчик без if-ов: вся проверка в фильтре
    .AddEndpointFilter&lt;ValidationFilter&lt;CreateOrderDto&gt;&gt;();   // ← вся проверка здесь</code></pre>
     </div>
     <p>Обработчик остаётся в одну строку: невалидный запрос до него не доходит. Ответ тот же по форме — на том
