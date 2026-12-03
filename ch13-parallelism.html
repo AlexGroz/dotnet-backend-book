@@ -27,12 +27,12 @@
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ последовательно: 2 × 100 мс = 200 мс
 var a = await GetAAsync(ct);
-var b = await GetBAsync(ct);
+var b = await GetBAsync(ct);   // второй запрос ждёт первого
 
 // ✔ параллельно: ~100 мс
 var ta = GetAAsync(ct);
-var tb = GetBAsync(ct);
-await Task.WhenAll(ta, tb);</code></pre>
+var tb = GetBAsync(ct);        // задача стартует сразу, без await
+await Task.WhenAll(ta, tb);    // ждём обе разом</code></pre>
     </div>
     <p><code>Task.WhenAll</code> подходит для <strong>небольшого фиксированного</strong> набора операций —
       двух-пяти. Для длинных списков он опасен (см. ниже).</p>
@@ -50,15 +50,16 @@ await Task.WhenAll(ta, tb);</code></pre>
     <h2>Ограничение параллелизма</h2>
     <div class="codewrap">
       <p class="cap">Вариант 1: SemaphoreSlim</p>
-      <pre><code class="language-csharp">private static readonly SemaphoreSlim Gate = new(initialCount: 8);
+      <pre><code class="language-csharp">private static readonly SemaphoreSlim Gate = new(initialCount: 8);   // не больше восьми одновременно
 
-await Gate.WaitAsync(ct);
-try   { await ProcessOneAsync(id, ct); }
-finally { Gate.Release(); }</code></pre>
+await Gate.WaitAsync(ct);                                            // занимаем слот
+try   { await ProcessOneAsync(id, ct); }                             // полезная работа в слоте
+finally { Gate.Release(); }                                          // слот вернули даже при исключении</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Вариант 2 (.NET 6+): Parallel.ForEachAsync — встроенный лимит</p>
-      <pre><code class="language-csharp">await Parallel.ForEachAsync(
+      <pre><code class="language-csharp">// то же ограничение, но без ручного семафора
+await Parallel.ForEachAsync(
     ids,
     new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = ct },
     async (id, token) =&gt; await ProcessOneAsync(id, token));</code></pre>
@@ -106,12 +107,13 @@ finally { Gate.Release(); }</code></pre>
 
     <div class="codewrap">
       <p class="cap">Проверим: 12 операций по 60 мс, лимит 3 (в логе <code>+id</code> — начал, <code>-id</code> — закончил)</p>
-      <pre><code class="language-csharp">var ids = Enumerable.Range(1, 12);
-var ct = CancellationToken.None;
+      <pre><code class="language-csharp">var ids = Enumerable.Range(1, 12);                                                         // двенадцать задач
+var ct = CancellationToken.None;                                                           // отмены в примере нет
 
-using var gate = new SemaphoreSlim(3);
-var log = new List&lt;string&gt;();
+using var gate = new SemaphoreSlim(3);                                                     // не больше трёх одновременно
+var log = new List&lt;string&gt;();                                                        // сюда пишем вход и выход
 
+// двенадцать асинхронных задач сразу
 await Task.WhenAll(ids.Select(async id =&gt;
 {
     await gate.WaitAsync(ct);
@@ -161,9 +163,11 @@ await Parallel.ForEachAsync(ids,
     <h2>Потоковая обработка: IAsyncEnumerable</h2>
     <p>Если результат большой, не нужно грузить его целиком в память — можно отдавать по мере чтения:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public async IAsyncEnumerable&lt;OrderDto&gt; StreamAsync(
+      <pre><code class="language-csharp">// поток результатов вместо списка
+public async IAsyncEnumerable&lt;OrderDto&gt; StreamAsync(
     [EnumeratorCancellation] CancellationToken ct)
 {
+    // читаем из БД построчно, без ToList
     await foreach (var o in _db.Orders.AsNoTracking()
                        .Select(x =&gt; new OrderDto(x.Id, x.Total))
                        .AsAsyncEnumerable()
@@ -202,17 +206,19 @@ await Parallel.ForEachAsync(ids,
       ASP.NET Core умеет сериализовать <code>IAsyncEnumerable&lt;T&gt;</code> <em>потоком</em>: клиент получает
       строки по мере их чтения из PostgreSQL.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">[HttpGet("orders/export")]
+      <pre><code class="language-csharp">[HttpGet("orders/export")]                                                                                        // GET /api/orders/export
+// отдаём потоком, а не списком
 public IAsyncEnumerable&lt;OrderDto&gt; Export(
     [FromQuery] DateOnly day,
     CancellationToken ct)                      // отмена придёт, если клиент отключится
-    =&gt; _db.Orders
+    =&gt; _db.Orders                                                                                              // запрос строится, но не выполняется
           .AsNoTracking()                      // ничего не отслеживаем: читаем и отдаём
+          // границы дня уходят в SQL
           .Where(o =&gt; o.CreatedAt &gt;= day.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc)
                    &amp;&amp; o.CreatedAt &lt;  day.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc))
-          .Select(o =&gt; new OrderDto(o.Id, o.Total))
+          .Select(o =&gt; new OrderDto(o.Id, o.Total))                                                            // только нужные поля
           .AsAsyncEnumerable()                 // ← поток из БД, без ToListAsync()
-          .WithCancellation(ct);</code></pre>
+          .WithCancellation(ct);                                                                                  // отмена клиента остановит чтение</code></pre>
     </div>
 
     <div class="box note">
@@ -254,18 +260,18 @@ public IAsyncEnumerable&lt;OrderDto&gt; Export(
         <code>Select(...).AsAsyncEnumerable()</code> — один SQL, сколько бы строк он ни вернул.</p>
       <p><strong>Но</strong> <code>IAsyncEnumerable</code> — не кэш, а «фабрика»: каждый новый обход выполняет
         запрос заново.</p>
-      <pre><code class="language-csharp">async IAsyncEnumerable&lt;int&gt; Rows()
+      <pre><code class="language-csharp">async IAsyncEnumerable&lt;int&gt; Rows()                                     // источник, который считает свои запросы
 {
-    queries++;
-    Console.WriteLine($"  [БД]  запрос №{queries} выполнен");
-    for (var i = 1; i &lt;= 3; i++)
+    queries++;                                                               // ещё один запрос к базе
+    Console.WriteLine($"  [БД]  запрос №{queries} выполнен");                // печатаем факт запроса
+    for (var i = 1; i &lt;= 3; i++)                                          // три строки результата
     {
-        Console.WriteLine($"  [БД]  строка {i} прочитана");
-        yield return i;
+        Console.WriteLine($"  [БД]  строка {i} прочитана");                  // и каждая читается отдельно
+        yield return i;                                                      // отдаём строку потребителю
     }
 }
 
-await foreach (var r in Rows()) Console.WriteLine($"  [код] получил {r}");
+await foreach (var r in Rows()) Console.WriteLine($"  [код] получил {r}");   // первое перечисление — один запрос
 await foreach (var r in Rows()) { }          // ← это ВТОРОЙ запрос к базе</code></pre>
       <p class="cap">Вывод</p>
       <pre><code class="language-text">  [БД]  запрос №1 выполнен

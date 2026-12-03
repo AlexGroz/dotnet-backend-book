@@ -50,33 +50,33 @@
       <code>[ApiController]</code> сам вернёт <code>400</code>, если правила нарушены.</p>
     <div class="codewrap">
       <p class="cap">Модель запроса с правилами (файл Contracts/CreateOrderRequest.cs)</p>
-      <pre><code class="language-csharp">public sealed class CreateOrderRequest
+      <pre><code class="language-csharp">public sealed class CreateOrderRequest                                        // модель запроса на создание заказа
 {
     // [Required] на int не нужен: у значимого типа не бывает null, поэтому атрибут
     // не сработает никогда, а 0 для него — валидное значение; ноль отсекает [Range].
     [Required]
     [Range(1, int.MaxValue)]                    // должно быть больше нуля
-    public int CustomerId { get; init; }
+    public int CustomerId { get; init; }                                      // ноль отсекает [Range] выше
 
-    [Required]
+    [Required]                                                                // обязательное поле
     [StringLength(200, MinimumLength = 3)]      // длина строки
-    public string Title { get; init; } = "";
+    public string Title { get; init; } = "";                                  // пустая строка по умолчанию, но [Required] её отсечёт
 
     [EmailAddress]                              // формат e-mail
-    public string? ContactEmail { get; init; }
+    public string? ContactEmail { get; init; }                                // необязательный: null допустим
 
     [Range(0.01, 1_000_000)]                    // цена в разумных пределах
-    public decimal Total { get; init; }
+    public decimal Total { get; init; }                                       // сумма с ограничением сверху
 }</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Контроллер: модель проверится сама</p>
       <pre><code class="language-csharp">[ApiController]                                // ← без этого атрибута авто-проверки не будет
-[Route("api/orders")]
-public class OrdersController : ControllerBase
+[Route("api/orders")]                                                                           // префикс маршрутов контроллера
+public class OrdersController : ControllerBase                                                  // контроллер с [ApiController]
 {
-    [HttpPost]
-    public IActionResult Create(CreateOrderRequest request)
+    [HttpPost]                                                                                  // POST /api/orders
+    public IActionResult Create(CreateOrderRequest request)                                     // модель уже провалидирована
     {
         // сюда управление дойдёт только если модель валидна,
         // иначе ASP.NET Core вернёт 400 с описанием ошибок
@@ -93,7 +93,8 @@ public class OrdersController : ControllerBase
     <h2>Minimal API: валидация вручную или через фильтр</h2>
     <p>В <strong>Minimal API</strong> нет автоматической проверки модели — её делают сами:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">app.MapPost("/orders", (CreateOrderRequest request) =&gt;
+      <pre><code class="language-csharp">// в минимальном API проверять надо руками
+app.MapPost("/orders", (CreateOrderRequest request) =&gt;
 {
     // 1) проверяем формат/обязательные поля
     var errors = new List&lt;string&gt;();
@@ -118,28 +119,28 @@ public class OrdersController : ControllerBase
       отдельном классе-валидаторе, а на самой модели не ставят ничего. Библиотека —
       <strong>FluentValidation</strong>, ставится обычным пакетом:</p>
     <div class="codewrap">
-      <pre><code class="language-bash">dotnet add package FluentValidation</code></pre>
+      <pre><code class="language-bash">dotnet add package FluentValidation   # пакет с правилами</code></pre>
     </div>
     <p>Правила пишутся в конструкторе валидатора, «цепочкой» вызовов. Модель — та же,
       <code>CreateOrderRequest</code>:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">using FluentValidation;   // без него не видно ни AbstractValidator, ни RuleFor
 
-public sealed class CreateOrderValidator : AbstractValidator&lt;CreateOrderRequest&gt;
+public sealed class CreateOrderValidator : AbstractValidator&lt;CreateOrderRequest&gt;   // правила отдельным классом
 {
-    public CreateOrderValidator()
+    public CreateOrderValidator()                                                        // правила объявляются в конструкторе
     {
-        RuleFor(x =&gt; x.CustomerId).GreaterThan(0)
-            .WithMessage("CustomerId должен быть больше нуля");
+        RuleFor(x =&gt; x.CustomerId).GreaterThan(0)                                     // CustomerId больше нуля
+            .WithMessage("CustomerId должен быть больше нуля");                          // текст ошибки для клиента
 
         // два правила на одно свойство: цепочка
         RuleFor(x =&gt; x.Title).NotEmpty()
-            .WithMessage("Title обязателен")
-            .MaximumLength(200)
-            .WithMessage("Title длиннее 200 символов");
+            .WithMessage("Title обязателен")                                             // пустая строка тоже ошибка
+            .MaximumLength(200)                                                          // второе правило на то же поле
+            .WithMessage("Title длиннее 200 символов");                                  // своё сообщение для второй проверки
 
-        RuleFor(x =&gt; x.Total).GreaterThan(0)
-            .WithMessage("Сумма должна быть больше нуля");
+        RuleFor(x =&gt; x.Total).GreaterThan(0)                                          // сумма положительная
+            .WithMessage("Сумма должна быть больше нуля");                               // и её сообщение
     }
 }</code></pre>
     </div>
@@ -169,19 +170,19 @@ public sealed class CreateOrderValidator : AbstractValidator&lt;CreateOrderReque
       выражением: порог берётся из самой модели. Пример для заказа с датами (это уже другой DTO —
       <code>CreateBookingRequest</code>):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class CreateBookingRequest
+      <pre><code class="language-csharp">public sealed class CreateBookingRequest                                                     // запрос на бронирование
 {
-    public DateTime StartsAt { get; init; }
-    public DateTime EndsAt { get; init; }
+    public DateTime StartsAt { get; init; }                                                  // начало интервала
+    public DateTime EndsAt { get; init; }                                                    // конец интервала
 }
 
-public sealed class CreateBookingValidator : AbstractValidator&lt;CreateBookingRequest&gt;
+public sealed class CreateBookingValidator : AbstractValidator&lt;CreateBookingRequest&gt;   // правило, зависящее от другого поля
 {
-    public CreateBookingValidator()
+    public CreateBookingValidator()                                                          // сравниваем два поля одной модели
     {
         // порог — не число, а поле x.StartsAt той же модели: «конец позже начала»
         RuleFor(x =&gt; x.EndsAt).GreaterThan(x =&gt; x.StartsAt)
-            .WithMessage("Дата окончания должна быть позже даты начала");
+            .WithMessage("Дата окончания должна быть позже даты начала");                    // сообщение о нарушении
     }
 }</code></pre>
     </div>

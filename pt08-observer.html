@@ -28,15 +28,15 @@
     <p>Заказ оплачен — надо, чтобы об этом узнали все, кому интересно. Сам заказ не должен знать, кто
       именно слушает:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class Order
+      <pre><code class="language-csharp">public sealed class Order                                                             // источник события
 {
-    public decimal Total { get; init; }
+    public decimal Total { get; init; }                                               // сумма заказа
 
     // Событие: «кто хочет — подпишись». Тип EventHandler&lt;decimal&gt; значит
     // «обработчик получает отправителя и число (сумму)».
     public event EventHandler&lt;decimal&gt;? Paid;
 
-    public void Pay()
+    public void Pay()                                                                 // единственное место, где событие поднимается
     {
         // … тут списание денег …
         Paid?.Invoke(this, Total);   // ?. — если подписчиков нет, ничего не падает
@@ -44,13 +44,13 @@
 }</code></pre>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">var order = new Order { Total = 1500m };
+      <pre><code class="language-csharp">var order = new Order { Total = 1500m };                                                       // заказ на 1500
 
-order.Paid += (sender, total) =&gt; Console.WriteLine($"[письмо] оплачен заказ на {total}");
-order.Paid += (sender, total) =&gt; Console.WriteLine($"[склад] зарезервировать товары");
-order.Paid += (sender, total) =&gt; Console.WriteLine($"[аналитика] +1 оплата");
+order.Paid += (sender, total) =&gt; Console.WriteLine($"[письмо] оплачен заказ на {total}");   // первый подписчик
+order.Paid += (sender, total) =&gt; Console.WriteLine($"[склад] зарезервировать товары");      // второй подписчик
+order.Paid += (sender, total) =&gt; Console.WriteLine($"[аналитика] +1 оплата");               // третий подписчик
 
-order.Pay();</code></pre>
+order.Pay();                                                                                   // одно событие — три реакции</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Что окажется на консоли</p>
@@ -70,7 +70,7 @@ order.Paid += (sender, total) =&gt; Console.WriteLine($"[письмо] опла�
 
 // ровно то же самое обычным методом
 order.Paid += OnPaid;
-void OnPaid(object? sender, decimal total) =&gt; Console.WriteLine($"[письмо] оплачен заказ на {total}");</code></pre>
+void OnPaid(object? sender, decimal total) =&gt; Console.WriteLine($"[письмо] оплачен заказ на {total}");   // обычный метод вместо лямбды</code></pre>
       </div>
       <p>Типы не пишут, потому что они берутся из типа события:
         <code>event EventHandler&lt;decimal&gt;? Paid</code> — это делегат
@@ -103,9 +103,9 @@ void OnPaid(object? sender, decimal total) =&gt; Console.WriteLine($"[письм
     <h2>Проблема в реальном проекте</h2>
     <p>Сначала — как это выглядит, когда паттерна нет. Метод оплаты в сервисе заказов:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public async Task PayAsync(Guid orderId)
+      <pre><code class="language-csharp">public async Task PayAsync(Guid orderId)                                              // так делать не надо: всё в одном методе
 {
-    var order = await _db.Orders.FindAsync(orderId);
+    var order = await _db.Orders.FindAsync(orderId);                                  // загружаем заказ
     order!.MarkAsPaid();                   // «!» — заказ точно есть, подробно ниже
     await _db.SaveChangesAsync();          // 1) сохранили заказ
 
@@ -136,22 +136,22 @@ public sealed record OrderPaid(Guid OrderId, decimal Total, DateTimeOffset At);
 // 2) Контракт обработчика: одна реакция — один класс.
 public interface IOrderPaidHandler
 {
-    Task HandleAsync(OrderPaid e, CancellationToken ct);
+    Task HandleAsync(OrderPaid e, CancellationToken ct);                                           // одна реакция — один класс
 }
 
 // 3) Сервис оплаты больше ничего не знает о подписчиках.
 public sealed class OrderService(AppDbContext db, IEnumerable&lt;IOrderPaidHandler&gt; handlers)
 {
-    public async Task PayAsync(Guid orderId, CancellationToken ct)
+    public async Task PayAsync(Guid orderId, CancellationToken ct)                                 // сервис не знает, кто подписан
     {
-        var order = await db.Orders.FindAsync([orderId], ct);
+        var order = await db.Orders.FindAsync([orderId], ct);                                      // загружаем заказ по ключу
         order!.MarkAsPaid();                    // правило живёт в сущности — глава 7
 
         await db.SaveChangesAsync(ct);          // СНАЧАЛА фиксируем в базе
 
-        var e = new OrderPaid(order.Id, order.Total, DateTimeOffset.UtcNow);
+        var e = new OrderPaid(order.Id, order.Total, DateTimeOffset.UtcNow);                       // событие: факт, который уже случился
         foreach (var handler in handlers)       // ПОТОМ сообщаем всем
-            await handler.HandleAsync(e, ct);
+            await handler.HandleAsync(e, ct);                                                      // сообщаем каждому обработчику
     }
 }</code></pre>
     </div>
@@ -240,9 +240,9 @@ public sealed class OrderPaid : IEquatable&lt;OrderPaid&gt;
 
     public Guid OrderId { get; init; }             // свойства только для чтения:
     public decimal Total { get; init; }            // после создания изменить нельзя
-    public DateTimeOffset At { get; init; }
+    public DateTimeOffset At { get; init; }                                                      // когда это произошло
 
-    public override string ToString() =&gt; $"OrderPaid {{ OrderId = …, Total = …, At = … }}";
+    public override string ToString() =&gt; $"OrderPaid {{ OrderId = …, Total = …, At = … }}";   // печать в стиле record
     // плюс сравнение по значениям (==) и деконструкция: var (id, total, at) = e;
 }</code></pre>
       </div>
@@ -262,19 +262,19 @@ public sealed class OrderPaid : IEquatable&lt;OrderPaid&gt;
       <pre><code class="language-csharp">// 4) Реакции — отдельные классы, каждый со своей зависимостью.
 public sealed class SendReceiptOnOrderPaid(IEmail email) : IOrderPaidHandler
 {
-    public Task HandleAsync(OrderPaid e, CancellationToken ct)
-        =&gt; email.SendReceiptAsync(e.OrderId, e.Total, ct);
+    public Task HandleAsync(OrderPaid e, CancellationToken ct)                    // реакция: письмо клиенту
+        =&gt; email.SendReceiptAsync(e.OrderId, e.Total, ct);                     // данные берём из события
 }
 
-public sealed class ReserveStockOnOrderPaid(IStock stock) : IOrderPaidHandler
+public sealed class ReserveStockOnOrderPaid(IStock stock) : IOrderPaidHandler     // вторая реакция: склад
 {
-    public Task HandleAsync(OrderPaid e, CancellationToken ct)
-        =&gt; stock.ReserveAsync(e.OrderId, ct);
+    public Task HandleAsync(OrderPaid e, CancellationToken ct)                    // та же сигнатура обработчика
+        =&gt; stock.ReserveAsync(e.OrderId, ct);                                  // своя зависимость — свой класс
 }
 
 // 5) Регистрация: порядок вызовов = порядок регистраций.
 builder.Services.AddScoped&lt;IOrderPaidHandler, SendReceiptOnOrderPaid&gt;();
-builder.Services.AddScoped&lt;IOrderPaidHandler, ReserveStockOnOrderPaid&gt;();</code></pre>
+builder.Services.AddScoped&lt;IOrderPaidHandler, ReserveStockOnOrderPaid&gt;();   // подписчик 2 — порядок вызовов задан регистрацией</code></pre>
     </div>
     <p><code>IEnumerable&lt;IOrderPaidHandler&gt;</code> — это и есть «список подписчиков», который
       подставляет DI (механика — «Backend на .NET», глава 15). Новый подписчик = новый класс + одна строка
@@ -287,11 +287,12 @@ builder.Services.AddScoped&lt;IOrderPaidHandler, ReserveStockOnOrderPaid&gt;();<
       <code>db</code> и <code>handlers</code> — ровно так же, как <code>inner</code> в главе 5.</p>
     <p>Вызывают сервис снаружи — из endpoint'а, который получает его из контейнера по типу:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddDbContext&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs));
+      <pre><code class="language-csharp">builder.Services.AddDbContext&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs));                               // контекст БД для сервиса оплаты
 builder.Services.AddScoped&lt;OrderService&gt;();                                  // сам сервис оплаты
 builder.Services.AddScoped&lt;IOrderPaidHandler, SendReceiptOnOrderPaid&gt;();     // подписчик 1
 builder.Services.AddScoped&lt;IOrderPaidHandler, ReserveStockOnOrderPaid&gt;();    // подписчик 2
 
+// конечная точка: только вызов сервиса
 app.MapPost("/orders/{id:guid}/pay", async (Guid id, OrderService orders, CancellationToken ct) =&gt;
 {
     await orders.PayAsync(id, ct);      // ← вот здесь код класса и начинает исполняться
@@ -354,12 +355,12 @@ _cache.Invalidated += OnInvalidated;
 // ✔ подписка оформлена парой с отпиской
 public sealed class PriceView : IDisposable
 {
-    private readonly PriceCache _cache;
+    private readonly PriceCache _cache;                                                        // ссылка на долгоживущий кэш
 
-    public PriceView(PriceCache cache)
+    public PriceView(PriceCache cache)                                                         // подписка оформляется в конструкторе
     {
-        _cache = cache;
-        _cache.Invalidated += OnInvalidated;
+        _cache = cache;                                                                        // запомнили источник событий
+        _cache.Invalidated += OnInvalidated;                                                   // подписка внутри пары с отпиской
     }
 
     public void Dispose() =&gt; _cache.Invalidated -= OnInvalidated;   // без этого — утечка
