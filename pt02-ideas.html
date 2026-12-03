@@ -30,18 +30,18 @@
       <pre><code class="language-csharp">// Контракт: «умею отправить сообщение»
 public interface IMessageSender
 {
-    void Send(string to, string text);
+    void Send(string to, string text);                                                            // единственный метод контракта
 }
 
 // Две разные реализации одного контракта
 public sealed class EmailSender : IMessageSender
 {
-    public void Send(string to, string text) =&gt; Console.WriteLine($"Email → {to}: {text}");
+    public void Send(string to, string text) =&gt; Console.WriteLine($"Email → {to}: {text}");    // реализация: письмо
 }
 
-public sealed class SmsSender : IMessageSender
+public sealed class SmsSender : IMessageSender                                                    // вторая реализация
 {
-    public void Send(string to, string text) =&gt; Console.WriteLine($"SMS → {to}: {text}");
+    public void Send(string to, string text) =&gt; Console.WriteLine($"SMS → {to}: {text}");      // реализация: смс
 }
 
 // Потребитель зависит от КОНТРАКТА, а не от конкретного класса
@@ -60,13 +60,13 @@ Notify(new SmsSender());     // смс — метод Notify при этом н�
     <p><strong>Делегирование</strong> — объект получает работу, делает <em>свою</em> часть, а остальное
       <strong>передаёт другому объекту</strong>. Тот, другой, хранится в поле.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class LoggingSender : IMessageSender
+      <pre><code class="language-csharp">public sealed class LoggingSender : IMessageSender                               // декоратор: тот же контракт
 {
     private readonly IMessageSender _inner;          // тот, кому делегируем
 
-    public LoggingSender(IMessageSender inner) =&gt; _inner = inner;
+    public LoggingSender(IMessageSender inner) =&gt; _inner = inner;             // оборачиваем любую реализацию
 
-    public void Send(string to, string text)
+    public void Send(string to, string text)                                     // метод обёртки
     {
         Console.WriteLine($"отправляю на {to}");     // 1) своя работа
         _inner.Send(to, text);                      // 2) отдали работу дальше
@@ -76,7 +76,7 @@ Notify(new SmsSender());     // смс — метод Notify при этом н�
 
 // Собираем: «отправка с логированием поверх обычной отправки»
 IMessageSender sender = new LoggingSender(new EmailSender());
-sender.Send("+7 900 000-00-00", "Заказ готов");</code></pre>
+sender.Send("+7 900 000-00-00", "Заказ готов");                                  // один вызов — логирование плюс отправка</code></pre>
     </div>
     <ul>
       <li><code>LoggingSender</code> <strong>не отправляет сам</strong> — он только оборачивает вызов.</li>
@@ -116,14 +116,14 @@ public Task PayAsync()
 {
     var client = new HttpClient();                       // создаём вручную
     client.BaseAddress = new Uri("https://payments…");   // и настраиваем
-    client.Timeout = TimeSpan.FromSeconds(5);
-    return client.PostAsync("/pay", null);
+    client.Timeout = TimeSpan.FromSeconds(5);                                            // настройка таймаута вручную
+    return client.PostAsync("/pay", null);                                               // и сам вызов
 }
 
 // ✔ кто-то другой подготовил готовый объект — мы только пользуемся
 public sealed class PaymentService(HttpClient client)    // зависимость пришла снаружи
 {
-    public Task PayAsync() =&gt; client.PostAsync("/pay", null);
+    public Task PayAsync() =&gt; client.PostAsync("/pay", null);                         // только вызов: настройки пришли снаружи
 }</code></pre>
     </div>
     <ul>

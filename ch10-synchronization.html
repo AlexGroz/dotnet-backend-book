@@ -73,19 +73,19 @@ public void IncrementShort() =&gt; _counter++;</code></pre>
       <p class="cap">Две альтернативы для одной задачи: безопасно увеличить счётчик</p>
       <pre><code class="language-csharp">// Вариант 1. Блокировка: в участок входит только один поток
 private readonly object _gate = new();
-private int _counter;
+private int _counter;                       // общий счётчик на все потоки
 
-public void IncrementWithLock()
+public void IncrementWithLock()             // вариант с блокировкой
 {
-    lock (_gate) { _counter++; }
+    lock (_gate) { _counter++; }            // критическая секция: один поток за раз
 }
 
 // Вариант 2. Атомарная операция: без блокировки и быстрее
 private int _counter2;
 
-public void IncrementAtomic()
+public void IncrementAtomic()               // вариант без блокировки
 {
-    Interlocked.Increment(ref _counter2);
+    Interlocked.Increment(ref _counter2);   // атомарная операция процессора
 }</code></pre>
     </div>
 
@@ -132,14 +132,14 @@ public void IncrementAtomic()
         оригинал изменить не может.</p>
       <pre><code class="language-csharp">void PlusOne(int x) { x = x + 1; }   // изменится только копия
 
-int a = 5;
-PlusOne(a);
+int a = 5;                                                       // передаём по значению
+PlusOne(a);                                                      // изменяется только копия
 Console.WriteLine(a);   // 5 — оригинал не изменился</code></pre>
       <p><code>ref</code> передаёт <strong>саму переменную</strong> (по ссылке), а не копию:</p>
       <pre><code class="language-csharp">void PlusOneRef(ref int x) { x = x + 1; }  // меняем оригинал
 
-int b = 5;
-PlusOneRef(ref b);
+int b = 5;                                                      // вторая переменная
+PlusOneRef(ref b);                                              // передаём по ссылке
 Console.WriteLine(b);   // 6 — оригинал изменился</code></pre>
       <p>Поэтому <code>Interlocked.Increment</code> и требует <code>ref</code>: ему нужно изменить
         <strong>исходную переменную</strong>, а не её копию.</p>
@@ -151,7 +151,7 @@ Console.WriteLine(b);   // 6 — оригинал изменился</code></pre
 
     <div class="codewrap">
       <p class="cap">Потокобезопасные коллекции — на примере ConcurrentDictionary</p>
-      <pre><code class="language-csharp">private static readonly ConcurrentDictionary&lt;int, User&gt; _cache = new();
+      <pre><code class="language-csharp">private static readonly ConcurrentDictionary&lt;int, User&gt; _cache = new();   // потокобезопасный кэш
 
 // атомарно «получить или добавить» — гонки не будет
 var user = _cache.GetOrAdd(id, key =&gt; LoadUser(key));
@@ -162,7 +162,7 @@ _cache.AddOrUpdate(hits, 1, (key, old) =&gt; old + 1);
 // безопасно «прочитать и убрать»
 if (_cache.TryRemove(id, out var removed))
 {
-    Log(removed);
+    Log(removed);                                                               // removed уже вне словаря
 }</code></pre>
     </div>
     <p>Другие примеры таких коллекций: <code>ConcurrentQueue&lt;T&gt;</code>,
@@ -226,7 +226,7 @@ finally
       <pre><code class="language-csharp">// ✘ поток держит блокировку и при этом заблокирован
 lock (gate)
 {
-    order = LoadOrderAsync(id).GetAwaiter().GetResult();
+    order = LoadOrderAsync(id).GetAwaiter().GetResult();   // блокируем поток, держа блокировку
 }</code></pre>
     </div>
     <p>Здесь две беды сразу. Первая: пока поток ждёт, блокировка занята — все остальные стоят в очереди, то есть
@@ -261,7 +261,7 @@ await sem.WaitAsync(); await Task.Delay(30); → завершилось 8 из 8
     <div class="codewrap">
       <pre><code class="language-csharp">private readonly SemaphoreSlim _gate = new(1, 1);   // один «пропуск»
 
-public async Task&lt;Order&gt; LoadAsync(Guid id, CancellationToken ct)
+public async Task&lt;Order&gt; LoadAsync(Guid id, CancellationToken ct)                         // правильный вариант: SemaphoreSlim
 {
     await _gate.WaitAsync(ct);                      // ждём БЕЗ потока
     try
@@ -291,17 +291,17 @@ public async Task&lt;Order&gt; LoadAsync(Guid id, CancellationToken ct)
     <div class="codewrap">
       <pre><code class="language-csharp">private readonly Lock _gate = new();          // System.Threading.Lock, .NET 9+
 
-public void Apply(Discount d)
+public void Apply(Discount d)                                                             // метод, меняющий общее поле
 {
     lock (_gate)                              // C# 13 разворачивает это в EnterScope()
     {
-        _total -= d.Amount;
+        _total -= d.Amount;                                                               // изменение под lock
     }
 
     // то же самое явно, если нужен using-блок:
     using (_gate.EnterScope())
     {
-        _total -= d.Amount;
+        _total -= d.Amount;                                                               // то же самое через EnterScope
     }
 }</code></pre>
     </div>

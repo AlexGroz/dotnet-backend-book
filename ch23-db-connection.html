@@ -29,17 +29,18 @@
     <div class="codewrap">
       <pre><code class="language-csharp">// «Сырой» ADO.NET: минимум слоёв, полный контроль
 await using var conn = new NpgsqlConnection(connectionString);
-await conn.OpenAsync(ct);
+await conn.OpenAsync(ct);                                                                         // открыли соединение из пула
 
+// команда на этом соединении
 await using var cmd = new NpgsqlCommand(
     "SELECT id, total FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20", conn);
-cmd.Parameters.Add(new NpgsqlParameter { Value = userId, NpgsqlDbType = NpgsqlDbType.Uuid });
+cmd.Parameters.Add(new NpgsqlParameter { Value = userId, NpgsqlDbType = NpgsqlDbType.Uuid });     // параметр вместо склейки строк
 
-await using var reader = await cmd.ExecuteReaderAsync(ct);
-while (await reader.ReadAsync(ct))
+await using var reader = await cmd.ExecuteReaderAsync(ct);                                        // читаем результат потоком
+while (await reader.ReadAsync(ct))                                                                // строка за строкой
 {
-    var id = reader.GetInt64(0);
-    var total = reader.GetDecimal(1);
+    var id = reader.GetInt64(0);                                                                  // колонка 0 — id
+    var total = reader.GetDecimal(1);                                                             // колонка 1 — сумма
 }</code></pre>
     </div>
     <p>Обратите внимание на <code>NpgsqlDbType.Uuid</code>: тип параметра задан явно. Это не педантизм —
@@ -134,7 +135,7 @@ await tx.CommitAsync(ct);                                          // 5) тол�
 
 // ✔ ХОРОШО: в транзакции — только работа с БД
 var total = await _pricing.CalculateAsync(order, ct);              // 1) расчёт — вне транзакции
-order.Total = total;
+order.Total = total;                                                                                          // расчёт применили до транзакции
 
 await using var tx2 = await db.Database.BeginTransactionAsync(ct); // 2) открыли транзакцию
 db.Orders.Add(order);                                              // 3) заказ
@@ -206,10 +207,10 @@ await tx2.CommitAsync(ct);                                         // 6) сра�
       <pre><code class="language-csharp">// using System.Transactions;
 using (var scope = new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
 {
-    await using var conn = new NpgsqlConnection(cs);
+    await using var conn = new NpgsqlConnection(cs);                                                  // соединение внутри ambient-транзакции
     await conn.OpenAsync();                                  // соединение присоединилось к ambient
-    await using var cmd = new NpgsqlCommand("INSERT INTO ledger VALUES (1, 'A')", conn);
-    await cmd.ExecuteNonQueryAsync();
+    await using var cmd = new NpgsqlCommand("INSERT INTO ledger VALUES (1, 'A')", conn);              // команда в той же транзакции
+    await cmd.ExecuteNonQueryAsync();                                                                 // выполнили INSERT
 
     scope.Complete();                                        // без этой строки — откат
 }</code></pre>
@@ -265,9 +266,9 @@ SHOW max_prepared_transactions;   -- 0</code></pre>
       к одному серверу в одном scope тоже работают атомарно. А вот открыть <em>свою</em> транзакцию
       внутри ambient нельзя:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">using (new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
+      <pre><code class="language-csharp">using (new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))        // внешняя транзакция — scope
 {
-    await using var db = new AppDb();
+    await using var db = new AppDb();                                        // контекст EF присоединится к ambient
     await using var tx = await db.Database.BeginTransactionAsync();   // ✘
 }</code></pre>
     </div>
@@ -332,7 +333,7 @@ TransactionManager.MaximumTimeout   = 00:10:00</code></pre>
     <p><strong>Dapper</strong> — «микро-ORM»: набор extension-методов над ADO.NET. Он <strong>не пишет SQL за
       вас</strong> — вы даёте готовый запрос, а Dapper выполняет его и раскладывает строки в объекты.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">await using var conn = new NpgsqlConnection(cs);
+      <pre><code class="language-csharp">await using var conn = new NpgsqlConnection(cs);                               // своё соединение для Dapper
 
 // SQL пишем сами; @userId — параметр (Dapper подставит безопасно)
 var rows = await conn.QueryAsync&lt;OrderRow&gt;(

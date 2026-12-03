@@ -24,17 +24,17 @@
 
     <h2>Program.cs — точка входа</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">var builder = WebApplication.CreateBuilder(args);
+      <pre><code class="language-csharp">var builder = WebApplication.CreateBuilder(args);                        // builder: конфигурация, DI, логи
 
 // 1) регистрация сервисов в контейнере (глава 15)
 builder.Services.AddScoped&lt;IOrderRepository, OrderRepository&gt;();
-builder.Services.AddControllers();
+builder.Services.AddControllers();                                       // регистрируем контроллеры MVC
 
 var app = builder.Build();               // 2) собрать приложение
 
 // 3) настроить конвейер обработки запроса (глава 19)
 app.UseHttpsRedirection();
-app.MapControllers();
+app.MapControllers();                                                    // маршруты находятся по атрибутам
 
 app.Run();                               // 4) запустить и слушать</code></pre>
     </div>
@@ -53,17 +53,17 @@ app.Run();                               // 4) запустить и слуша�
       </tbody>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">var builder = WebApplication.CreateBuilder(args);
+      <pre><code class="language-csharp">var builder = WebApplication.CreateBuilder(args);   // тот же builder, но с пояснениями
 //    ▲ builder — это WebApplicationBuilder; внутри уже создан Host
 //      builder.Services      — DI-контейнер (сюда AddScoped/AddSingleton)
 //      builder.Configuration — конфигурация
 //      builder.Logging       — настройка логов
 //      builder.Environment   — Development / Production
 
-var app = builder.Build();
+var app = builder.Build();                          // здесь контейнер «застывает»
 //    ▲ здесь контейнер «застывает»: после Build() новые регистрации не принимаются
 
-app.Run();
+app.Run();                                          // запуск хоста и ожидание остановки
 //    ▲ запускает хост: поднимает Kestrel, стартует IHostedService,
 //      ждёт сигнала остановки и корректно завершает работу</code></pre>
     </div>
@@ -89,9 +89,9 @@ app.Run();
     </ul>
 
     <div class="codewrap">
-      <pre><code class="language-csharp">if (app.Environment.IsDevelopment())
+      <pre><code class="language-csharp">if (app.Environment.IsDevelopment())   // поведение зависит от окружения
 {
-    app.UseDeveloperExceptionPage();
+    app.UseDeveloperExceptionPage();   // подробности ошибок — только в разработке
 }</code></pre>
     </div>
 
@@ -117,23 +117,23 @@ public sealed class ImportWorker(
     IServiceScopeFactory scopes,
     ILogger&lt;ImportWorker&gt; log) : BackgroundService
 {
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)                             // главный цикл фонового сервиса
     {
         while (!stoppingToken.IsCancellationRequested)     // токен остановки хоста
         {
             try
             {
                 await using var scope = scopes.CreateAsyncScope();          // свой scope на итерацию
-                var db = scope.ServiceProvider.GetRequiredService&lt;AppDbContext&gt;();
+                var db = scope.ServiceProvider.GetRequiredService&lt;AppDbContext&gt;();                    // контекст из своего scope
 
                 await ImportNextBatchAsync(db, stoppingToken);              // отмена дойдёт внутрь
                 await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);   // пауза, прерываемая отменой
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)                 // штатная остановка хоста
             {
                 break;                                                      // штатная остановка
             }
-            catch (Exception ex)
+            catch (Exception ex)                                                                            // прочие ошибки не роняют хост
             {
                 log.LogError(ex, "итерация импорта упала — продолжаем");     // не роняем хост
             }

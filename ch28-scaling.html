@@ -71,7 +71,7 @@
         <td>даёт время на инициализацию (JIT, миграции, прогрев)</td><td>—</td></tr>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddHealthChecks()
+      <pre><code class="language-csharp">builder.Services.AddHealthChecks()                                                                              // регистрация health-check-ов
     // «жив ли процесс»: ничего внешнего, иначе чужая авария перезапустит все наши реплики
     .AddCheck("self", () =&gt; HealthCheckResult.Healthy(), tags: ["live"])
     // «готов ли обслуживать»: зависимости, которые нужны для работы
@@ -82,12 +82,14 @@
             ? HealthCheckResult.Healthy()
             : HealthCheckResult.Unhealthy("прогрев не завершён"), tags: ["ready"]);
 
-var app = builder.Build();
+var app = builder.Build();                                                                                      // приложение собрано
 
+// liveness: только «жив ли процесс»
 app.MapHealthChecks("/health/live",  new HealthCheckOptions
 {
     Predicate = r =&gt; r.Tags.Contains("live")        // только «процесс жив»
 });
+// readiness: зависимости и прогрев
 app.MapHealthChecks("/health/ready", new HealthCheckOptions
 {
     Predicate = r =&gt; r.Tags.Contains("ready"),      // только зависимости
@@ -166,7 +168,7 @@ public sealed class WarmupService(
 {
     public static volatile bool Ready;      // health-check «warmup» смотрит на этот флаг
 
-    protected override async Task ExecuteAsync(CancellationToken ct)
+    protected override async Task ExecuteAsync(CancellationToken ct)                                    // прогрев выполняется до готовности
     {
         try
         {
@@ -187,15 +189,15 @@ public sealed class WarmupService(
             // 3) горячие ключи: убеждаемся, что они есть, и греем путь до Redis
             foreach (var key in config.GetSection("Cache:HotKeys").Get&lt;string[]&gt;() ?? [])
             {
-                var value = await l2.GetAsync(key, ct);
-                if (value is null)
-                    log.LogWarning("горячий ключ {Key} пуст — первый запрос пойдёт в источник", key);
+                var value = await l2.GetAsync(key, ct);                                                 // греем путь до Redis
+                if (value is null)                                                                      // ключа нет — предупреждаем
+                    log.LogWarning("горячий ключ {Key} пуст — первый запрос пойдёт в источник", key);   // первый запрос пойдёт в источник
             }
 
             Ready = true;                        // теперь readiness отдаёт 200
-            log.LogInformation("прогрев завершён");
+            log.LogInformation("прогрев завершён");                                                     // прогрев закончен — readiness станет 200
         }
-        catch (Exception ex)
+        catch (Exception ex)                                                                            // ошибка прогрева: readiness останется false
         {
             log.LogError(ex, "прогрев не удался");   // readiness останется false → трафик не пойдёт
         }
@@ -281,9 +283,9 @@ builder.Services.Configure&lt;HostOptions&gt;(o =&gt;
 // фоновый сервис обязан слушать токен остановки
 public sealed class ImportWorker : BackgroundService
 {
-    protected override async Task ExecuteAsync(CancellationToken ct)
+    protected override async Task ExecuteAsync(CancellationToken ct)          // воркер обязан слушать токен остановки
     {
-        while (!ct.IsCancellationRequested)
+        while (!ct.IsCancellationRequested)                                   // цикл до остановки
         {
             await ImportNextBatchAsync(ct);       // отмена дойдёт и внутрь
         }
@@ -318,7 +320,8 @@ public sealed class ImportWorker : BackgroundService
         тяжёлых эндпоинтов</td></tr>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddRateLimiter(o =&gt;
+      <pre><code class="language-csharp">// лимиты на эндпоинты
+builder.Services.AddRateLimiter(o =&gt;
 {
     o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
 
@@ -335,8 +338,8 @@ public sealed class ImportWorker : BackgroundService
             }));
 });
 
-app.UseRateLimiter();
-app.MapGet("/export", ExportAsync).RequireRateLimiting("export");</code></pre>
+app.UseRateLimiter();                                                                // включили лимиты в конвейере
+app.MapGet("/export", ExportAsync).RequireRateLimiting("export");                    // своя политика для выгрузки</code></pre>
     </div>
     <div class="box note">
       <span class="t">Лимитер в памяти ≠ общий лимит</span>
