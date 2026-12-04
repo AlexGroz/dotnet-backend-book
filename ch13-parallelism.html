@@ -50,15 +50,26 @@ await Task.WhenAll(ta, tb);    // ждём обе разом</code></pre>
     <h2>Ограничение параллелизма</h2>
     <div class="codewrap">
       <p class="cap">Вариант 1: SemaphoreSlim</p>
-      <pre><code class="language-csharp">private static readonly SemaphoreSlim Gate = new(initialCount: 8);   // не больше восьми одновременно
+      <pre><code class="language-csharp">// Заглушка: что делать с ОДНИМ заказом — «сходить в БД», «вызвать сервис», «отправить письмо»
+static Task ProcessOneAsync(int id, CancellationToken ct) =&gt; Task.Delay(60, ct);
 
-await Gate.WaitAsync(ct);                                            // занимаем слот
-try   { await ProcessOneAsync(id, ct); }                             // полезная работа в слоте
-finally { Gate.Release(); }                                          // слот вернули даже при исключении</code></pre>
+// Поле класса: один семафор на сервис — не больше восьми входов одновременно
+private static readonly SemaphoreSlim Gate = new(initialCount: 8);
+
+// Метод класса: обработать все id, но не больше восьми операций одновременно
+public async Task ProcessAllAsync(IEnumerable&lt;int&gt; ids, CancellationToken ct)
+{
+    await Task.WhenAll(ids.Select(async id =&gt;                 // на каждый элемент ids — своя задача
+    {
+        await Gate.WaitAsync(ct);                             // «возьми пропуск»; все 8 заняты — ждём здесь
+        try   { await ProcessOneAsync(id, ct); }              // полезная работа в слоте — с тем же id
+        finally { Gate.Release(); }                           // «верни пропуск», даже если работа упала
+    }));
+}</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Вариант 2 (.NET 6+): Parallel.ForEachAsync — встроенный лимит</p>
-      <pre><code class="language-csharp">// то же ограничение, но без ручного семафора
+      <pre><code class="language-csharp">// то же ограничение, но без ручного семафора; ids и ct — из метода ProcessAllAsync выше
 await Parallel.ForEachAsync(
     ids,
     new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = ct },
@@ -71,10 +82,19 @@ await Parallel.ForEachAsync(
         обработать. Обработка одной штуки вынесена в <code>ProcessOneAsync(id, ct)</code>: в реальном коде это
         «сходить в базу», «вызвать внешний сервис», «отправить письмо». Это <em>не</em> метод из .NET — просто
         имя-заглушка для вашей операции.</p>
+      <p><strong>Как <code>ids</code> связан с <code>id</code>.</strong> Связь — это параметр лямбды, другого
+        канала нет. <code>ids.Select(async id =&gt; …)</code> вызывает лямбду <strong>по одному разу на каждый
+        элемент</strong> и каждый раз подставляет в параметр <code>id</code> очередной элемент <code>ids</code>.
+        Внутри лямбды <em>этот же</em> <code>id</code> передаётся аргументом в
+        <code>ProcessOneAsync(id, ct)</code> — поэтому функция и «знает», с каким заказом работает: заказ
+        пришёл к ней параметром. Глобальной переменной <code>ids</code> внутри <code>ProcessOneAsync</code> нет и
+        не нужно: каждый вызов получает ровно один элемент.</p>
       <p><strong>Зачем лимит.</strong> Если элементов тысяча, а в пуле 20 соединений, то 980 будут ждать и всё
         кончится таймаутами. Лимит параллелизма — это «не больше N одновременно».</p>
       <p><strong>Вариант 1, <code>SemaphoreSlim</code>:</strong></p>
       <ul>
+        <li><code>ids.Select(async id =&gt; …)</code> — по задаче на каждый элемент коллекции; <code>id</code> —
+          очередной элемент <code>ids</code>, подставленный в параметр лямбды.</li>
         <li><code>new SemaphoreSlim(initialCount: 8)</code> — семафор с <strong>8 разрешениями</strong>
           («пропусками»). <code>initialCount</code> — сколько одновременных входов разрешено.</li>
         <li><code>await Gate.WaitAsync(ct)</code> — «возьми пропуск». Если все 8 заняты, вызов ждёт
@@ -86,10 +106,13 @@ await Parallel.ForEachAsync(
       </ul>
       <p><strong>Вариант 2, <code>Parallel.ForEachAsync</code>:</strong></p>
       <ul>
-        <li><code>ids</code> — что перебираем.</li>
+        <li><code>ids</code> — коллекция целиком: <code>ForEachAsync</code> сам берёт из неё по одному элементу и
+          передаёт в тело цикла.</li>
         <li><code>new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = ct }</code> — «не больше 8
           обработок одновременно» и токен отмены.</li>
-        <li><code>async (id, token) =&gt; …</code> — тело цикла: текущий элемент и токен; внутри — ваша операция.</li>
+        <li><code>async (id, token) =&gt; …</code> — тело цикла: <code>id</code> — очередной элемент
+          <code>ids</code> (то же правило, что у лямбды в варианте 1), <code>token</code> — токен отмены для
+          этого вызова; внутри — ваша операция.</li>
         <li>В отличие от семафора, «пропуск» вручную не берут: <code>ForEachAsync</code> сам держит лимит и
           дожидается завершения всех задач.</li>
       </ul>
@@ -103,6 +126,13 @@ await Parallel.ForEachAsync(
         на <code>WaitAsync</code>, до вызова <code>ProcessOneAsync</code> дело не доходит.</p>
       <p>Пропуск берётся один раз на элемент и возвращается в <code>finally</code>, когда операция завершилась.
         Токен <code>ct</code> в <code>WaitAsync</code> — это только «выйти из очереди, если отменили».</p>
+      <p>И ещё одна деталь, чтобы <code>ids</code> и <code>id</code> не путались: в варианте 1
+        <code>Task.WhenAll(ids.Select(…))</code> создаёт <strong>по задаче на каждый элемент</strong> — сто
+        элементов дадут сто объектов <code>Task</code>. Лимит ограничивает не число задач, а число
+        одновременно <em>работающих</em>: остальные задачи уже созданы и висят на <code>WaitAsync</code>, не
+        занимая при этом ни потока, ни соединения. Это и есть оговорка «для небольших наборов» из начала
+        раздела: с семафором одновременных обращений не больше восьми, но задачи всё равно создаются на каждый
+        элемент — поэтому для тысяч элементов аккуратнее вариант 2, у которого нет задачи на элемент.</p>
     </div>
 
     <div class="codewrap">
