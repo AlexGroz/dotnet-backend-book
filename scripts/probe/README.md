@@ -44,6 +44,29 @@ dotnet run --project scripts/probe/AuthzProbe
    `DefaultHttpContext`, поэтому обработчик с ресурсом `Order` не вызывается и запрос
    получает 403.
 
+## HTTP и Kestrel: что делает веб-сервер сам
+
+```bash
+dotnet run --project scripts/probe/KestrelProbe
+```
+
+Поднимает два настоящих Kestrel в своём же процессе (обычный порт и отдельный h2c-порт) и говорит
+с ними **сырыми байтами по TCP** — без `HttpClient` и без `curl`:
+
+1. **Значения по умолчанию** — `KestrelServerLimits`, `KestrelServerOptions`,
+   `SocketTransportOptions`: строка запроса, заголовки, тело, таймауты, лимиты HTTP/2.
+2. **HTTP/1.1** — заголовки ответа как есть (`Server: Kestrel`, `Date`), два запроса в одном
+   соединении (keep-alive), `HTTP/1.0` → `Connection: close`, запрос без `Host` → 400,
+   ответ без `Content-Length` → `Transfer-Encoding: chunked`, синхронная запись при
+   `AllowSynchronousIO = false` бросает исключение.
+3. **Отказы сервера** — 414 (длинный URI), 431 (большие и многочисленные заголовки), 413
+   (большое тело), 408 (медленные заголовки), закрытие соединения после `KeepAliveTimeout`.
+4. **HTTP/2 без TLS** — `Http1AndHttp2` отвечает кадром GOAWAY, явный `HttpProtocols.Http2` —
+   кадром SETTINGS.
+5. **HTTP/3 без TLS** — Kestrel не стартует: `HTTP/3 requires HTTPS.`
+
+Ожидаемые коды и байты — те же, что в таблицах главы 18.
+
 ## Подсветка C#-блоков
 
 ```bash

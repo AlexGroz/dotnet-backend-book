@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 18 · HTTP и веб-сервер: сокеты и Kestrel</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -18,10 +21,257 @@
     <h1>Глава 18. HTTP и веб-сервер: сокеты и Kestrel</h1>
     <p class="sublead">Как запрос попадает в приложение и что делает веб-сервер</p>
     <p><span class="tag lead">подводящая глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>Материал этой главы добавляется постепенно, в порядке следования книги.</p>
+    <p>До этой главы мы смотрели внутрь процесса: потоки, память, асинхронность. Теперь — с другого конца.
+      Что происходит между браузером и методом, который вы написали? Между ними стоит веб-сервер
+      <strong>Kestrel</strong>, и он делает больше, чем кажется: разбирает протокол, держит соединения,
+      проверяет лимиты и <em>только потом</em> отдаёт управление вашему коду. Значительная часть ответов
+      «400», «408», «413», «414», «431» приходит от него — приложение о таких запросах даже не узнает.</p>
+
+    <h2>Путь одного запроса</h2>
+    <div class="codewrap">
+      <p class="cap">От байтов в сокете до вашего метода и обратно</p>
+      <pre><code class="language-text">браузер / другой сервис
+   │  TCP-соединение на порт (например, 5000)
+   ▼
+сокет ──► Kestrel: разбор HTTP, лимиты, таймауты, keep-alive, HTTP/1.1 | HTTP/2
+             │
+             ▼
+        HttpContext (метод, путь, заголовки, тело, ответ)
+             │
+             ▼
+        конвейер middleware (глава 19) → ваш обработчик
+   ▲
+   └── ответ: статус + заголовки + тело — тем же соединением</code></pre>
     </div>
+    <p>Граница проходит по <code>HttpContext</code>. До него — байты и протокол (зона Kestrel), после —
+      объекты и ваш код. Когда обработчик закончил, Kestrel собирает результат обратно в байты и отправляет
+      их в тот же сокет.</p>
+    <div class="box note">
+      <span class="t">Kestrel — это библиотека, а не отдельный процесс</span>
+      <p>Kestrel живёт <strong>внутри</strong> вашего приложения: тот же процесс, тот же пул потоков, та же
+        память. По стенду главы: сервис <code>IServer</code> после старта — объект типа
+        <code>KestrelServerImpl</code>, а в логе появляется строка
+        <code>Now listening on: http://127.0.0.1:35473</code>. Отдельного демона, как у nginx или Apache, нет —
+        поэтому и «перезапустить веб-сервер» отдельно от приложения нельзя.</p>
+    </div>
+
+    <h2>HTTP/1.1 — это текст по TCP</h2>
+    <p>Проще всего убедиться: открыть обычный <code>TcpClient</code> и написать в него строки. Именно так
+      делает стенд главы — без <code>HttpClient</code> и без <code>curl</code>. Запрос целиком:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">GET / HTTP/1.1\r\nHost: probe\r\n\r\n</code></pre>
+    </div>
+    <p>Три части: <strong>строка запроса</strong> (<code>метод путь версия</code>), <strong>заголовки</strong>
+      (по одному на строку, имя через двоеточие) и пустая строка — конец заголовков. Переводы строк в
+      протоколе — <code>CRLF</code> (<code>\r\n</code>), именно поэтому их видно в тексте запроса. Ответ,
+      снятый стендом с настоящего Kestrel, выглядит так:</p>
+    <div class="codewrap">
+      <p class="cap">Ответ на <code>GET /</code> — заголовки как есть</p>
+      <pre><code class="language-text">HTTP/1.1 200 OK
+Content-Type: text/plain; charset=utf-8
+Date: Fri, 04 Dec 2026 11:54:11 GMT
+Server: Kestrel
+Transfer-Encoding: chunked</code></pre>
+    </div>
+    <ul>
+      <li><code>Date</code> и <code>Server: Kestrel</code> поставил <strong>сервер</strong>, а не ваш код:
+        <code>AddServerHeader</code> по умолчанию <code>true</code> (проверено), и его можно выключить.</li>
+      <li><code>Transfer-Encoding: chunked</code> — потому что длину тела никто не объявил заранее. В стенде
+        так ушёл даже короткий строковый ответ: сервер не обязан знать размер до того, как тело готово.</li>
+      <li>Тело в HTTP/1.1 отделяется от заголовков пустой строкой и ограничено либо
+        <code>Content-Length</code>, либо кусками (<em>chunks</em>), либо закрытием соединения.</li>
+    </ul>
+
+    <h3>Три правила HTTP/1.1, на которых спотыкаются</h3>
+    <p><strong>1. <code>Host</code> обязателен.</strong> Запрос <code>GET / HTTP/1.1</code> без
+      <code>Host</code> Kestrel отвергает сам: стенд получил <code>HTTP/1.1 400 Bad Request</code>. Это
+      требование спецификации, дословно (RFC 9112, §3.2):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">A server MUST respond with a 400 (Bad Request) status code to any
+HTTP/1.1 request message that lacks a Host header field and to any
+request message that contains more than one Host header field line or
+a Host header field with an invalid field value.</code></pre>
+    </div>
+    <p><strong>2. Соединение по умолчанию не закрывается.</strong> После ответа TCP-соединение остаётся
+      открытым, и следующий запрос идёт по нему же: стенд отправил два запроса в один сокет и получил два
+      ответа подряд. Дословно (RFC 9112, §9.3):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">HTTP/1.1 defaults to the use of "persistent connections", allowing
+multiple requests and responses to be carried over a single
+connection.</code></pre>
+    </div>
+    <p>Отсюда следствие для ёмкости: <em>соединение</em> и <em>поток</em> — не одно и то же. Простаивающее
+      соединение висит открытым, но поток при этом свободен — поэтому сервер держит тысячи соединений на
+      десятке потоков (главы 9 и 11). Сколько именно соединение живёт без запросов, задаёт
+      <code>KeepAliveTimeout</code>: по умолчанию <strong>130 секунд</strong> (проверено рефлексией по
+      <code>KestrelServerLimits</code>); в стенде таймаут снижен до 2 секунд, и после простоя чтение вернуло
+      0 байт — сервер соединение закрыл.</p>
+    <p><strong>3. Длина тела может быть неизвестна.</strong> Тогда тело режут на куски и объявляют
+      <code>Transfer-Encoding: chunked</code>. Дословно (RFC 9112, §7.1):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">Chunked enables content streams of unknown size to be transferred as a
+sequence of length-delimited buffers, which enables the sender to retain
+connection persistence and the recipient to know when it has received
+the entire message.</code></pre>
+    </div>
+    <p>Поэтому <code>chunked</code> и <code>keep-alive</code> ходят парой: не объявив длину, иначе не понять,
+      где кончается ответ, — а значит, и соединение не переиспользовать. Проверено: ответ, у которого
+      <code>Content-Length</code> не выставлен, ушёл с <code>Transfer-Encoding: chunked</code>.</p>
+    <p>А <code>HTTP/1.0</code> ведёт себя иначе: соединение закрывается после ответа, и Kestrel добавляет
+      <code>Connection: close</code> (проверено: <code>GET / HTTP/1.0</code> без <code>Host</code> — ответ с
+      этим заголовком).</p>
+
+    <h2>Что Kestrel проверяет сам, до вашего кода</h2>
+    <p>У сервера есть набор пределов: часть пришла из спецификации, часть — решение команды ASP.NET Core (без
+      них один клиент занял бы всю память или все соединения). Значения сняты с самого класса
+      <code>KestrelServerLimits</code> (<code>new KestrelServerLimits()</code>, .NET 8), поведение проверено
+      сырыми запросами в стенде главы.</p>
+    <table>
+      <thead><tr><th>Что ограничено</th><th>По умолчанию</th><th>Что ответит Kestrel</th></tr></thead>
+      <tbody>
+        <tr><td>Строка запроса: метод + путь + версия</td><td>8192 байта</td>
+          <td><code>414 URI Too Long</code> — проверено на пути в 20 000 символов</td></tr>
+        <tr><td>Все заголовки суммарно</td><td>32 768 байт</td>
+          <td><code>431 Request Header Fields Too Large</code> — проверено на заголовке в 40 000 байт</td></tr>
+        <tr><td>Число заголовков</td><td>100</td>
+          <td><code>431 Request Header Fields Too Large</code> — проверено на 150 заголовках</td></tr>
+        <tr><td>Тело запроса</td><td>30 000 000 байт (~28,6 МиБ)</td>
+          <td><code>413 Payload Too Large</code> — проверено при лимите 1000 байт и теле 2000 байт</td></tr>
+        <tr><td>Время на приход заголовков, <code>RequestHeadersTimeout</code></td><td>30 с</td>
+          <td><code>408 Request Timeout</code> и закрытие — проверено при таймауте 2 с</td></tr>
+        <tr><td>Простой соединения, <code>KeepAliveTimeout</code></td><td>130 с</td>
+          <td>соединение закрывается молча — проверено при таймауте 2 с</td></tr>
+        <tr><td>Одновременных соединений</td><td>нет лимита (<code>null</code>)</td>
+          <td>потолок задаётся вручную, по умолчанию не ограничен</td></tr>
+      </tbody>
+    </table>
+    <p>Остальное из тех же лимитов по умолчанию: буфер запроса — 1 МиБ, буфер ответа — 64 КиБ, минимальная
+      скорость клиента — 240 байт/с с льготными 5 секундами (медленного клиента сервер отключает), а в HTTP/2 —
+      не больше 100 одновременных потоков в соединении и кадр размером до 16 КиБ.</p>
+    <div class="box warn">
+      <span class="t">Это ответил сервер, а не приложение</span>
+      <p>Во всех строках таблицы ваш обработчик <strong>не вызывается</strong>: запрос отброшен на разборе.
+        Отсюда практика: клиент получил 413 или 431, а в логах приложения этого запроса нет — значит, смотреть
+        надо на лимиты Kestrel, а не на код. И наоборот: «необъяснимые 400» чаще всего означают запрос,
+        который не прошёл разбор (например, без <code>Host</code>).</p>
+    </div>
+
+    <h2>Где это настраивается</h2>
+    <p>Всё перечисленное меняется через <code>ConfigureKestrel</code> — им настраивают тот же объект, что
+      создаёт <code>WebApplication.CreateBuilder</code>. Адрес и порт в разработке обычно приходят из
+      <code>launchSettings.json</code> (глава 16), а лимиты и протоколы задают в коде:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using Microsoft.AspNetCore.Server.Kestrel.Core;                  // HttpProtocols: Http1 / Http2 / Http3
+
+var builder = WebApplication.CreateBuilder(args);                 // обычный конструктор приложения
+
+builder.WebHost.ConfigureKestrel(o =&gt;                             // настройки самого веб-сервера
+{
+    o.AddServerHeader = false;                                    // не присылать «Server: Kestrel» в ответах
+    o.Limits.MaxRequestBodySize = 10 * 1024 * 1024;               // тело: 10 МиБ вместо дефолтных 30 000 000 байт
+    o.Limits.MaxConcurrentConnections = 1000;                     // не больше 1000 TCP-соединений одновременно
+    o.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(10);    // 10 с на приход заголовков, потом 408
+    o.Limits.KeepAliveTimeout = TimeSpan.FromSeconds(60);         // простаивающее соединение живёт 60 с
+    o.ListenAnyIP(5000, l =&gt; l.Protocols = HttpProtocols.Http1);   // порт 5000: только HTTP/1.1
+});
+
+var app = builder.Build();                                        // приложение вместе с настроенным Kestrel
+app.MapGet("/", () =&gt; "ok");                                      // минимальный эндпоинт для проверки
+app.Run();                                                        // старт: поднимаем сокет и слушаем порт</code></pre>
+    </div>
+    <p>Полезно понимать, что делает <code>ListenAnyIP</code>: он не «создаёт сервер», а описывает
+      <em>эндпоинт</em> — адрес, порт и протоколы. Эндпоинтов бывает несколько (разные порты, разные
+      протоколы, HTTPS и не-HTTPS сразу), а сервер один — на весь процесс.</p>
+
+    <h2>Почему не свой <code>TcpListener</code> с циклом</h2>
+    <p>Kestrel — не «обёртка над сокетом», а реализация протокола со всеми его неприятностями. Свой сервер
+      пришлось бы писать так:</p>
+    <ul>
+      <li>разбирать строку запроса и заголовки — с теми же лимитами и ответами 400 / 414 / 431;</li>
+      <li>определять конец тела: <code>Content-Length</code>, <code>chunked</code> или закрытие соединения;</li>
+      <li>держать <code>keep-alive</code> и таймауты простоя, иначе соединения копятся и кончаются дескрипторы;</li>
+      <li>читать и писать асинхронно, а не по потоку на соединение (главы 11 и 12);</li>
+      <li>переиспользовать буферы, иначе каждый запрос — новая аллокация (глава 7).</li>
+    </ul>
+    <p>Про асинхронность есть доказательство прямо в настройках: <code>AllowSynchronousIO</code> по умолчанию
+      <code>false</code> (проверено), и синхронная запись в тело ответа падает с
+      <code>InvalidOperationException: Synchronous operations are disallowed. Call WriteAsync or set
+      AllowSynchronousIO to true instead.</code> То есть Kestrel даже не даёт случайно заблокировать поток —
+      ровно тот принцип, что в главе 11.</p>
+
+    <h2>HTTP/2 и HTTP/3: зачем понадобились ещё протоколы</h2>
+    <p>В HTTP/1.1 у одного TCP-соединения нет настоящей параллельности: конвейеризация запросов есть, но
+      они всё равно блокируют друг друга. Дословно (RFC 9113, §1):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">HTTP/1.1 [HTTP/1.1] added request pipelining, but this only partially
+addressed request concurrency and still suffers from application-
+layer head-of-line blocking.  Therefore, HTTP/1.0 and HTTP/1.1
+clients use multiple connections to a server to make concurrent
+requests.</code></pre>
+    </div>
+    <p>HTTP/2 решает это <strong>мультиплексированием</strong>: в одном соединении параллельно живут
+      независимые потоки (<em>streams</em>) — по умолчанию до 100 одновременно (проверено по
+      <code>Http2Limits.MaxStreamsPerConnection</code>); в RFC то же самое названо «allows interleaving of
+      messages on the same connection».</p>
+    <p>Второе отличие: HTTP/2 — не текст, а двоичные кадры, и начинается он с предисловия
+      <code>PRI * HTTP/2.0</code>. Стенд отправил это предисловие на два порта — и разница видна в первых
+      байтах ответа:</p>
+    <table>
+      <thead><tr><th>Порт настроен как</th><th>Что пришло в ответ на предисловие HTTP/2</th></tr></thead>
+      <tbody>
+        <tr><td><code>Http1AndHttp2</code>, без TLS</td>
+          <td>кадр <code>GOAWAY</code> — первые байты <code>00 00 08 07</code> (тип кадра 7)</td></tr>
+        <tr><td><code>HttpProtocols.Http2</code>, без TLS</td>
+          <td>кадр <code>SETTINGS</code> — первые байты <code>00 00 18 04</code> (тип кадра 4)</td></tr>
+      </tbody>
+    </table>
+    <p>Читается так: «и HTTP/1.1, и HTTP/2» без TLS означает на практике <strong>только HTTP/1.1</strong>.
+      Чтобы HTTP/2 заработал без шифрования (это называют <em>h2c</em>), протокол указывают явно —
+      <code>HttpProtocols.Http2</code>. В браузерах h2c не используют, поэтому на публичном сайте HTTP/2
+      включается вместе с HTTPS, а явное <code>Http2</code> нужно для внутренних вызовов сервис-сервис.</p>
+    <p>HTTP/3 — те же смыслы поверх другого транспорта, <strong>QUIC</strong> (он работает по UDP, а не по
+      TCP). Дословно (RFC 9114, §1):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">HTTP/3 supports the same semantics over a new transport
+protocol: QUIC.</code></pre>
+    </div>
+    <p>Kestrel его поддерживает, но только вместе с HTTPS: попытка поднять HTTP/3 без TLS падает при старте с
+      <code>InvalidOperationException: HTTP/3 requires HTTPS.</code> (проверено). Для большинства
+      backend-приложений это уже необязательный уровень: основную проблему — очередь запросов в одном
+      соединении — закрывает HTTP/2.</p>
+
+    <h2>Что видно в логах</h2>
+    <p>При старте сервер сам печатает, где он слушает, и подтверждает, что приложение запустилось (строки
+      сняты стендом):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">Now listening on: http://127.0.0.1:35473
+Application started. Press Ctrl+C to shut down.</code></pre>
+    </div>
+    <p>Если этих строк нет — сокет не поднялся: порт занят, нет прав на привилегированный порт (ниже 1024) или
+      сертификат для HTTPS не найден. А отказы из таблицы выше в логах приложения <em>не появляются</em>:
+      Kestrel отвечает на них сам, до конвейера — поэтому «пустой лог и 431 у клиента» вполне совместимы.</p>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
+      <ul>
+        <li>Kestrel — библиотека внутри процесса: тот же пул потоков и та же память. Отдельного демона, как у
+          nginx, нет; сервис <code>IServer</code> — это <code>KestrelServerImpl</code>.</li>
+        <li>HTTP/1.1 — текст по TCP: строка запроса, заголовки, пустая строка, тело. <code>Host</code>
+          обязателен (без него 400), соединение по умолчанию не закрывается, длина тела может быть неизвестна
+          (<code>chunked</code>).</li>
+        <li>Многое сервер решает сам: 414 — длинный URI, 431 — большие или многочисленные заголовки, 413 —
+          большое тело, 408 — медленные заголовки. Ваш обработчик в этих случаях не вызывается.</li>
+        <li>Лимиты меняются в <code>ConfigureKestrel</code> → <code>o.Limits</code>. По умолчанию: тело
+          30 000 000 байт, заголовки 32 КиБ, строка запроса 8 КиБ, заголовки ждём 30 с, keep-alive 130 с,
+          число соединений не ограничено.</li>
+        <li>Без TLS «Http1AndHttp2» — это HTTP/1.1: HTTP/2 по cleartext включается только явным
+          <code>HttpProtocols.Http2</code>; HTTP/3 требует HTTPS.</li>
+        <li>Соединение не равно потоку: тысячи простаивающих соединений обслуживает десяток потоков — поэтому
+          обработчик должен быть асинхронным (главы 11 и 12), а <code>AllowSynchronousIO</code> по умолчанию
+          выключен.</li>
+      </ul>
+    </div>
+
     <div class="pager">
       <a href="ch17-config.html">← <span class="sp">Глава 17. Конфигурация и опции</span></a>
       <a href="ch19-middleware.html"><span class="sp">Глава 19. Конвейер: middleware и маршрутизация</span> →</a>
