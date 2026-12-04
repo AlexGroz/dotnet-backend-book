@@ -255,6 +255,21 @@ await sem.WaitAsync(); await Task.Delay(30); → завершилось 8 из 8
     </div>
 
     <h2>Чем заменить: <code>SemaphoreSlim(1, 1)</code> и <code>System.Threading.Lock</code></h2>
+    <p>В этом разделе <strong>два разных вопроса</strong>, и ответы у них разные. Легко потерять нить: чуть выше
+      мы разбирали, что делать, если под блокировкой нужно <em>ждать</em>, — ответом стал
+      <code>SemaphoreSlim</code> (его пример — сразу ниже). А вторая половина раздела нужна для
+      противоположного случая, когда ждать нечего. Это не «асинхронную версию переписали на синхронную», а
+      два разных сценария:</p>
+    <ul>
+      <li><strong>Внутри критической секции есть <code>await</code> или ввод-вывод</strong> (сходить в БД, в
+        сеть) — только <code>SemaphoreSlim(1, 1)</code> + <code>WaitAsync</code>: пока ждём ответа, поток
+        свободен и обслуживает другие запросы.</li>
+      <li><strong>Внутри критической секции только память</strong> (прибавить к счётчику, вычесть скидку из
+        итога) — <code>lock</code>: ждать нечего, и асинхронная блокировка стала бы чистыми расходами. Она
+        дороже (замер — ниже, в списке отличий: 494 мс против 235 мс), нереентерабельна и требует
+        <code>Release</code> в <code>finally</code>. Метод при этом остаётся <strong>синхронным</strong>, и
+        так и должно быть: асинхронным делают то, что <em>ждёт</em>, а не то, что <em>считает</em>.</li>
+    </ul>
     <p>Если внутри критической секции нужно ждать — берут <code>SemaphoreSlim</code> с
       <code>WaitAsync</code>. Это тот же <code>SemaphoreSlim</code>, которым мы будем ограничивать параллелизм в
       главе 13; здесь у него счётчик <code>1</code>, то есть «пускать по одному»:</p>
@@ -289,22 +304,48 @@ public async Task&lt;Order&gt; LoadAsync(Guid id, CancellationToken ct)         
       блокировка (<code>await</code> внутри по-прежнему нельзя — тот же <code>CS1996</code>, проверено), но
       устроена она легче, чем <code>Monitor</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">private readonly Lock _gate = new();          // System.Threading.Lock, .NET 9+
+      <pre><code class="language-csharp">public sealed record Discount(decimal Amount);      // что за Discount: скидка, у неё одно поле — Amount
+private readonly Lock _gate = new();                // сам замок: System.Threading.Lock, .NET 9+
+private decimal _total;                             // общее поле, ради которого всё: итог корзины в деньгах
 
-public void Apply(Discount d)                                                             // метод, меняющий общее поле
+public void Apply(Discount d)                       // применить скидку: короткая операция, только память
 {
-    lock (_gate)                              // C# 13 разворачивает это в EnterScope()
+    lock (_gate)                                    // C# 13 для Lock разворачивает это в using (_gate.EnterScope())
     {
-        _total -= d.Amount;                                                               // изменение под lock
+        _total -= d.Amount;                         // read-modify-write: прочитать _total, вычесть, записать
     }
+}
 
-    // то же самое явно, если нужен using-блок:
-    using (_gate.EnterScope())
+public void ApplyExplicit(Discount d)               // то же самое, но через using — когда нужен явный блок
+{
+    using (_gate.EnterScope())                      // EnterScope() возвращает Lock.Scope: Dispose освобождает
     {
-        _total -= d.Amount;                                                               // то же самое через EnterScope
+        _total -= d.Amount;                         // тот же код под тем же замком — результат одинаковый
     }
 }</code></pre>
     </div>
+    <p>В примере появились имена, которых раньше в главе не было, — разберём каждое:</p>
+    <ul>
+      <li><code>_total</code> — то самое <strong>общее поле</strong>, из-за которого весь разговор: итог
+        корзины в деньгах. Его правят сразу несколько запросов, поэтому и нужен один замок на всех.</li>
+      <li><code>Discount</code> и его <code>Amount</code> — скидка и её размер в деньгах. Деньги считают в
+        <code>decimal</code>, а не в <code>double</code>: у <code>double</code> <code>0.1 + 0.2 != 0.3</code>
+        (проверено), то есть копейки «плывут».</li>
+      <li><code>_total -= d.Amount</code> — это не «одна операция», а <strong>три</strong>: прочитать
+        <code>_total</code>, вычесть скидку, записать результат назад. Пока первый запрос считает, второй
+        успевает прочитать <em>старое</em> значение — и одна скидка теряется (та же гонка <em>lost update</em>,
+        с которой начиналась глава). Именно поэтому операция идёт под замком, а не «просто так».</li>
+      <li>Почему не <code>Interlocked</code>, как в варианте со счётчиком выше: перегрузок для
+        <code>decimal</code> у него нет — <code>Interlocked.Add(ref _total, -d.Amount)</code> не компилируется,
+        <code>CS1503: cannot convert from 'ref decimal' to 'ref int'</code> (проверено). Целому <code>int</code>
+        хватило бы атомарного <code>Add</code>, а 16-байтовому <code>decimal</code> — нет.</li>
+      <li>Почему не <code>SemaphoreSlim</code>: в методе нет ни <code>await</code>, ни ввода-вывода — ждать
+        нечего, и платить за асинхронную очередь пришлось бы на каждом вызове.</li>
+    </ul>
+    <p><code>lock (_gate)</code> и <code>using (_gate.EnterScope())</code> — одно и то же; второй вариант
+      показан, чтобы было видно, во что разворачивается первый. <code>EnterScope()</code> возвращает
+      <code>Lock.Scope</code> — <code>ref struct</code> с единственным методом <code>Dispose</code>
+      (проверено рефлексией): когда <code>using</code> закрывает область, замок освобождается.</p>
     <p>Что здесь именно измерено на .NET 9.0.23 (16 ядер), а не пересказано из блогов:</p>
     <ul>
       <li><strong><code>lock</code> на <code>Lock</code> — это <code>EnterScope</code>, а не
