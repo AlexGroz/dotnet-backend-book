@@ -496,19 +496,41 @@ IValidateOptions`1           DataAnnotationValidateOptions`1           ← до�
       <pre><code class="language-text">$ ConnectionStrings__Default='Host=localhost;Database=shop_local' dotnet run
 GetConnectionString(Default) = Host=localhost;Database=shop_local</code></pre>
     </div>
+
     <div class="box warn">
       <span class="t">Секреты — вне репозитория</span>
-      <p>Пароли и ключи <strong>не хранят</strong> в <code>appsettings.json</code>: файл лежит в git и уезжает в
-        образ. Локально — <code>dotnet user-secrets</code>, в проде — переменные окружения или менеджер
-        секретов.</p>
+      <p><strong>Коротко.</strong> Пароль в <code>appsettings.json</code> — это пароль в git: файл коммитится и
+        уезжает в образ. Поэтому секрет кладут туда, где приложение <strong>запущено</strong>, а не туда, где
+        лежит код: при отладке — в файл в вашем профиле пользователя (git его не видит), в проде — в переменные
+        окружения сервера или контейнера.</p>
+      <table>
+        <thead><tr><th>Где запущено</th><th>Где лежит значение</th><th>Кто его туда кладёт</th></tr></thead>
+        <tbody>
+          <tr><td>Отладка, окружение <code>Development</code></td>
+            <td>файл <code>secrets.json</code> в профиле пользователя, вне каталога проекта:<br>
+              <code>~/.microsoft/usersecrets/&lt;UserSecretsId&gt;/secrets.json</code><br>
+              (Windows — <code>%APPDATA%\Microsoft\UserSecrets\&lt;UserSecretsId&gt;\secrets.json</code>)</td>
+            <td>вы сами: <code>dotnet user-secrets set</code></td></tr>
+          <tr><td>Прод: сервер, контейнер</td>
+            <td>переменные окружения процесса или контейнера; вместо них — внешний менеджер секретов
+              (Key Vault, Vault)</td>
+            <td>CI/CD или администратор сервера, при запуске; в репозитории и в образе секрета нет</td></tr>
+        </tbody>
+      </table>
       <div class="codewrap">
-        <pre><code class="language-text">dotnet user-secrets init
-dotnet user-secrets set "Orders:Secret" "s3cr3t"</code></pre>
+        <pre><code class="language-bash"># один раз на проект: в .csproj появляется UserSecretsId — номер хранилища, не секрет
+$ dotnet user-secrets init
+# кладём сам секрет: ключ пишется ровно так же, как в JSON
+$ dotnet user-secrets set "Orders:Secret" "s3cr3t"</code></pre>
       </div>
-      <p>Ключи в user-secrets — те же, что в JSON. Значения хранятся не в проекте, а в профиле пользователя
-        (<code>~/.microsoft/usersecrets/&lt;id&gt;/secrets.json</code>), поэтому в git они не попадают. Проверено:
-        <code>Orders:Secret = 's3cr3t'</code> в Development и <code>''</code> в Production — user-secrets
-        подключаются только в Development, и в списке источников Production их нет.</p>
+      <p>В коде при этом ничего не меняется: user-secrets — ещё один слой той же стопки (№7 в списке выше),
+        просто значения лежат вне проекта. Подключает его хост и только в <code>Development</code>:
+        <code>WebApplication.CreateBuilder</code> вызывает <code>AddUserSecrets</code>, когда имя окружения —
+        <code>Development</code>. Проверено: <code>Orders:Secret = 's3cr3t'</code> в Development и
+        <code>''</code> в Production — в списке источников Production файла <code>secrets.json</code> нет. В
+        проде то же значение задают переменной <code>Orders__Secret=…</code> — она перекрывает файлы, и код
+        снова не меняется.</p>
+      <p>И не путать с сейфом: user-secrets ничего не шифрует — это хранилище <em>только для разработки</em>.</p>
     </div>
 
     <div class="box gold">
