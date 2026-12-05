@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 10 · SOLID: пять принципов, которые чаще нарушают, чем применяют</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="pt09-adapter.html">← Адаптер</a>
+  <span class="booktitle">Паттерны в .NET</span>
+  <a href="pt11-ddd.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Паттерны · Часть IV. Принципы и предметная область</div>
+    <h1>Глава 10. SOLID: пять принципов, которые чаще нарушают, чем применяют</h1>
+    <p class="sublead">SOLID — это пять эвристик из 1990-х, а не законы физики. Буквы <strong>S</strong> и
+      <strong>O</strong> обсуждают на словах, а вот <strong>L</strong>, <strong>I</strong> и <strong>D</strong>
+      видны в самом .NET: платформа местами нарушает свои же принципы, а местами показывает, как надо.
+      Разберём, что из этого проверяется прогоном, а что остаётся вопросом вкуса.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <p>Акроним SOLID собрал пять принципов объектного проектирования. Их цитируют на собеседованиях чаще,
+      чем применяют в коде, и почти всегда путают две разные вещи: <em>принцип</em> (идея, которую можно
+      толковать) и <em>следствие</em> (поведение, которое можно проверить). В этой главе мы разделим одно и
+      другое: где возможно — запустим код и посмотрим, что произойдёт, где нет — честно скажем, что это
+      договорённость, а не факт.</p>
+
+
+    <h2>Пять принципов в одной таблице</h2>
+    <table>
+      <thead><tr><th>Буква</th><th>Что обещает</th><th>Как выглядит нарушение</th><th>Что проверяется прогоном</th></tr></thead>
+      <tbody>
+        <tr><td><strong>S</strong> — single responsibility</td>
+          <td>у класса одна причина изменения</td>
+          <td>класс считает счёт, форматирует письмо и пишет в БД</td>
+          <td>ничего: «причина изменения» — вопрос договорённости</td></tr>
+        <tr><td><strong>O</strong> — open/closed</td>
+          <td>расширять — можно, менять готовый код — не нужно</td>
+          <td><code>switch</code> по строковому типу клиента, который растёт с каждым новым тарифом</td>
+          <td>частично: подмена реализации за интерфейсом меняет результат без правки вызывающего кода</td></tr>
+        <tr><td><strong>L</strong> — Liskov substitution</td>
+          <td>наследник годится всюду, где годится базовый тип</td>
+          <td>метод наследника бросает <code>NotSupportedException</code>; квадрат, выданный за
+            прямоугольник</td>
+          <td>да: два примера в стенде — <code>ArrayTypeMismatchException</code> и площадь 16 вместо 20</td></tr>
+        <tr><td><strong>I</strong> — interface segregation</td>
+          <td>интерфейс не заставляет реализовывать лишнее</td>
+          <td>интерфейс из десяти методов, где сервису нужен один</td>
+          <td>да: в .NET разделены <code>IList&lt;T&gt;</code> (13 имён) и <code>IReadOnlyList&lt;T&gt;</code> (3)</td></tr>
+        <tr><td><strong>D</strong> — dependency inversion</td>
+          <td>зависимость от абстракции, а не от класса</td>
+          <td><code>new SmtpEmailSender()</code> внутри бизнес-логики</td>
+          <td>да: сервис принимает интерфейс, и подмена реализации меняет сумму в ответе</td></tr>
+      </tbody>
+    </table>
+    <div class="box note">
+      <span class="t">Почему в таблице у двух принципов «ничего»</span>
+      <p>Принцип единственной ответственности и «открыт для расширения» не проверяются запуском программы:
+        они про то, как вы <em>решите</em> разрезать код, а не про то, что произойдёт в рантайме. Если в главе
+        про принцип нет вывода программы — это не лень автора, а граница между проверяемым и договорным.
+        Дальше в каждом разделе явно сказано, что мы проверили.</p>
+    </div>
+
+    <h2>LSP: принцип, который нарушает сама платформа</h2>
+    <p>Принцип подстановки Лисков звучит так: если функция принимает базовый тип, ей можно передать любой
+      наследник, и она продолжит работать. Проверим на самом простом и самом старом примере — массивах.
+      В C# массив ссылочного типа <strong>ковариантен</strong>: <code>string[]</code> можно присвоить
+      переменной типа <code>object[]</code>. Компилятор разрешает, потому что каждая строка — это
+      <code>object</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">string[] names = { "ann", "bob" };                        // настоящий массив строк
+object[] asObjects = names;                               // компилируется: массив ссылочного типа ковариантен
+asObjects[0] = 42;                                        // int в массив строк — компилируется, тип-то object[]
+// ArrayTypeMismatchException: Attempted to access an element as a type incompatible with the array.</code></pre>
+    </div>
+    <ul>
+      <li><code>object[] asObjects = names;</code> — присваивание без приведения: рантайм не копирует массив,
+        переменная указывает на <em>тот же</em> массив строк.</li>
+      <li><code>asObjects[0] = 42;</code> — компилятор видит тип элемента <code>object</code> и не возражает.
+        Проверка откладывается до момента записи.</li>
+      <li>В рантайме запись в конкретный массив проверяет фактический тип элемента и бросает
+        <code>ArrayTypeMismatchException</code> с сообщением
+        <code>Attempted to access an element as a type incompatible with the array.</code> — это дословный
+        текст из прогона, а не пересказ.</li>
+      <li>Вывод: <code>string[]</code> формально подставим вместо <code>object[]</code>, но ведёт себя не как
+        <code>object[]</code>. Это нарушение принципа подстановки, встроенное в язык: компилятор молчит,
+        исключение приходит в рантайме.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Это не «баг .NET», а плата за ковариантность</span>
+      <p>Ковариантность массивов досталась C# исторически: без неё нельзя было бы написать
+        <code>void Print(object[] items)</code> и передать туда <code>string[]</code>. Цена — проверка типа на
+        каждой записи и исключение вместо ошибки компиляции. В своём коде этот угол обходится приёмом: там,
+        где нужны элементы конкретного типа, принимать <code>IReadOnlyList&lt;T&gt;</code> или
+        <code>IEnumerable&lt;T&gt;</code>, а не <code>object[]</code>.</p>
+    </div>
+
+
+    <h2>LSP на живом примере: квадрат, выданный за прямоугольник</h2>
+    <p>Классический учебный пример нарушения LSP — наследование квадрата от прямоугольника. Смотрите, где
+      именно ломается контракт: свойства сделаны <code>virtual</code>, чтобы наследник мог вмешаться.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public class Rectangle                                        // базовый тип: ширина и высота независимы
+{
+    public virtual int Width { get; set; }                      // ширина — виртуальная
+    public virtual int Height { get; set; }                     // высота — тоже виртуальная
+    public int Area =&gt; Width * Height;                          // площадь читает свойства через виртуальные вызовы
+}
+
+public sealed class Square : Rectangle                        // наследник связан инвариантом «стороны равны»
+{
+    public override int Width                                 // переопределяем ширину
+    {
+        get =&gt; base.Width;                                      // читаем из базового свойства
+        set =&gt; base.Width = base.Height = value;                // запись меняет и высоту
+    }
+
+    public override int Height                                // переопределяем высоту
+    {
+        get =&gt; base.Height;                                     // читаем из базового свойства
+        set =&gt; base.Height = base.Width = value;                // запись меняет и ширину
+    }
+}</code></pre>
+    </div>
+    <p>Теперь код, который ничего не знает про квадрат и работает с прямоугольником по контракту:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">Rectangle rect = new Square();                                // квадрат выдан за прямоугольник — LSP разрешает
+rect.Width = 5;                                               // через базовый тип, но вызов уходит в override
+rect.Height = 4;                                              // вторая сторона
+Console.WriteLine("Area = " + rect.Area);                     // ожидание по контракту: 5 * 4 = 20
+
+Rectangle honest = new Rectangle();                           // обычный прямоугольник
+honest.Width = 5;                                             // та же ширина
+honest.Height = 4;                                            // та же высота
+Console.WriteLine("Area = " + honest.Area);                   // 5 * 4 = 20 — контракт держится</code></pre>
+    </div>
+    <p>Реальный вывод программы:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">Area = 16
+Area = 20</code></pre>
+    </div>
+    <ul>
+      <li><strong>16 вместо 20</strong> — после <code>rect.Width = 5</code> квадрат сделал высоту тоже 5, а
+        после <code>rect.Height = 4</code> — ширину 4. Площадь посчиталась по фактическим сторонам 4×4.</li>
+      <li>Код, написанный против <code>Rectangle</code>, ничего не нарушил: он присвоил ширину и высоту, как
+        обещает базовый тип. Неверный результат дал <em>наследник</em> — это и есть нарушение LSP.</li>
+      <li><code>honest</code> с теми же числами даёт 20 — контрольная строка, доказывающая, что дело не в
+        арифметике, а именно в наследнике.</li>
+    </ul>
+    <div class="box tip">
+      <span class="t">Как чинится LSP в этом примере</span>
+      <p>Убрать наследование: сделать <code>Square</code> отдельным типом с одним свойством <code>Side</code>,
+        или оба типа сделать неизменяемыми (<code>readonly record struct</code>) и передавать размеры в
+        конструктор. Пока классы изменяемы, наследник может «поправить» состояние, которое базовый тип считает
+        своим. Правило простое: <strong>наследник не должен усиливать предусловия и ослаблять
+        постусловия</strong>, а инвариант «стороны независимы» — это постусловие базового типа.</p>
+    </div>
+    <div class="box note">
+      <span class="t">Тот же симптом в реальном коде</span>
+      <p>Нарушение LSP узнаётся по запаху: <code>NotSupportedException</code> в наследнике, проверки
+        <code>if (x is SomeType)</code> вместо виртуального вызова, пустые переопределения. В стенде
+        <code>ReadOnlyCollection&lt;int&gt;</code> при попытке <code>Add</code> через <code>IList&lt;T&gt;</code>
+        бросает <code>NotSupportedException</code> — интерфейс обещает больше, чем реализация умеет. Платформа
+        пошла на это сознательно (нужен был неизменяемый вид списка), но именно поэтому в .NET есть отдельный
+        <code>IReadOnlyList&lt;T&gt;</code> — о нём следующий раздел.</p>
+    </div>
+
+
+    <h2>ISP: платформа сама разделяет «читать» и «менять»</h2>
+    <p>Принцип разделения интерфейсов говорит: не заставляйте реализацию отвечать на методы, которые ей не
+      нужны. В .NET это видно буквально — по составу <code>IList&lt;T&gt;</code> и
+      <code>IReadOnlyList&lt;T&gt;</code>. Стенд считает методы рефлексией:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// GetMethods() по интерфейсу в базовые интерфейсы НЕ заходит,
+// поэтому цепочку обходим через GetInterfaces()
+static HashSet&lt;string&gt; Members(Type t) =&gt;
+    t.GetInterfaces().Append(t)                               // сам интерфейс плюс все базовые
+        .SelectMany(i =&gt; i.GetMethods())                      // методы каждого интерфейса
+        .Select(m =&gt; m.Name)                                  // только имена
+        .ToHashSet();                                         // без повторов
+
+var listMembers = Members(typeof(IList&lt;int&gt;));                // состав IList&lt;T&gt; вместе с унаследованными
+var roListMembers = Members(typeof(IReadOnlyList&lt;int&gt;));      // состав IReadOnlyList&lt;T&gt;
+Console.WriteLine("IList: " + listMembers.Count + " имён");    // сколько имён у «полного» интерфейса
+Console.WriteLine("IReadOnlyList: " + roListMembers.Count);    // сколько у «только читать»</code></pre>
+    </div>
+    <p>Реальный вывод программы:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | в IList&lt;T&gt; есть Add | имён методов: 13 (Add, Clear, Contains, CopyTo, get_Count, get_IsReadOnly, get_Item, GetEnumerator, IndexOf, Insert, Remove, RemoveAt, set_Item)
+ok     | в IReadOnlyList&lt;T&gt; нет Add | имён методов: 3 (get_Count, get_Item, GetEnumerator)
+ok     | рефлексия по интерфейсу не видит базовые интерфейсы | Add найден только через GetInterfaces()</code></pre>
+    </div>
+    <ul>
+      <li><strong>13 имён против 3</strong> — <code>IList&lt;T&gt;</code> наследует <code>ICollection&lt;T&gt;</code>
+        (там <code>Add</code>, <code>Remove</code>, <code>Clear</code>) и добавляет свои
+        <code>IndexOf</code>, <code>Insert</code>, <code>RemoveAt</code>. У <code>IReadOnlyList&lt;T&gt;</code>
+        остаётся ровно чтение: <code>Count</code>, индексатор и <code>GetEnumerator</code>.</li>
+      <li>Это и есть ISP в исполнении платформы: метод, которому нужен только перебор, принимает
+        <code>IReadOnlyList&lt;T&gt;</code> или <code>IEnumerable&lt;T&gt;</code> и не получает права на запись
+        — не потому что «так красивее», а потому что метода <code>Add</code> в типе нет вовсе.</li>
+      <li>Третья строка — ловушка рефлексии, на которой спотыкается уже сам автор: <code>GetMethods()</code>
+        на интерфейсе возвращает только <em>объявленные в нём</em> методы, базовые интерфейсы нужно обходить
+        через <code>GetInterfaces()</code>. Первый прогон стенда на этом упал: <code>Add</code> «не нашёлся».</li>
+    </ul>
+    <p>Второй пример — <code>Stream</code>, который честно сообщает, что умеет:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using var memory = new MemoryStream();                                    // поток в памяти: читается и пишется
+Console.WriteLine($"MemoryStream: CanRead={memory.CanRead}, CanWrite={memory.CanWrite}");   // обе способности есть
+var stdout = Console.OpenStandardOutput();                                // стандартный вывод: только запись
+Console.WriteLine($"stdout: CanRead={stdout.CanRead}, CanWrite={stdout.CanWrite}");         // читать из него нельзя</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">MemoryStream: CanRead=True, CanWrite=True
+stdout: CanRead=False, CanWrite=True</code></pre>
+    </div>
+    <p>Вместо того чтобы размножать типы (<code>ReadableStream</code>, <code>WritableStream</code>), платформа
+      оставила один <code>Stream</code> с двумя флагами-свойствами. Код, который копирует поток, обязан
+      проверять <code>CanRead</code> и <code>CanWrite</code> — иначе получит
+      <code>NotSupportedException</code> в рантайме. Это ISP «наоборот»: интерфейс не разрезан, зато каждая
+      реализация объявляет свои возможности.</p>
+    <div class="box warn">
+      <span class="t">Ловушка: ISP, доведённый до одного метода на интерфейс</span>
+      <p>Если из принципа сделать религию, каждый интерфейс будет с одним методом, и в коде появится по
+        пять интерфейсов на каждый класс. Практический критерий другой: <strong>интерфейс режут по тому, кто
+        его вызывает</strong>. Один потребитель — один интерфейс с теми методами, которые он реально
+        использует. <code>IReadOnlyList&lt;T&gt;</code> существует не потому, что «мало методов хорошо», а
+        потому что у него есть отдельный класс потребителей: методы, которым запрещено менять коллекцию.</p>
+    </div>
+
+
+    <h2>S: одна причина изменения — и как её искать</h2>
+    <p>Формулировка «у класса должна быть одна причина изменения» бесполезна, пока не сказано, что считать
+      причиной. Рабочее уточнение: <strong>причина изменения — это человек или отдел, который приходит с
+      требованием</strong>. Бухгалтерия просит изменить ставку налога, маркетинг — текст письма, DBA — набор
+      индексов. Если эти три требования правят один файл, класс отвечает за троих.</p>
+    <table>
+      <thead><tr><th>Признак</th><th>Что видно в коде</th><th>Что делать</th></tr></thead>
+      <tbody>
+        <tr><td>класс знает про HTTP и про SQL</td>
+          <td><code>Request.QueryString</code> рядом с <code>ExecuteNonQuery</code></td>
+          <td>разнести на сервис и репозиторий (глава 7)</td></tr>
+        <tr><td>метод на 300 строк с шагами «валидация → расчёт → сохранение → письмо»</td>
+          <td>четыре абзаца кода, каждый со своим <code>try</code></td>
+          <td>четыре метода; сервис вызывает их по очереди</td></tr>
+        <tr><td>тест требует базы данных, чтобы проверить формулу</td>
+          <td>подготовка <code>DbContext</code> в тесте на скидку</td>
+          <td>формула — отдельный чистый класс</td></tr>
+      </tbody>
+    </table>
+    <p>Прогона здесь нет и быть не может: это вопрос того, как разложить код, а не того, что произойдёт в
+      рантайме. Зато у него есть измеримое следствие: <strong>чем меньше причин изменения у класса, тем
+      меньше тестов падает от чужого требования</strong>. Если правка текста письма ломает тест расчёта
+      налога — ответственности смешались.</p>
+    <div class="box warn">
+      <span class="t">Другая крайность: класс на три строки</span>
+      <p>Доведённый до абсурда SRP даёт по классу на каждый метод и «сервис сервисов», который их собирает.
+        Ориентир — не «маленький», а <strong>связный</strong>: всё в классе меняется вместе и по одной
+        причине. Класс на 200 строк с одной ответственностью лучше пяти классов на 20 строк, которые
+        приходится читать одновременно.</p>
+    </div>
+
+    <h2>O: открыт для расширения, закрыт для изменения</h2>
+    <p>Нарушение видно по коду, который растёт при каждом новом требовании. Типичный пример — расчёт скидки
+      по строковому типу клиента:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public decimal Discount(string customerType, decimal amount)         // тип клиента — строка
+{
+    return customerType switch                                          // switch растёт с каждым новым тарифом
+    {
+        "regular" =&gt; amount,                                         // обычный клиент: без скидки
+        "vip" =&gt; amount * 0.9m,                                      // VIP: 10 %
+        "partner" =&gt; amount * 0.8m,                                  // партнёр: 20 %
+        _ =&gt; throw new ArgumentOutOfRangeException(nameof(customerType))   // неизвестный тип — исключение
+    };
+}</code></pre>
+    </div>
+    <ul>
+      <li>Новый тариф «student» — правка готового метода и новой строки в <code>switch</code>. Компилятор
+        не подскажет, что где-то ещё есть такой же <code>switch</code>.</li>
+      <li>Строковый тип нельзя проверить компилятором: опечатка <code>"vpi"</code> даст исключение в
+        рантайме.</li>
+      <li>Тесты: чтобы проверить новый тариф, нужно поднять весь метод со всеми ветками.</li>
+    </ul>
+    <p>Расширяемый вариант — та же идея, что в главе 3 (стратегия): контракт плюс реализации, а выбор
+      реализации — снаружи, в DI.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public interface IDiscountPolicy                                     // контракт: один метод
+{
+    decimal Apply(decimal amount);                                     // применяет скидку к сумме
+}
+
+public sealed class NoDiscount : IDiscountPolicy                     // реализация «без скидки»
+{
+    public decimal Apply(decimal amount) =&gt; amount;                   // сумма не меняется
+}
+
+public sealed class PercentDiscount : IDiscountPolicy                // реализация «процент от суммы»
+{
+    private readonly decimal _percent;                                 // процент хранится в поле
+    public PercentDiscount(decimal percent) =&gt; _percent = percent;     // процент приходит в конструкторе
+    public decimal Apply(decimal amount) =&gt;                           // применяем скидку
+        amount - amount * _percent / 100m;                             // сумма за вычетом процента
+}</code></pre>
+    </div>
+    <p>Новый тариф — новый класс; <code>switch</code> не нужен, правок в готовом коде нет. Но у принципа есть
+      цена, и о ней редко говорят: <strong>абстракция вводится, когда точки расширения уже видно</strong>.
+      Если тариф один и не изменится, интерфейс — лишний слой. OCP не требует предсказывать будущее, он
+      требует не переписывать работающий код <em>в момент, когда требование действительно появилось</em>.</p>
+
+
+    <h2>D: зависимость направлена на абстракцию</h2>
+    <p>Инверсия зависимостей — единственный из пяти принципов, у которого есть проверяемое следствие: какой
+      тип стоит в подписи конструктора и можно ли подменить реализацию, не трогая вызывающий код. Стенд
+      проверяет и то, и другое:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class InvoiceService                                  // сервис бизнес-логики
+{
+    private readonly IDiscountPolicy _policy;                       // зависимость спрятана в поле
+    public InvoiceService(IDiscountPolicy policy) =&gt; _policy = policy;   // реализация внедряется снаружи
+    public decimal Total(decimal amount) =&gt; _policy.Apply(amount);   // работа делегируется политике
+}
+
+// Проверка 1: конструктор принимает интерфейс, а не класс
+var ctor = typeof(InvoiceService).GetConstructors().Single();        // у сервиса один конструктор
+var paramType = ctor.GetParameters()[0].ParameterType;               // тип его единственного параметра
+Console.WriteLine("тип параметра: " + paramType.Name);               // IDiscountPolicy — интерфейс
+
+// Проверка 2: одна и та же строка кода даёт разные суммы
+var withoutDiscount = new InvoiceService(new NoDiscount()).Total(1000m);        // реализация «без скидки»
+var withDiscount = new InvoiceService(new PercentDiscount(20)).Total(1000m);    // реализация «минус 20 %»
+Console.WriteLine($"{withoutDiscount} и {withDiscount}");                       // 1000 и 800</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | InvoiceService принимает интерфейс, а не класс | тип параметра: IDiscountPolicy
+ok     | одна и та же строка кода даёт разные суммы | 1000 и 800</code></pre>
+    </div>
+    <ul>
+      <li><code>paramType.IsInterface</code> — <code>true</code>: в подписи стоит абстракция. Если бы в
+        конструкторе было <code>PercentDiscount</code>, проверка упала бы, и это сразу видно в прогоне.</li>
+      <li>Вторая строка — не про «красоту», а про тестируемость: тот же класс с другой реализацией даёт другой
+        результат, и подставлять её можно в тесте, руками, в DI.</li>
+      <li><code>1000 и 800</code> — конкретные числа из прогона: без скидки 1000, с 20 % — 800.</li>
+    </ul>
+    <p>Регистрация в DI — там же, где всё остальное (глава 16 книги «Backend на .NET»):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddSingleton&lt;IDiscountPolicy, PercentDiscount&gt;();   // одна строка на всю политику скидок
+builder.Services.AddScoped&lt;InvoiceService&gt;();                        // сервис получит политику сам</code></pre>
+    </div>
+    <ul>
+      <li><code>AddSingleton&lt;IDiscountPolicy, PercentDiscount&gt;()</code> — интерфейс слева, реализация
+        справа. Время жизни выбирается по состоянию: процент скидки не меняется, поэтому синглтон.</li>
+      <li><code>AddScoped&lt;InvoiceService&gt;()</code> — сервис получает зависимость через конструктор; ни
+        одного <code>new</code> в бизнес-коде.</li>
+    </ul>
+    <div class="box note">
+      <span class="t">Инверсия зависимостей ≠ внедрение зависимостей</span>
+      <p>DI-контейнер — это <em>механизм</em>, а принцип — про направление зависимости: бизнес-логика не
+        должна знать про SMTP, файловую систему и HTTP. Можно руками передавать реализацию в конструктор без
+        всякого контейнера — принцип соблюдён. И наоборот: контейнер, в котором бизнес-сервис просит
+        <code>IServiceProvider</code> и достаёт из него что попало, принцип нарушает.</p>
+    </div>
+
+    <h2>Весь стенд целиком</h2>
+    <p>Один прогон — тринадцать проверок. Вывод сокращён до строк результата:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">== 1. Ковариантность массивов: string[] выдан за object[] ==
+ok     | запись int в string[] через object[] бросает ArrayTypeMismatchException | ArrayTypeMismatchException
+       сообщение: Attempted to access an element as a type incompatible with the array.
+== 2. ReadOnlyCollection&lt;int&gt; и IList&lt;T&gt; ==
+ok     | Add у ReadOnlyCollection бросает NotSupportedException | NotSupportedException
+ok     | чтение через тот же интерфейс работает | readOnly[0] = 1
+== 3. IList&lt;T&gt; против IReadOnlyList&lt;T&gt; ==
+ok     | в IList&lt;T&gt; есть Add | имён методов: 13
+ok     | в IReadOnlyList&lt;T&gt; нет Add | имён методов: 3
+ok     | рефлексия по интерфейсу не видит базовые интерфейсы | Add найден только через GetInterfaces()
+ok     | List&lt;int&gt; реализует оба интерфейса | оба приведения работают
+== 4. Stream.CanRead и CanWrite ==
+ok     | MemoryStream: CanRead = true, CanWrite = true | CanRead=True, CanWrite=True
+ok     | Console.OpenStandardOutput(): CanRead = false | CanRead=False, CanWrite=True
+== 5. Наследование, ломающее контракт базового типа ==
+ok     | Square через Rectangle не даёт площадь 20 | Area = 16
+ok     | Rectangle с теми же числами даёт площадь 20 | Area = 20
+== 6. Подмена реализации за интерфейсом ==
+ok     | InvoiceService принимает интерфейс, а не класс | тип параметра: IDiscountPolicy
+ok     | одна и та же строка кода даёт разные суммы | 1000 и 800
+
+Проверок: 13, расхождений: 0</code></pre>
+    </div>
+    <p>Запуск (из корня книги, .NET 8):</p>
+    <p><code>dotnet run --project scripts/probe/SolidProbe</code></p>
+    <ul>
+      <li>Проект лежит в <code>scripts/probe/SolidProbe</code>; код возврата <code>0</code> — все проверки
+        сошлись, <code>1</code> — есть расхождения.</li>
+      <li>Всё в стенде детерминировано: ни потоков, ни времени, ни сети. Поэтому результат одинаков от
+        запуска к запуску.</li>
+      <li>Первая версия стенда упала на третьей проверке — <code>Add</code> «не нашёлся» в
+        <code>IList&lt;T&gt;</code>. Ошибка была в проверке, а не в платформе; исправление стало отдельной
+        строкой вывода.</li>
+    </ul>
+
+
+    <h2>Ловушки</h2>
+    <ul>
+      <li><strong>SOLID как догма.</strong> Пять принципов — эвристики из другого десятилетия. Код, разложенный
+        по интерфейсам «потому что SOLID», читается хуже прямого: чтобы понять одну операцию, нужно пройти
+        пять файлов. Принцип применяют там, где есть боль, а не там, где есть буква.</li>
+      <li><strong>Интерфейс на каждый класс «на всякий случай».</strong> Единственная реализация и один
+        потребитель — интерфейс пока не нужен: он добавит файл, регистрацию в DI и переход по ссылке.
+        Появится вторая реализация или понадобится подмена в тесте — тогда и вводится.</li>
+      <li><strong>Наследование вместо композиции.</strong> Пример с квадратом — не игрушка: так выглядят
+        «уточняющие» наследники, которые меняют поведение базового типа. Если наследник переопределяет
+        свойство, чтобы поддерживать свой инвариант, — это повод сделать композицию (глава 9).</li>
+      <li><strong><code>NotSupportedException</code> как норма.</strong> Если наследник вынужден бросать
+        исключение на метод базового типа, значит иерархия неправильная. Платформа так делает
+        (<code>ReadOnlyCollection</code>), но у неё для этого есть отдельный интерфейс
+        <code>IReadOnlyList&lt;T&gt;</code> — а у вас в коде такого оправдания обычно нет.</li>
+      <li><strong>Путать SRP с «класс должен быть маленьким».</strong> Ответственность — это причина
+        изменения, а не число строк. Класс на 300 строк с одной причиной изменения лучше пяти классов,
+        которые меняются вместе.</li>
+      <li><strong>OCP на пустом месте.</strong> Абстракция под требование, которое «может появиться», стоит
+        дороже, чем рефакторинг в момент появления. Открытость для расширения нужна там, где варианты уже
+        известны (тарифы, провайдеры, форматы), а не там, где их выдумали.</li>
+      <li><strong><code>IServiceProvider</code> в бизнес-коде.</strong> Сервис, который сам достаёт
+        зависимости из контейнера, формально «не знает про классы», но перестаёт быть тестируемым без
+        контейнера. Зависимости — в конструктор.</li>
+    </ul>
+
+    <h2>Чек-лист: применять принцип или нет</h2>
+    <ol>
+      <li>Есть ли <em>вторая</em> причина изменения у класса (второй заказчик требования)? Если нет — SRP
+        выполнен, дробить нечего.</li>
+      <li>Требование действительно появилось, или я его предсказываю? Абстракция вводится по факту.</li>
+      <li>Наследник можно подставить вместо базового типа без <code>if</code> и без исключений? Если нет —
+        это композиция, а не наследование.</li>
+      <li>Интерфейс содержит только то, что использует его потребитель?</li>
+      <li>В подписи конструктора стоят абстракции, а не классы с <code>new</code> внутри?</li>
+      <li>Можно проверить формулу тестом без базы данных, сети и SMTP?</li>
+      <li>Читается ли одна операция, не открывая больше двух-трёх файлов? Если нет — принципы применены
+        слишком усердно.</li>
+    </ol>
+
+    <h2>Три вопроса, которые задают</h2>
+    <ul>
+      <li><strong>«Что такое SOLID?»</strong> — пять принципов: единственная ответственность, открытость для
+        расширения, подстановка Лисков, разделение интерфейсов, инверсия зависимостей. Сильный ответ — не
+        перечислить буквы, а сказать, какие из них проверяемы, а какие договорные.</li>
+      <li><strong>«Приведите пример нарушения LSP в .NET»</strong> — ковариантность массивов:
+        <code>string[]</code> отдаётся как <code>object[]</code>, а запись <code>int</code> бросает
+        <code>ArrayTypeMismatchException</code>; и <code>ReadOnlyCollection&lt;T&gt;</code>, который на
+        <code>Add</code> через <code>IList&lt;T&gt;</code> отвечает <code>NotSupportedException</code>.</li>
+      <li><strong>«Чем инверсия зависимостей отличается от внедрения зависимостей?»</strong> — первое про
+        направление зависимости (бизнес-код зависит от абстракции, а не от SMTP), второе — механизм подстановки
+        (конструктор, DI-контейнер). Можно соблюдать первое без второго и наоборот.</li>
+    </ul>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>SOLID — эвристики, а не законы. Проверяемы L, I и D; S и O — вопрос договорённости, и в этой главе
+          у них нет вывода программы именно поэтому.</li>
+        <li>LSP нарушает сама платформа: ковариантность массивов даёт
+          <code>ArrayTypeMismatchException</code> с текстом «Attempted to access an element as a type
+          incompatible with the array»; <code>ReadOnlyCollection&lt;T&gt;</code> на <code>Add</code> отвечает
+          <code>NotSupportedException</code>.</li>
+        <li>Квадрат, выданный за прямоугольник, даёт площадь <strong>16 вместо 20</strong>: контракт базового
+          типа нарушил наследник, а не вызывающий код.</li>
+        <li>ISP в .NET виден по составу интерфейсов: <code>IList&lt;T&gt;</code> — 13 имён вместе с
+          унаследованными, <code>IReadOnlyList&lt;T&gt;</code> — 3. Плюс ловушка рефлексии:
+          <code>GetMethods()</code> по интерфейсу базовые интерфейсы не видит.</li>
+        <li>DIP проверяется подписью конструктора: тип параметра — интерфейс, и подмена реализации меняет
+          результат (1000 и 800 на одной и той же строке кода).</li>
+        <li>Цена принципов реальна: интерфейс на каждый класс, наследники с <code>NotSupportedException</code>
+          и абстракции «на будущее» делают код хуже, а не лучше. Принцип — лекарство по показаниям.</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="pt09-adapter.html">← <span class="sp">Глава 9. Адаптер: как подружить чужой SDK с вашим кодом</span></a>
+      <a href="pt11-ddd.html"><span class="sp">Глава 11. DDD: предметная область, агрегаты и инварианты</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
+

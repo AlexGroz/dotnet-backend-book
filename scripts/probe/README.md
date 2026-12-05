@@ -84,6 +84,33 @@ dotnet run --project scripts/probe/MemoryModelProbe
    `info`: документация прямо называет поведение без `volatile` недетерминированным, поэтому в главе
    требования к порядку даны цитатами, а не прогоном.
 
+## SOLID и DDD: что проверяется прогоном
+
+```bash
+dotnet run --project scripts/probe/SolidProbe
+dotnet run --project scripts/probe/DddProbe
+```
+
+`SolidProbe` (13 проверок, глава 10 раздела «Паттерны»):
+
+1. Запись `int` в `string[]`, выданный как `object[]` — `ArrayTypeMismatchException` и его дословный текст.
+2. `ReadOnlyCollection<int>`: `Add` через `IList<T>` бросает `NotSupportedException`, чтение работает.
+3. Состав интерфейсов: у `IList<T>` 13 имён вместе с унаследованными, у `IReadOnlyList<T>` — 3; отдельной
+   строкой — ловушка `GetMethods()` (базовые интерфейсы не видны).
+4. `Stream.CanRead`/`CanWrite` у `MemoryStream` и у `Console.OpenStandardOutput()`.
+5. Квадрат, выданный за прямоугольник: площадь 16 вместо 20.
+6. Подмена реализации за интерфейсом: тип параметра конструктора — интерфейс, суммы 1000 и 800.
+
+`DddProbe` (19 проверок, глава 11):
+
+1. `record` против класса: равенство по значениям, `ReferenceEquals` = False, хеши совпадают.
+2. Правила внутри value object: разные валюты и отрицательная сумма отвергаются.
+3. Инварианты агрегата: лимит позиций и количество > 0; после отказа состояние не меняется.
+4. Повторная оплата отвергается на уровне домена.
+5. `Lines` объявлен как `IReadOnlyCollection<OrderLine>`, внутри — `List<OrderLine>`.
+6. События копятся в агрегате и забираются один раз (`PullEvents`).
+7. Приведение `IReadOnlyCollection` к `IList` проходит — тип в подписи не защищает инвариант.
+
 ## Подсветка C#-блоков
 
 ```bash

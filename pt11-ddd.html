@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 11 · DDD: предметная область, агрегаты и инварианты</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="pt10-solid.html">← SOLID</a>
+  <span class="booktitle">Паттерны в .NET</span>
+  <a href="patterns.html">Оглавление →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Паттерны · Часть IV. Принципы и предметная область</div>
+    <h1>Глава 11. DDD: предметная область, агрегаты и инварианты</h1>
+    <p class="sublead">Domain-Driven Design — это не набор классов, а способ держать бизнес-правила в одном
+      месте. Из всей книги Эрика Эванса в повседневной работе нужны три вещи: <strong>value object</strong>,
+      <strong>агрегат</strong> и <strong>доменное событие</strong>. Всё остальное — про разговоры с
+      заказчиком. Разберём три вещи кодом и прогоном, а про разговоры скажем честно: прогона там нет.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <p>DDD часто продают как «папки Domain, Application, Infrastructure и много интерфейсов». Это вырожденная
+      версия: структура папок ничего не гарантирует. Смысл DDD в другом — <strong>правила предметной области
+      должны быть в коде и не должны обходиться снаружи</strong>. Если заказ нельзя оплатить дважды, это
+      правило должно жить в типе <code>Order</code>, а не в голове разработчика и не в контроллере.</p>
+
+    <h2>Что из DDD — код, а что — договорённость</h2>
+    <table>
+      <thead><tr><th>Понятие</th><th>Артефакт в коде</th><th>Проверяется прогоном?</th></tr></thead>
+      <tbody>
+        <tr><td>value object</td><td><code>record</code> с проверками в конструкторе</td>
+          <td>да: равенство по значениям, отказ на некорректных данных</td></tr>
+        <tr><td>сущность</td><td>класс с идентификатором (<code>Guid Id</code>)</td>
+          <td>да: две сущности с одним <code>Id</code> — один и тот же объект</td></tr>
+        <tr><td>агрегат</td><td>класс, который держит свои части приватными</td>
+          <td>да: инвариант держится, после отказа состояние не меняется</td></tr>
+        <tr><td>доменное событие</td><td>запись «факт уже случился» + список внутри агрегата</td>
+          <td>да: событие накопилось и забирается ровно один раз</td></tr>
+        <tr><td>репозиторий</td><td>интерфейс «достать и сохранить агрегат»</td>
+          <td>частично: глава 7 — там же про Unit of Work</td></tr>
+        <tr><td>общий язык (ubiquitous language)</td><td>имена классов и методов = слова заказчика</td>
+          <td>нет: это договорённость команды</td></tr>
+        <tr><td>границы контекста (bounded context)</td><td>отдельные модели в разных сервисах</td>
+          <td>нет: архитектурное решение, а не свойство кода</td></tr>
+      </tbody>
+    </table>
+    <div class="box note">
+      <span class="t">Честная граница главы</span>
+      <p>Всё, что ниже, проверено стендом <code>scripts/probe/DddProbe</code> (18 проверок, вывод — в разделе
+        «Весь стенд целиком»). Про общий язык и границы контекста прогона нет и быть не может: это про то, как
+        команда договаривается о словах. Если в главе нет вывода программы — значит, утверждение не про код.</p>
+    </div>
+
+    <h2>Value object: <code>record</code> вместо класса с полями</h2>
+    <p>Value object — значение, у которого нет идентификатора: 100 евро — это 100 евро, независимо от того, в
+      какой переменной лежит. В C# такую семантику даёт <code>record</code>: он сравнивает значения полей, а не
+      ссылки.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed record Money                                              // value object «деньги»
+{
+    public decimal Amount { get; }                                     // сумма
+    public string Currency { get; }                                    // валюта
+
+    public Money(decimal amount, string currency)                      // конструктор с проверками
+    {
+        if (amount &lt; 0) throw new ArgumentOutOfRangeException(nameof(amount));   // отрицательных денег не бывает
+        Amount = amount;                                               // сохраняем сумму
+        Currency = currency;                                           // сохраняем валюту
+    }
+
+    public Money Add(Money other)                                      // сложение двух сумм
+    {
+        if (other.Currency != Currency)                                // валюты должны совпадать
+            throw new InvalidOperationException("Нельзя складывать " + Currency + " и " + other.Currency);   // иначе — отказ
+        return new Money(Amount + other.Amount, Currency);              // новая сумма, та же валюта
+    }
+}</code></pre>
+    </div>
+    <p>Проверяем, что даёт <code>record</code> и что было бы с обычным классом:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var moneyA = new Money(100m, "EUR");                                   // первый экземпляр
+var moneyB = new Money(100m, "EUR");                                   // второй, с теми же значениями
+Console.WriteLine($"== : {moneyA == moneyB}");                         // True: record сравнивает значения
+Console.WriteLine($"ReferenceEquals: {ReferenceEquals(moneyA, moneyB)}");   // False: это разные объекты
+Console.WriteLine($"хеши равны: {moneyA.GetHashCode() == moneyB.GetHashCode()}");   // True: годится в ключи словаря
+
+var classA = new MoneyAsClass(100m, "EUR");                            // обычный класс с теми же полями
+var classB = new MoneyAsClass(100m, "EUR");                            // второй экземпляр
+Console.WriteLine($"class equals: {classA.Equals(classB)}");            // False: класс сравнивает ссылки</code></pre>
+    </div>
+    <p>Реальный вывод программы:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | два record с одинаковыми полями равны | moneyA == moneyB: True
+ok     | но это разные объекты в памяти | ReferenceEquals = False
+ok     | хеш-коды совпадают | хеши: 409713205 и 409713205
+ok     | у класса с теми же полями равенства нет | Equals = False</code></pre>
+    </div>
+    <ul>
+      <li><code>moneyA == moneyB</code> — <strong>True</strong>: у <code>record</code> оператор
+        <code>==</code> сгенерирован по полям. Сравнение работает и в <code>Dictionary&lt;Money, …&gt;</code>,
+        и в <code>HashSet&lt;Money&gt;</code>.</li>
+      <li><code>ReferenceEquals</code> — <strong>False</strong>: равенство значений не делает объекты одним и
+        тем же. Это важно: <code>record</code> — не синглтон и не интернирование.</li>
+      <li>Хеш-коды совпадают, но <em>числа в выводе повторять не нужно</em>: для строк в .NET включена
+        рандомизация хеша, и в другом процессе они будут другими. Важен факт совпадения, а не значение.</li>
+      <li>Обычный класс с теми же полями даёт <strong>False</strong>: пока не переопределены
+        <code>Equals</code> и <code>GetHashCode</code>, сравниваются ссылки. Именно поэтому «деньги классом»
+        — источник багов «две одинаковые суммы не равны».</li>
+    </ul>
+    <div class="box tip">
+      <span class="t">Проверки в конструкторе — и почему <code>with</code> их обходит</span>
+      <p>Валидация в конструкторе закрывает создание через <code>new</code>, но <code>with</code>-выражение
+        копирует объект, минуя конструктор: <code>money with { Amount = -5m }</code> даст невалидный объект,
+        если свойства объявлены с <code>init</code>. Лечится двумя способами: свойства только <code>get</code>
+        (как в примере — тогда <code>with</code> нечего менять) или <code>init</code>-аксессоры с проверкой
+        внутри <code>init</code>. Первый вариант проще и в примере использован он.</p>
+    </div>
+
+
+    <h2>Агрегат: место, где инвариант нельзя обойти</h2>
+    <p>Агрегат — это граница согласованности: набор объектов, которые меняются вместе, и единственная точка
+      входа к ним снаружи. Всё, что должно оставаться верным всегда (инварианты), проверяется внутри. Стенд
+      берёт заказ с тремя правилами: не больше десяти позиций, положительное количество, оплата ровно один
+      раз.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class Order                                             // агрегат «заказ»
+{
+    private readonly List&lt;OrderLine&gt; _lines = new();                    // позиции: снаружи недоступны
+    private readonly List&lt;IDomainEvent&gt; _events = new();                // накопленные доменные события
+
+    public Guid Id { get; } = Guid.NewGuid();                          // идентификатор сущности
+    public bool IsPaid { get; private set; }                           // состояние читается, но меняется только внутри
+
+    public IReadOnlyCollection&lt;OrderLine&gt; Lines =&gt; _lines;              // наружу — только чтение
+
+    public void AddLine(string sku, int quantity, Money price)          // добавление позиции
+    {
+        if (quantity &lt;= 0) throw new ArgumentOutOfRangeException(nameof(quantity));   // количество положительное
+        if (_lines.Count &gt;= 10) throw new InvalidOperationException("Больше 10 позиций нельзя");   // лимит агрегата
+        if (_lines.Any(l =&gt; l.Sku == sku)) throw new InvalidOperationException("Позиция уже есть");   // дубли запрещены
+        _lines.Add(new OrderLine(sku, quantity, price));                // состояние меняется только здесь
+    }
+
+    public void Pay(decimal amount)                                     // оплата заказа
+    {
+        if (IsPaid) throw new InvalidOperationException("Заказ уже оплачен");   // повторная оплата запрещена
+        if (amount != Total()) throw new InvalidOperationException("Сумма не совпадает");   // оплата не той суммы
+        IsPaid = true;                                                  // переход состояния
+        _events.Add(new OrderPaid(Id, amount));                         // событие копится внутри
+    }
+}</code></pre>
+    </div>
+    <p>Теперь попробуем нарушить каждое правило снаружи:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var order = new Order();                                             // новый заказ
+for (var i = 0; i &lt; 10; i++)                                         // добавляем ровно десять позиций
+    order.AddLine("SKU-" + i, 1, new Money(10m, "EUR"));             // по 10 EUR каждая
+Console.WriteLine("позиций: " + order.Lines.Count);                  // 10
+
+try { order.AddLine("SKU-10", 1, new Money(10m, "EUR")); }            // одиннадцатая позиция
+catch (InvalidOperationException) { /* отказ */ }                    // лимит сработал
+Console.WriteLine("после отказа: " + order.Lines.Count);             // по-прежнему 10
+
+try { order.AddLine("SKU-X", 0, new Money(10m, "EUR")); }            // нулевое количество
+catch (ArgumentOutOfRangeException) { /* отказ */ }                  // второе правило сработало
+
+order.Pay(order.Total());                                            // оплата на верную сумму проходит
+try { order.Pay(order.Total()); }                                    // повторная оплата
+catch (InvalidOperationException) { /* отказ */ }                    // третье правило сработало</code></pre>
+    </div>
+    <p>Реальный вывод программы:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | десять позиций добавлены | позиций: 10
+ok     | одиннадцатая позиция отвергнута | InvalidOperationException
+ok     | после отказа состояние не изменилось | позиций: 10
+ok     | нулевое количество отвергнуто | ArgumentOutOfRangeException
+ok     | заказ оплачен | IsPaid = True
+ok     | повторная оплата отвергнута | InvalidOperationException</code></pre>
+    </div>
+    <ul>
+      <li><strong>Строка «после отказа состояние не изменилось»</strong> — главная. Инвариант проверяется
+        <em>до</em> изменения, поэтому исключение не оставляет заказ в полуразобранном виде. Если бы
+        <code>_lines.Add</code> стоял выше проверки, после исключения в коллекции была бы лишняя позиция.</li>
+      <li><strong>Второй <code>Pay</code></strong> отвергается на уровне домена, а не потому, что БД не
+        приняла дубль. Это и есть разница между «модель с логикой» и «модель-мешок с полями»: правило видно в
+        коде, его нельзя забыть в новом обработчике.</li>
+      <li><strong><code>IsPaid</code> с приватным сеттером</strong> — снаружи состояние не подменить:
+        <code>order.IsPaid = true</code> не скомпилируется, даже если очень хочется.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Агрегат — не «вся система в одном классе»</span>
+      <p>Ловушка — сделать агрегатом всё: заказ, клиента, склад и платежи, чтобы инварианты «были
+        согласованы». Такой агрегат грузится целиком на каждую операцию и становится узким местом. Правило:
+        агрегат — минимальный набор объектов, которые обязаны меняться в одной транзакции. Всё остальное
+        согласуется событиями и сагами («Backend на .NET», глава 33).</p>
+    </div>
+
+
+    <h2>Наружу — только чтение</h2>
+    <p>Вторая половина защиты инварианта — не отдавать внутренние коллекции. Если свойство вернёт
+      <code>List&lt;OrderLine&gt;</code>, любой вызывающий код добавит позицию в обход всех проверок.
+      Стенд смотрит на объявленный тип свойства и на состав интерфейса:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public IReadOnlyCollection&lt;OrderLine&gt; Lines =&gt; _lines;              // наружу тип без методов записи
+
+var linesType = typeof(Order).GetProperty("Lines")!.PropertyType;    // что объявлено в подписи
+Console.WriteLine(linesType.Name);                                   // IReadOnlyCollection`1
+
+var linesMembers = typeof(IReadOnlyCollection&lt;OrderLine&gt;).GetMethods()   // что обещает интерфейс
+    .Select(m =&gt; m.Name).ToHashSet();                                // только имена методов
+Console.WriteLine("имён методов: " + linesMembers.Count);             // 1: GetEnumerator
+
+Console.WriteLine(order.GetLinesFieldType().Name);                    // внутри по-прежнему List`1</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | свойство Lines объявлено как IReadOnlyCollection | IReadOnlyCollection`1
+ok     | в IReadOnlyCollection нет Add | имён методов: 1
+ok     | внутри агрегата позиции всё-таки List | List`1</code></pre>
+    </div>
+    <ul>
+      <li><strong><code>IReadOnlyCollection`1</code></strong> — в подписи нет ни <code>Add</code>, ни
+        <code>Remove</code>: вызывающему коду просто нечего вызвать.</li>
+      <li><strong>«имён методов: 1»</strong> — тот же подвох рефлексии, что в главе 10:
+        <code>GetMethods()</code> по интерфейсу не заходит в базовые, поэтому виден только собственный
+        <code>GetEnumerator</code>, а унаследованный от <code>IEnumerable&lt;T&gt;</code> — нет.</li>
+      <li><strong>Внутри <code>List`1</code></strong> — агрегат не обязан быть иммутабельным: коллекция
+        меняется, но только через методы, которые проверяют инварианты.</li>
+      <li><strong>Но это только тип в подписи, а не защита.</strong> Стенд проверяет и обратное:
+        <code>var bypass = (IList&lt;OrderLine&gt;)probeOrder.Lines;</code> проходит, потому что за
+        интерфейсом лежит тот же <code>List</code>, и <code>bypass.Add(...)</code> добавляет позицию в обход
+        всех проверок — в выводе «позиций: 2». Полная защита — вернуть <code>_lines.AsReadOnly()</code> (обёртка
+        бросает <code>NotSupportedException</code> на запись) или копию через <code>_lines.ToArray()</code>.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Проверено: <code>IReadOnlyCollection</code> — это тип, а не гарантия</span>
+      <p>Стенд дважды показывает границу: свойство объявлено как <code>IReadOnlyCollection&lt;OrderLine&gt;</code>
+        (метода <code>Add</code> в подписи нет), но приведение к <code>IList&lt;OrderLine&gt;</code> проходит, и
+        запись срабатывает — «позиций: 2» в выводе. Настоящая защита — <code>AsReadOnly()</code>
+        (<code>ReadOnlyCollection</code> бросает <code>NotSupportedException</code> на запись, как в главе 10)
+        либо копия через <code>ToArray()</code>. Тип в подписи защищает от случайности, а не от намерения.</p>
+    </div>
+
+    <h2>Доменные события: собрать внутри, опубликовать снаружи</h2>
+    <p>Доменное событие — запись о том, что уже произошло: «заказ оплачен». Агрегат складывает события в
+      список, приложение забирает их после сохранения и публикует. Механику публикации и подписки разбирает
+      глава 8 (наблюдатель), здесь — только дисциплина хранения.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed record OrderPaid(Guid OrderId, decimal Amount) : IDomainEvent;   // факт: заказ оплачен
+
+public IReadOnlyList&lt;IDomainEvent&gt; PullEvents()                      // забрать события и очистить список
+{
+    var copy = _events.ToArray();                                   // наружу отдаём копию, а не сам список
+    _events.Clear();                                                // очищаем: второй раз не вернутся
+    return copy;                                                    // вызывающий публикует их после сохранения
+}
+
+var firstPull = order.PullEvents();                                 // первый забор: одно событие
+Console.WriteLine("событий: " + firstPull.Count);                   // 1, тип OrderPaid
+var secondPull = order.PullEvents();                                // второй забор сразу после первого
+Console.WriteLine("событий: " + secondPull.Count);                  // 0</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | событие оплаты накопилось | событий: 1, тип: OrderPaid
+ok     | повторный забор событий пуст | событий: 0</code></pre>
+    </div>
+    <ul>
+      <li><strong>Событие накапливается в агрегате</strong>, а не отправляется в брокер из метода
+        <code>Pay</code>: иначе сообщение уйдёт даже при откате транзакции.</li>
+      <li><strong><code>PullEvents</code> отдаёт копию и очищает список</strong> — второй забор пуст, повторной
+        публикации не будет. Это ровно тот случай, когда «просто вернуть <code>_events</code>» даёт баг:
+        события публиковались бы при каждом чтении.</li>
+      <li>Порядок «сначала <code>SaveChanges</code>, потом публикация» и его ненадёжность разобраны в главе 33
+        книги «Backend на .NET» — там же Transactional Outbox, который закрывает окно между сохранением и
+        отправкой.</li>
+    </ul>
+
+
+    <h2>Границы контекста и общий язык: то, что не проверяется прогоном</h2>
+    <p>Две самые важные идеи DDD не про код, и было бы нечестно делать вид, что мы их «проверили».</p>
+    <ul>
+      <li><strong>Общий язык (ubiquitous language).</strong> Классы и методы называются словами заказчика:
+        если в разговоре звучит «резерв», в коде должен быть <code>Reservation</code>, а не
+        <code>Hold</code> или <code>TempRecord</code>. Проверить это программой нельзя — только чтением кода
+        вместе с человеком, который говорит на этом языке.</li>
+      <li><strong>Границы контекста (bounded context).</strong> В продажах «клиент» — это тот, кто платит; в
+        поддержке — тот, кто звонит; в бухгалтерии — контрагент с ИНН. Пытаться описать одного
+        «универсального клиента» на все отделы — классическая ошибка: модель распухает и перестаёт
+        обслуживать хоть один сценарий. В коде это разные модели в разных сервисах, а не один класс с
+        сорока полями.</li>
+      <li><strong>Контекстные карты.</strong> Кто с кем и через что общается — отдельная диаграмма и
+        отдельные договорённости. Ошибки здесь стоят дороже, чем неправильный класс, и обнаруживаются через
+        месяц после релиза.</li>
+    </ul>
+    <div class="box note">
+      <span class="t">Как это выглядит на практике</span>
+      <p>Прежде чем заводить <code>Domain</code>, <code>Application</code> и <code>Infrastructure</code>,
+        полезно ответить на два вопроса: <em>какие правила нельзя нарушить</em> (это станет инвариантами
+        агрегатов) и <em>какие слова значат разное в разных отделах</em> (это станет границами контекста).
+        Если оба ответа пусты, DDD вам не нужен: CRUD-сервис с таблицами и валидацией дешевле и понятнее.</p>
+    </div>
+
+    <h2>Весь стенд целиком</h2>
+    <p>Один прогон — девятнадцать проверок:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">== 1. Value object на record против обычного класса ==
+ok     | два record с одинаковыми полями равны | moneyA == moneyB: True
+ok     | но это разные объекты в памяти | ReferenceEquals = False
+ok     | хеш-коды совпадают | хеши: 409713205 и 409713205
+ok     | у класса с теми же полями равенства нет | Equals = False
+== 2. Правила внутри value object ==
+ok     | сложение одной валюты работает | 150 EUR
+ok     | сложение разных валют бросает исключение | InvalidOperationException
+ok     | отрицательная сумма отвергается в конструкторе | ArgumentOutOfRangeException
+== 3. Инварианты агрегата ==
+ok     | десять позиций добавлены | позиций: 10
+ok     | одиннадцатая позиция отвергнута | InvalidOperationException
+ok     | после отказа состояние не изменилось | позиций: 10
+ok     | нулевое количество отвергнуто | ArgumentOutOfRangeException
+== 4. Оплата заказа ==
+ok     | заказ оплачен | IsPaid = True
+ok     | повторная оплата отвергнута | InvalidOperationException
+== 5. Коллекция позиций только на чтение ==
+ok     | свойство Lines объявлено как IReadOnlyCollection | IReadOnlyCollection`1
+ok     | в IReadOnlyCollection нет Add | имён методов: 1
+ok     | внутри агрегата позиции всё-таки List | List`1
+== 6. Доменные события агрегата ==
+ok     | событие оплаты накопилось | событий: 1, тип: OrderPaid
+ok     | повторный забор событий пуст | событий: 0
+== 7. Обход инварианта через приведение ==
+ok     | через IList инвариант обходится | позиций: 2
+
+Проверок: 19, расхождений: 0</code></pre>
+    </div>
+    <p>Запуск (из корня книги, .NET 8):</p>
+    <p><code>dotnet run --project scripts/probe/DddProbe</code></p>
+    <ul>
+      <li>Проект лежит в <code>scripts/probe/DddProbe</code>; код возврата <code>0</code> — все проверки
+        сошлись, <code>1</code> — есть расхождения.</li>
+      <li>Хеши в выводе берутся из конкретного прогона: для строк включена рандомизация, в другом процессе
+        числа будут другими. Совпадать должны не числа, а факт равенства.</li>
+      <li>Последняя проверка — не про DDD, а про честность: она показывает, где заканчивается защита типом.</li>
+    </ul>
+
+
+    <h2>Ловушки</h2>
+    <ul>
+      <li><strong>Анемичная модель.</strong> Классы — мешки с <code>{ get; set; }</code>, вся логика в
+        «сервисах», инварианты проверяются в трёх местах по-разному. Это не DDD независимо от того, сколько
+        папок <code>Domain</code> заведено.</li>
+      <li><strong>Публичные сеттеры.</strong> <code>public bool IsPaid { get; set; }</code> сводит на нет
+        весь инвариант: снаружи поставят <code>true</code> и забудут событие. Сеттер — <code>private</code>,
+        изменение — методом с проверками.</li>
+      <li><strong>Агрегат «на всю систему».</strong> Если для добавления позиции нужно загрузить клиента,
+        склад и бухгалтерию — это не агрегат, а срез базы. Границы агрегата = границы транзакции.</li>
+      <li><strong>Коллекции наружу.</strong> Даже <code>IReadOnlyCollection</code> не защищает от приведения
+        к <code>IList</code> (проверено: «позиций: 2»). Отдавайте <code>AsReadOnly()</code> или копию.</li>
+      <li><strong>События отправляются из домена.</strong> <code>Pay</code>, который сразу публикует в брокер,
+        отправит сообщение даже при откате транзакции. Событие копится в агрегате, публикуется после
+        сохранения, надёжность — через Outbox.</li>
+      <li><strong>DDD ради DDD.</strong> Для CRUD-сервиса из трёх таблиц агрегаты, value objects и события —
+        лишние слои. Признак, что DDD нужен: правила сложнее структуры данных, и их нарушение дорого стоит.</li>
+      <li><strong>Один «универсальный» клиент на все отделы.</strong> Модель, которая обслуживает продажи,
+        поддержку и бухгалтерию одновременно, не обслуживает никого. Разные контексты — разные модели.</li>
+    </ul>
+
+    <h2>Чек-лист перед тем, как заводить DDD</h2>
+    <ol>
+      <li>Есть правила, которые нельзя нарушить (лимиты, переходы состояний, суммы)? Их можно назвать
+        списком?</li>
+      <li>Эти правила сейчас проверяются в одном месте или в пяти контроллерах по-разному?</li>
+      <li>Понятно, что входит в агрегат — то есть что должно меняться в одной транзакции?</li>
+      <li>Можно ли изменить состояние агрегата только методами с проверками (сеттеры закрыты)?</li>
+      <li>Коллекции наружу отдаются через <code>AsReadOnly()</code> или копию?</li>
+      <li>Доменные события копятся в агрегате, а публикуются после успешного сохранения?</li>
+      <li>Слова в коде совпадают со словами заказчика (общий язык)? «Клиент» в разных отделах — разные
+        модели?</li>
+      <li>Если на все вопросы «нет» — не нужен ли здесь обычный CRUD?</li>
+    </ol>
+
+    <h2>Три вопроса, которые задают</h2>
+    <ul>
+      <li><strong>«Чем value object отличается от сущности?»</strong> — value object сравнивается по
+        значениям и не имеет идентификатора (<code>record Money</code>: две суммы по 100 EUR равны), сущность
+        сравнивается по <code>Id</code> и меняется со временем (<code>Order</code> с <code>Guid Id</code>).</li>
+      <li><strong>«Что такое агрегат и зачем он нужен?»</strong> — граница согласованности: набор объектов,
+        которые меняются вместе, с единственной точкой входа. Инвариант проверяется внутри, до изменения
+        состояния, поэтому после отказа данные остаются корректными.</li>
+      <li><strong>«Как публиковать доменные события?»</strong> — накопить в агрегате, забрать после
+        сохранения (<code>PullEvents</code> отдаёт копию и очищает список), отправить через Outbox. Если
+        публиковать из метода домена, сообщение уйдёт при откате транзакции.</li>
+    </ul>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>Из DDD в повседневном коде нужны три вещи: value object, агрегат и доменное событие. Общий язык и
+          границы контекста важнее, но прогоном не проверяются.</li>
+        <li><code>record</code> даёт структурное равенство: <code>moneyA == moneyB</code> → True,
+          <code>ReferenceEquals</code> → False. Обычный класс с теми же полями даёт <code>Equals</code> →
+          False, пока не переопределены <code>Equals</code> и <code>GetHashCode</code>.</li>
+        <li>Правила проверяются в конструкторе value object: отрицательная сумма →
+          <code>ArgumentOutOfRangeException</code>, разные валюты → <code>InvalidOperationException</code>.</li>
+        <li>Инвариант агрегата проверяется <em>до</em> изменения: одиннадцатая позиция отвергнута, и позиций
+          по-прежнему 10. Повторная оплата отвергнута на уровне домена.</li>
+        <li><code>IReadOnlyCollection</code> в подписи — тип, а не защита: приведение к <code>IList</code>
+          проходит и добавляет позицию в обход правил. Нужен <code>AsReadOnly()</code> или копия.</li>
+        <li>События копятся в агрегате и забираются ровно один раз: первый <code>PullEvents</code> вернул 1,
+          второй — 0. Публикация — после сохранения, надёжность — Outbox.</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="pt10-solid.html">← <span class="sp">Глава 10. SOLID: пять принципов, которые чаще нарушают, чем применяют</span></a>
+      <a href="patterns.html"><span class="sp">Оглавление раздела «Паттерны»</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
+
