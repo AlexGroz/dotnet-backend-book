@@ -32,7 +32,7 @@
     <div class="codewrap">
       <pre><code class="language-sql">-- шаблон, который видит сервер
 SELECT id, created_at FROM orders
-WHERE  created_at &gt;= $1 AND created_at &lt; $2;
+WHERE  created_at &gt;= $1 AND created_at &lt; $2;   -- вместо литералов — позиции параметров
 
 -- значения, которые приходят вместе с ним (Bind): ['2026-01-01', '2026-02-01']</code></pre>
     </div>
@@ -113,7 +113,7 @@ SELECT count(*) FROM orders WHERE created_at &gt;= :from;
 -- :"…" — подставить как ИДЕНТИФИКАТОР (имя таблицы или колонки), psql поставит двойные кавычки
 \set tbl orders
 SELECT count(*) FROM :"tbl";          -- → SELECT count(*) FROM "orders"
-\set col total
+\set col total                             -- имя колонки — в переменную psql
 SELECT sum(total) AS :"col" FROM orders;   -- → SELECT sum(total) AS "total" FROM orders</code></pre>
     </div>
     <p>Идентификатор через <code>:"…"</code> — единственный способ «параметризовать» имя таблицы или
@@ -133,7 +133,7 @@ await using var cmd = new NpgsqlCommand(
     "SELECT id, created_at FROM orders WHERE created_at >= @from AND created_at < @to", conn);
 cmd.Parameters.AddWithValue("from", from);   // @from → $1 на проводе
 cmd.Parameters.AddWithValue("to",   to);     // @to   → $2
-await using var reader = await cmd.ExecuteReaderAsync();</code></pre>
+await using var reader = await cmd.ExecuteReaderAsync();   // читаем результат по строкам</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-csharp">// Dapper: имена параметров берутся из свойств объекта
@@ -149,9 +149,9 @@ var byIds = await conn.QueryAsync&lt;Order&gt;(
     <h3>3. EF Core: параметры создаются сами</h3>
     <div class="codewrap">
       <pre><code class="language-csharp">// вы пишете LINQ — EF строит SQL с параметрами
-var list = await db.Orders
-    .Where(o =&gt; o.CreatedAt &gt;= from &amp;&amp; o.CreatedAt &lt; to)
-    .ToListAsync();
+var list = await db.Orders                                            // таблица orders
+    .Where(o =&gt; o.CreatedAt &gt;= from &amp;&amp; o.CreatedAt &lt; to)              // фильтр по двум датам
+    .ToListAsync();                                                   // выполняем и материализуем
 
 // в логе это выглядит так:
 //   WHERE o.created_at >= @__from_0 AND o.created_at < @__to_1
@@ -164,7 +164,7 @@ var list = await db.Orders
 RETURNS bigint LANGUAGE sql AS $$
     SELECT count(*) FROM orders
     WHERE created_at &gt;= $1 AND created_at &lt; $2   -- $1 = p_from, $2 = p_to
-$$;</code></pre>
+$$;                                                -- конец тела функции (доллар-кавычки)</code></pre>
     </div>
 
     <h2>Почему в книге встречается <code>:from</code></h2>

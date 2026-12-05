@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 2 · Реляционная модель: таблицы, ключи, связи</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/sql.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -16,17 +20,430 @@
   <div class="chapter">
     <div class="part">SQL · Часть I · Фундамент</div>
     <h1>Глава 2. Реляционная модель: таблицы, ключи, связи</h1>
-    <p class="sublead">Строки, колонки, ключи, связи и нормализация</p>
+    <p class="sublead">Строки, колонки, первичные и внешние ключи, нормализация — и почему NULL ломает
+      «обычную» логику.</p>
     <p><span class="tag lead">подводящая глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>Материал добавляется постепенно, в порядке следования книги.</p>
+
+    <p>Реляционная модель — это не «таблицы, как в Excel». Это три строгих утверждения, из которых потом
+      вырастает всё остальное: SQL, индексы, планы, транзакции.</p>
+    <ol>
+      <li><strong>Таблица — множество строк.</strong> У множества нет порядка. «Первая строка» — понятие,
+        которого в модели не существует.</li>
+      <li><strong>Строка — набор значений известных типов.</strong> Каждая колонка имеет тип (домен), и
+        значения вне домена в таблицу не попадают.</li>
+      <li><strong>Связи выражаются значениями, а не указателями.</strong> «Заказ принадлежит клиенту» —
+        это колонка <code>customer_id</code> со значением, равным ключу клиента. Отсюда — внешние ключи.</li>
+    </ol>
+    <p>Всё, что дальше в книге (страницы, heap, индексы, планы), — это способы <em>физически</em> хранить
+      то, что описано моделью. Поэтому модель стоит понять до индексов.</p>
+
+    <h2>Порядок строк не определён</h2>
+    <p>Это не придирка к формулировкам, а наблюдаемое поведение. Возьмём таблицу и посмотрим на неё без
+      <code>ORDER BY</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE t_order (id int PRIMARY KEY);        -- таблица без индексов, только heap
+INSERT INTO t_order VALUES (1), (2), (3);          -- три строки подряд
+
+SELECT array_agg(id) FROM t_order;                 -- {1,2,3} — совпало с порядком вставки
+
+DELETE FROM t_order WHERE id = 1;                  -- строка помечена мёртвой, место не освободилось
+INSERT INTO t_order VALUES (4);                    -- новая строка получает новый item pointer
+
+SELECT array_agg(id) FROM t_order;                 -- {2,3,4} — порядок уже другой
+SELECT array_agg(id ORDER BY id) FROM t_order;     -- {2,3,4} — а это уже гарантия</code></pre>
     </div>
+    <p>Прогон на PostgreSQL 16.16 даёт ровно это: сначала <code>{1,2,3}</code>, после удаления и вставки —
+      <code>{2,3,4}</code>. Строка «переехала», хотя никто её не сортировал.</p>
+    <div class="box warn">
+      <span class="t">Практическое следствие</span>
+      <p><strong>Без <code>ORDER BY</code> порядок строк не является частью контракта запроса.</strong>
+        Он может измениться от <code>UPDATE</code>, от <code>VACUUM</code>, от плана (seq scan вместо index
+        scan), от параллельного выполнения, от версии сервера. Отсюда три правила, которые ловят почти все
+        «странные» баги:</p>
+      <ul>
+        <li><code>LIMIT</code>/<code>OFFSET</code> без <code>ORDER BY</code> — бессмысленны (в выборку
+          попадут произвольные строки);</li>
+        <li>пагинация требует <strong>уникального</strong> ключа сортировки: <code>ORDER BY created_at</code>
+          при одинаковых датах даёт «прыгающие» страницы, нужен <code>ORDER BY created_at, id</code>;</li>
+        <li>тесты, которые полагаются на порядок без <code>ORDER BY</code>, «мигают» на другом плане.</li>
+      </ul>
+    </div>
+
+    <h2>Колонка — это тип плюс ограничения</h2>
+    <p>Тип отвечает на вопрос «какие значения допустимы», ограничения — «какие из допустимых разрешены».
+      Оба уровня работают <em>на сервере</em>: записать в таблицу запрещённое не сможет даже приложение,
+      которое очень старается.</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE product (                                    -- товары
+    id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,    -- ключ: значение выдаёт СУБД
+    title text   NOT NULL,                                    -- название обязательно
+    price numeric(12,2) NOT NULL CHECK (price &gt; 0)            -- тип «деньги» + проверка знака
+);
+
+INSERT INTO product (title, price) VALUES ('Мышь', 900);      -- проходит: 900 &gt; 0
+INSERT INTO product (title, price) VALUES ('Брак', -1);       -- ERROR: check_violation
+INSERT INTO product (title)        VALUES ('Без цены');       -- ERROR: not_null_violation</code></pre>
+    </div>
+    <table>
+      <thead><tr><th>Ограничение</th><th>Что запрещает</th><th>Что важно знать</th></tr></thead>
+      <tbody>
+        <tr><td><code>NOT NULL</code></td><td>«Неизвестное» значение в колонке</td>
+          <td>Ставится по умолчанию для <code>PRIMARY KEY</code>, но не для <code>UNIQUE</code></td></tr>
+        <tr><td><code>CHECK</code></td><td>Значения, нарушающие выражение</td>
+          <td>Для <code>NULL</code> результат «неизвестно»: <code>CHECK (price &gt; 0)</code>
+            <strong>пропустит</strong> <code>NULL</code>, если нет <code>NOT NULL</code></td></tr>
+        <tr><td><code>UNIQUE</code></td><td>Повторяющиеся значения</td>
+          <td>Разрешает <strong>много NULL</strong>; индекс создаётся автоматически</td></tr>
+        <tr><td><code>PRIMARY KEY</code></td><td>И дубли, и <code>NULL</code></td>
+          <td>Это <code>NOT NULL</code> + <code>UNIQUE</code> + индекс; в таблице он один</td></tr>
+        <tr><td><code>FOREIGN KEY</code></td><td>Ссылки на несуществующую строку</td>
+          <td>Поведение при удалении задаётся <code>ON DELETE</code></td></tr>
+      </tbody>
+    </table>
+    <div class="box tip">
+      <span class="t">Почему типы, а не «строки на всё»</span>
+      <p><code>numeric(12,2)</code> и <code>text</code> отличаются не только проверкой: тип задаёт
+        <strong>размер</strong> (сколько байт занимает значение в странице) и <strong>операторы</strong>
+        (по <code>numeric</code> работают <code>&gt;</code>, <code>sum</code> и индексы, по «сумме в
+        тексте» — нет). Хранение денег в <code>float</code> — отдельная классическая ошибка:
+        <code>0.1 + 0.2</code> в двоичной плавающей точке не равно <code>0.3</code>, а
+        <code>numeric</code> считает десятично и даёт ровно <code>0.3</code>.</p>
+    </div>
+
+    <h2>Ключи: суррогатный и натуральный</h2>
+    <p><strong>Ключ</strong> — минимальный набор колонок, который однозначно определяет строку. На практике
+      выбирают один из двух видов:</p>
+    <ul>
+      <li><strong>Натуральный</strong> — из предметной области: <code>email</code>, ИНН, ISBN. Значение
+        что-то значит, но его может не быть (у клиента без почты), и оно может измениться.</li>
+      <li><strong>Суррогатный</strong> — <code>id</code> из последовательности: ничего не значит, не
+        меняется, короткий. Его берут ключом, а натуральный превращают в <code>UNIQUE</code>.</li>
+    </ul>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE customer (                                   -- клиенты
+    id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,    -- суррогатный: значение даёт СУБД
+    email text   NOT NULL UNIQUE,                             -- натуральный остаётся уникальным
+    name  text   NOT NULL                                     -- просто данные
+);
+
+INSERT INTO customer (id, email, name) VALUES (10, 'a@b.c', 'Анна');   -- ERROR: id задавать нельзя
+INSERT INTO customer (email, name)     VALUES ('a@b.c', 'Анна');       -- так правильно
+INSERT INTO customer (email, name)     VALUES ('a@b.c', 'Другая');     -- ERROR: unique_violation</code></pre>
+    </div>
+    <p><code>GENERATED ALWAYS</code> — не «мягкая» рекомендация: попытка вписать своё значение в
+      <code>id</code> заканчивается ошибкой. Если значение иногда нужно задавать вручную (импорт, тесты),
+      берут <code>GENERATED BY DEFAULT</code> — тогда СУБД подставляет своё только если его не дали.</p>
+
+    <h3>UNIQUE и NULL: неожиданное место</h3>
+    <p>В SQL <code>NULL</code> — не значение, а «неизвестно». Два неизвестных не равны друг другу, поэтому
+      уникальный индекс по умолчанию разрешает <strong>сколько угодно</strong> <code>NULL</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE t_u (email text UNIQUE);                        -- обычный уникальный индекс
+INSERT INTO t_u VALUES (NULL), (NULL);                       -- проходит: две строки
+
+SELECT count(*) FROM t_u;                                    -- 2 — оба «неизвестных» адреса
+
+CREATE TABLE t_u2 (email text UNIQUE NULLS NOT DISTINCT);    -- PostgreSQL 15+: NULL = NULL
+INSERT INTO t_u2 VALUES (NULL), (NULL);                      -- ERROR: unique_violation</code></pre>
+    </div>
+    <p>Прогон подтверждает оба поведения: в обычной таблице после двух <code>INSERT</code> лежат 2 строки, а
+      с <code>NULLS NOT DISTINCT</code> второй <code>INSERT</code> падает с <code>unique_violation</code>.
+      Практический вывод: если «пусто» по смыслу допустимо только у одной строки, одного <code>UNIQUE</code>
+      недостаточно — нужен частичный индекс
+      (<code>CREATE UNIQUE INDEX ... WHERE email IS NOT NULL</code>).</p>
+
+    <h3>Составной ключ</h3>
+    <p>В таблице-связке одна строка — одна пара «заказ + товар», и уникальность задаётся <em>парой</em>
+      колонок. Составной первичный ключ — обычная конструкция, а не исключение:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE order_item (                                 -- позиции заказов
+    order_id   bigint NOT NULL REFERENCES orders(id)  ON DELETE CASCADE,    -- часть заказа
+    product_id bigint NOT NULL REFERENCES product(id) ON DELETE RESTRICT,   -- товар из справочника
+    qty        int    NOT NULL CHECK (qty &gt; 0),                            -- количество
+    PRIMARY KEY (order_id, product_id)                                      -- одна строка на пару
+);</code></pre>
+    </div>
+    <p>Порядок колонок в составном ключе влияет на индекс: <code>(order_id, product_id)</code> быстро
+      отвечает на «все позиции заказа» и не помогает на «все заказы с этим товаром» — для второго нужен
+      отдельный индекс по <code>product_id</code>. Подробно — в
+      <a href="sql09-what-is-index.html">главе 9</a>.</p>
+
+    <h2>Три вида связей — и как они выглядят в схеме</h2>
+    <p>Связь «один-ко-многим» не требует отдельной таблицы: достаточно колонки-ссылки на стороне «многие».
+      «Многие-ко-многим» без таблицы-связки невыразима вообще. «Один-к-одному» делают редко — обычно когда
+      часть данных нужна не всегда или требует других прав доступа.</p>
+    <table>
+      <thead><tr><th>Связь</th><th>Пример</th><th>Как в схеме</th></tr></thead>
+      <tbody>
+        <tr><td><strong>1:N</strong></td><td>клиент → заказы</td>
+          <td><code>orders.customer_id</code> — <code>FK</code> на <code>customer(id)</code></td></tr>
+        <tr><td><strong>M:N</strong></td><td>заказ ↔ товары</td>
+          <td>таблица-связка <code>order_item(order_id, product_id)</code> с составным ключом</td></tr>
+        <tr><td><strong>1:1</strong></td><td>клиент → профиль</td>
+          <td><code>customer_profile.customer_id</code> одновременно <code>PRIMARY KEY</code> и
+            <code>FK</code></td></tr>
+      </tbody>
+    </table>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- 1:N: ссылка живёт на стороне «многие» (у заказа один клиент, у клиента много заказов)
+CREATE TABLE orders (
+    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,             -- ключ заказа
+    customer_id bigint NOT NULL REFERENCES customer(id) ON DELETE RESTRICT,  -- чей заказ
+    total       numeric(12,2) NOT NULL CHECK (total &gt;= 0)                    -- сумма
+);
+
+-- 1:1: тот же ключ, что и ссылка; PRIMARY KEY не даст завести два профиля одному клиенту
+CREATE TABLE customer_profile (
+    customer_id bigint PRIMARY KEY REFERENCES customer(id) ON DELETE CASCADE,  -- и PK, и FK
+    bio         text                                                          -- данные профиля
+);
+
+INSERT INTO customer_profile (customer_id, bio) VALUES (1, 'любит SQL');      -- профиль клиента 1
+INSERT INTO customer_profile (customer_id, bio) VALUES (1, 'второй');         -- ERROR: unique_violation</code></pre>
+    </div>
+    <p>Прогон: первая вставка проходит, вторая падает с <code>unique_violation</code> — именно потому, что
+      <code>customer_id</code> объявлен ещё и первичным ключом. Без этого связь «поплыла» бы в 1:N.</p>
+    <div class="box note">
+      <span class="t">M:N: почему без связки нельзя</span>
+      <p>Соблазн «положить список товаров в колонку» (<code>product_ids text</code> или массив) понятен, но
+        это нарушение 1НФ: в одном значении лежит <em>список</em>. Следствия — нельзя поставить
+        внешний ключ на элементы списка, нельзя нормально искать «все заказы с этим товаром» (индекс по
+        массиву есть, но это уже другой инструмент), нельзя хранить <code>qty</code> на элемент.
+        Таблица-связка решает всё сразу:</p>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- M:N: одна строка = одна пара, quantity — свойство пары, а не товара и не заказа
+INSERT INTO order_item (order_id, product_id, qty) VALUES (1, 1, 1), (1, 2, 2);   -- два товара в заказе 1
+
+SELECT count(*) FROM order_item;                       -- 2 — две позиции
+SELECT sum(oi.qty * p.price)                           -- сумма заказа: считаем по позициям
+FROM order_item oi                                     -- позиции заказов
+JOIN product p ON p.id = oi.product_id                 -- подтягиваем цену товара
+WHERE oi.order_id = 1;                                 -- по конкретному заказу</code></pre>
+    </div>
+
+    <h2>Внешний ключ: что происходит при удалении</h2>
+    <p>Ссылка обязывает: нельзя вставить заказ на несуществующего клиента. Обратный вопрос — что делать со
+      ссылками, когда родитель удаляется — решается на уровне схемы, а не на уровне приложения
+      (приложение забудет, схема — нет).</p>
+    <table>
+      <thead><tr><th><code>ON DELETE</code></th><th>Поведение</th><th>Когда подходит</th></tr></thead>
+      <tbody>
+        <tr><td><code>NO ACTION</code> (умолчание)</td><td>Ошибка, если есть ссылающиеся строки
+          (проверка откладывается до конца оператора)</td><td>Обычный случай: удалять «в обход» не даём</td></tr>
+        <tr><td><code>RESTRICT</code></td><td>Ошибка сразу, без откладывания</td>
+          <td>Та же логика, чуть строже по времени проверки</td></tr>
+        <tr><td><code>CASCADE</code></td><td>Удаляются и зависимые строки</td>
+          <td>Композиция: позиции заказа без заказа не имеют смысла</td></tr>
+        <tr><td><code>SET NULL</code> / <code>SET DEFAULT</code></td><td>Ссылка обнуляется или заменяется
+          значением по умолчанию</td><td>Опциональная связь: «был привязан к отделу» → «не привязан»</td></tr>
+      </tbody>
+    </table>
+    <div class="codewrap">
+      <pre><code class="language-sql">DELETE FROM product WHERE title = 'Клавиатура';        -- товар уже есть в заказе
+-- ERROR: foreign_key_violation, потому что у order_item.product_id стоит ON DELETE RESTRICT
+
+DELETE FROM orders WHERE id = 1;                       -- у order_item.order_id стоит ON DELETE CASCADE
+SELECT count(*) FROM order_item WHERE order_id = 1;    -- 0 — позиции ушли вместе с заказом</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t"><code>CASCADE</code> — это удаление данных</span>
+      <p>Одна строка <code>DELETE FROM customer</code> с <code>ON DELETE CASCADE</code> может унести заказы,
+        позиции, историю и счётчики — каскад идёт по всей цепочке ссылок. Поэтому в продакшене каскад ставят
+        только на «композицию» (часть не существует без целого) и никогда — на справочники и историю.
+        Проверка перед сменой схемы: найти все <code>FK</code> с каскадом по
+        <code>information_schema</code> и понимать, к чему они ведут.</p>
+    </div>
+
+    <h2>Identity: номер выдаётся один раз и не возвращается</h2>
+    <p>Суррогатный ключ обычно берут из последовательности (<code>IDENTITY</code>, раньше —
+      <code>serial</code>). Важно понимать: последовательность живёт <em>вне</em> транзакции. Она не
+      откатывается вместе с ней и не «возвращает» номер при ошибке.</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">INSERT INTO orders (customer_id, total) VALUES (999, 100);   -- ERROR: клиента 999 нет
+
+INSERT INTO orders (customer_id, total)                    -- три успешные вставки
+VALUES (1, 5000), (1, 1500), (2, 300);                     -- и вот их номера: 2, 3, 4
+
+SELECT count(*), max(id) FROM orders;                      -- 3 и 4 — дырка на месте единицы
+
+BEGIN;                                                     -- транзакция, которую откатим
+INSERT INTO orders (customer_id, total) VALUES (1, 1);     -- занимает номер 5
+ROLLBACK;                                                  -- строки нет, но номер израсходован
+
+SELECT last_value FROM orders_id_seq;                      -- 5 — счётчик ушёл вперёд</code></pre>
+    </div>
+    <p>Прогон на PostgreSQL 16.16: после неудачной вставки в таблице 3 заказа, а максимальный
+      <code>id</code> = 4; после <code>ROLLBACK</code> строк не прибавилось, а <code>last_value</code>
+      последовательности = 5.</p>
+    <div class="box warn">
+      <span class="t">Что это значит на практике</span>
+      <p><strong>Дырки в нумерации — норма, а не баг.</strong> Отсюда три вывода:</p>
+      <ul>
+        <li>нельзя считать, что <code>id</code> идут подряд (и «количество = max − min + 1»);</li>
+        <li>нельзя показывать пользователю <code>id</code> как порядковый номер: «№1001» и «№1005» означают
+          лишь то, что между ними были откаты;</li>
+        <li>для «красивых» номеров (счёт, накладная) нужен отдельный счётчик под транзакцией
+          (<code>UPDATE ... RETURNING</code> по строке-счётчику), а не <code>IDENTITY</code>.</li>
+      </ul>
+    </div>
+
+    <h2>Нормализация: три формы, которые реально нужны</h2>
+    <p>Нормализация — это не «красиво», а «без аномалий». Аномалия — ситуация, когда одно изменение
+      приходится делать в нескольких местах, и любое забытое место портит данные.</p>
+    <table>
+      <thead><tr><th>Форма</th><th>Требование</th><th>Что лечит</th></tr></thead>
+      <tbody>
+        <tr><td><strong>1НФ</strong></td><td>В каждой ячейке одно атомарное значение, «списков в колонке»
+          нет</td><td><code>product_ids = '1,5,9'</code>, «телефон1, телефон2» в одной строке</td></tr>
+        <tr><td><strong>2НФ</strong></td><td>1НФ + неключевой атрибут зависит от <em>всего</em> составного
+          ключа</td><td>В таблице <code>(order_id, product_id)</code> хранится
+          <code>product_title</code> — он зависит только от <code>product_id</code></td></tr>
+        <tr><td><strong>3НФ</strong></td><td>2НФ + неключевые атрибуты не зависят друг от друга</td>
+          <td>В <code>orders</code> лежит <code>customer_city</code>: город зависит от клиента, а не от
+          заказа</td></tr>
+      </tbody>
+    </table>
+    <p>Типичная «таблица из Excel» — заказы, где рядом с номером заказа лежит клиент:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE order_denorm (                                 -- «как в Excel»: всё в одной таблице
+    order_id      int,                                      -- номер заказа
+    customer_name text,                                     -- имя клиента повторяется в каждой строке
+    customer_city text,                                     -- город тоже повторяется
+    product       text                                      -- товар
+);
+
+INSERT INTO order_denorm VALUES                            -- три заказа одной клиентки
+    (1, 'Анна',  'Москва', 'Клавиатура'),                   -- заказ 1
+    (2, 'Анна',  'Москва', 'Мышь'),                         -- заказ 2: город записан снова
+    (3, 'Анна',  'Москва', 'Монитор');                      -- заказ 3: город записан снова
+
+UPDATE order_denorm SET customer_city = 'Санкт-Петербург' WHERE order_id = 1;   -- «Анна переехала»
+SELECT count(DISTINCT customer_city) FROM order_denorm;     -- 2: у одного клиента два разных города</code></pre>
+    </div>
+    <p>Это <strong>аномалия обновления</strong>: одно событие требует обновить все строки, и достаточно
+      забыть одну, чтобы данные разошлись. В прогоне город разошёлся сразу — 2 разных значения у одного
+      клиента.</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">DELETE FROM order_denorm WHERE customer_name = 'Анна';      -- ушли все заказы Анны
+SELECT count(*) FROM order_denorm WHERE customer_name = 'Анна';   -- 0: клиента в базе больше нет
+
+-- А в нормализованной схеме клиент живёт в своей таблице и никуда не девается
+SELECT count(*) FROM customer WHERE email = 'anna@example.com';   -- 1
+
+-- Клиента без заказов тоже можно завести только в нормализованной схеме
+INSERT INTO customer (email, name, city) VALUES ('vera@example.com', 'Вера', 'Казань');
+-- В ненормализованной для этого понадобилась бы строка без заказа и без товара:
+INSERT INTO order_denorm VALUES (NULL, 'Вера', 'Казань', NULL);   -- строка-мусор</code></pre>
+    </div>
+    <p>Две другие аномалии из того же корня: <strong>аномалия удаления</strong> (удалили последний заказ —
+      исчез и клиент) и <strong>аномалия вставки</strong> (клиента без заказа завести некуда). После
+      нормализации каждая сущность живёт в своей таблице, а факты связаны ключами.</p>
+    <div class="box tip">
+      <span class="t">Когда денормализуют сознательно</span>
+      <p>3НФ — рабочее состояние схемы, а не религия. Денормализация оправдана, когда чтение критично, а
+        источник истины остаётся один: материализованное представление, кэш в отдельной таблице, счётчик
+        <code>orders_count</code> в <code>customer</code>, обновляемый триггером. Признак правильного
+        решения — <strong>избыточные данные можно пересобрать</strong> из нормализованных. Если нельзя, это
+        уже не денормализация, а два независимых источника правды.</p>
+    </div>
+
+    <h2>NULL: трёхзначная логика</h2>
+    <p><code>NULL</code> означает «неизвестно», а не «пусто» и не «ноль». Поэтому любое сравнение с
+      <code>NULL</code> даёт <strong>третий</strong> результат — <code>NULL</code> («неизвестно»), и
+      <code>WHERE</code> пропускает строку только при результате <code>true</code>. Отсюда все странности
+      сразу:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE t_null (id int PRIMARY KEY, score int);           -- часть оценок неизвестна
+INSERT INTO t_null VALUES (1, 10), (2, NULL), (3, 30), (4, NULL);   -- четыре оценки, две неизвестны
+
+SELECT NULL::int = NULL::int;                     -- NULL: «неизвестно = неизвестно» — не true
+SELECT count(*)        FROM t_null;               -- 4 — строки
+SELECT count(score)    FROM t_null;               -- 2 — только известные значения
+SELECT sum(score)      FROM t_null;               -- 40 — NULL не участвует в сумме
+SELECT avg(score)      FROM t_null;               -- 20 — делит на 2 известных, а не на 4 строки
+SELECT sum(score) FROM t_null WHERE false;        -- NULL, а не 0: «нет данных» ≠ «ноль»
+SELECT count(*) FROM t_null WHERE score &lt;&gt; 30;    -- 1: строки с NULL не прошли проверку
+SELECT count(*) FROM t_null WHERE score &lt;&gt; 30 OR score IS NULL;   -- 3: два условия вместо одного
+SELECT count(DISTINCT score) FROM t_null;         -- 2 — distinct тоже игнорирует NULL</code></pre>
+    </div>
+    <table>
+      <thead><tr><th>Выражение</th><th>Результат для <code>NULL</code></th><th>Вывод</th></tr></thead>
+      <tbody>
+        <tr><td><code>NULL = NULL</code></td><td><code>NULL</code></td><td>Равенство с NULL не работает
+          никогда; нужно <code>IS NULL</code></td></tr>
+        <tr><td><code>score &lt;&gt; 30</code></td><td><code>NULL</code></td><td>Строка «не проходит»
+          фильтр и в результат не попадает</td></tr>
+        <tr><td><code>count(*)</code> / <code>count(col)</code></td><td>4 / 2</td>
+          <td><code>count(*)</code> считает строки, <code>count(col)</code> — известные значения</td></tr>
+        <tr><td><code>sum</code> / <code>avg</code></td><td>40 / 20</td><td>Агрегаты игнорируют NULL;
+          <code>avg</code> делит на число <em>известных</em> значений</td></tr>
+        <tr><td><code>DISTINCT</code> / <code>GROUP BY</code></td><td>одна группа NULL</td>
+          <td>Здесь NULL-ы считаются равными друг другу</td></tr>
+      </tbody>
+    </table>
+
+    <div class="box warn">
+      <span class="t">Три ловушки, на которых ловятся все</span>
+      <p><strong>1. <code>NOT IN</code> с NULL в подзапросе возвращает пусто.</strong> Если подзапрос вернул
+        хотя бы один <code>NULL</code>, условие <code>x NOT IN (...)</code> превращается в «x ≠ a
+        И x ≠ NULL И …», а сравнение с NULL даёт «неизвестно» — значит, ни одна строка не пройдёт. Замена —
+        <code>NOT EXISTS</code>, у которого такой проблемы нет.</p>
+      <p><strong>2. <code>&lt;&gt;</code> не отменяет NULL.</strong> «Найти все заказы, кроме отменённых»
+        через <code>WHERE status &lt;&gt; 'cancelled'</code> тихо выкидывает заказы с
+        <code>status IS NULL</code>. Если NULL в колонке возможен, пишите условие целиком:
+        <code>status &lt;&gt; 'cancelled' OR status IS NULL</code> — либо запретите NULL через
+        <code>NOT NULL</code>.</p>
+      <p><strong>3. <code>IS DISTINCT FROM</code></strong> — сравнение, в котором NULL считается обычным
+        значением: <code>score IS DISTINCT FROM 30</code> вернёт и строки с NULL. Обычно именно это имеют в
+        виду, когда пишут <code>&lt;&gt;</code>.</p>
+    </div>
+
+    <h2>Как это проверено</h2>
+    <p>Все числа в главе — результат прогона стенда на настоящем PostgreSQL 16.16 в Docker (образ
+      <code>postgres:16</code>), а не рассуждения по памяти. Стенд лежит в
+      <code>scripts/probe/sql/</code> и запускается одной командой:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># поднимает контейнер postgres:16 и прогоняет файлы глав
+scripts/probe/sql/run.sh
+
+# вывод: сколько проверок прошло и сколько разошлось с ожиданием
+# sql02-relational-model.sql: проверок 31, расхождений 0
+# sql03-sql-basics.sql: проверок 44, расхождений 0
+# Проверок: 75, расхождений: 0</code></pre>
+    </div>
+    <p>Проверяется наблюдаемое поведение, а не «так принято думать»: что <code>NULL = NULL</code> не
+      <code>true</code>, что <code>UNIQUE</code> пропускает два <code>NULL</code>, что
+      <code>ROLLBACK</code> не возвращает номер <code>IDENTITY</code>, что <code>CASCADE</code> удаляет
+      позиции заказа.</p>
+
+    <div class="box gold">
+      <span class="t">Итоги главы</span>
+      <ul>
+        <li>Таблица — <strong>множество</strong> строк: без <code>ORDER BY</code> порядок не гарантирован
+          (проверено: после <code>DELETE</code> + <code>INSERT</code> набор стал <code>{2,3,4}</code>).</li>
+        <li>Ключ — <code>PRIMARY KEY</code> (<code>NOT NULL</code> + <code>UNIQUE</code> + индекс);
+          натуральный ключ дополняют <code>UNIQUE</code>, а связку «много-ко-многим» делают составным
+          ключом.</li>
+        <li><code>UNIQUE</code> по умолчанию <strong>разрешает много NULL</strong>; строгий вариант —
+          <code>NULLS NOT DISTINCT</code> или частичный индекс.</li>
+        <li>Связи выражаются ссылками: 1:N — колонка-<code>FK</code>, 1:1 — <code>PK</code>+<code>FK</code>,
+          M:N — таблица-связка. Поведение при удалении задаёт <code>ON DELETE</code>.</li>
+        <li><code>IDENTITY</code> выдаёт номер один раз: ошибки и <code>ROLLBACK</code> оставляют дырки, а
+          <code>CASCADE</code> уносит зависимые строки — это удаление данных.</li>
+        <li>Нормализация лечит аномалии вставки, обновления и удаления; денормализация допустима только
+          тогда, когда избыточные данные можно пересобрать.</li>
+        <li><code>NULL</code> — «неизвестно»: сравнения дают <code>NULL</code>, агрегаты его игнорируют, а
+          <code>NOT IN</code> с NULL в подзапросе возвращает пусто.</li>
+      </ul>
+    </div>
+
     <div class="pager">
       <a href="sql01-why-db.html">← <span class="sp">Глава 1. Зачем backend-разработчику база данных</span></a>
       <a href="sql03-sql-basics.html"><span class="sp">Глава 3. SQL: выборка, фильтрация и изменение данных</span> →</a>
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>

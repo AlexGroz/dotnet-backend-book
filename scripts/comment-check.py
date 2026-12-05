@@ -2,8 +2,8 @@
 '''Проверка правила «каждая значащая строка кода — с комментарием».
 
 Правило книги: в блоках language-csharp / language-bash / language-shell /
-language-console каждая значащая строка объяснена комментарием (// или #) — в конце
-этой же строки или отдельной строкой непосредственно над ней.
+language-console / language-sql каждая значащая строка объяснена комментарием
+(//, # или --) — в конце этой же строки или отдельной строкой непосредственно над ней.
 Значащей не считается строка, в которой после отрезания комментария остаются только
 скобки, запятые и точка с запятой ({, }, });), а также пустые строки, строки из одного
 ключевого слова (else, try, finally, do) и строки внутри многострочных строк
@@ -21,7 +21,7 @@ import glob
 import re
 import sys
 
-BLOCK_RE = re.compile(r'<pre><code class="language-(csharp|bash|shell|console)">(.*?)</code></pre>', re.S)
+BLOCK_RE = re.compile(r'<pre><code class="language-(csharp|bash|shell|console|sql)">(.*?)</code></pre>', re.S)
 STRUCT_RE = re.compile(r'^[\s{}()\[\];,]*$')
 # Ключевые слова-«продолжения»: объяснение стоит у if/try выше, своей строке не нужно.
 KEYWORD_RE = re.compile(r'^\s*(else|try|finally|do)\s*$')
@@ -117,6 +117,11 @@ def analyse_block(body, lang):
                     has_comment = True
                     code_end = i
                     break
+            elif lang == 'sql':
+                if line.startswith('--', i):     # в SQL комментарий начинается с двух дефисов
+                    has_comment = True
+                    code_end = i
+                    break
             elif c == '#':
                 has_comment = True
                 code_end = i
@@ -161,7 +166,8 @@ def main():
     targets = sys.argv[1:]
     explicit = bool(targets)
     if not explicit:
-        targets = sorted(glob.glob('ch*.html') + glob.glob('cs*.html') + glob.glob('pt*.html'))
+        targets = sorted(glob.glob('ch*.html') + glob.glob('cs*.html') + glob.glob('pt*.html')
+                         + glob.glob('sql*.html'))
     total_blocks = total_bad = 0
     for path in targets:
         blocks, bad = check_file(path)

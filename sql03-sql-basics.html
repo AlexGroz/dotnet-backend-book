@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 3 · SQL: выборка, фильтрация и изменение данных</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/sql.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -16,17 +20,401 @@
   <div class="chapter">
     <div class="part">SQL · Часть I · Фундамент</div>
     <h1>Глава 3. SQL: выборка, фильтрация и изменение данных</h1>
-    <p class="sublead">SELECT, WHERE, ORDER BY, JOIN, INSERT, UPDATE, DELETE</p>
+    <p class="sublead">SELECT, WHERE, ORDER BY, JOIN, GROUP BY, INSERT, UPDATE, DELETE — и ловушки, на
+      которых эти операторы ведут себя не так, как ожидают.</p>
     <p><span class="tag lead">подводящая глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>Материал добавляется постепенно, в порядке следования книги.</p>
+
+    <p>SQL декларативен: вы описываете <em>что</em> нужно, а не <em>как</em> это получить. Но у запроса есть
+      строгий порядок выполнения, и почти все «непонятные» ошибки объясняются именно им.</p>
+
+    <h2>Порядок выполнения: не тот, в котором вы пишете</h2>
+    <p>Запрос читается сверху вниз, а выполняется в другом порядке:</p>
+    <table>
+      <thead><tr><th>Шаг</th><th>Что происходит</th></tr></thead>
+      <tbody>
+        <tr><td>1. <code>FROM</code> / <code>JOIN</code></td><td>Собирается исходный набор строк</td></tr>
+        <tr><td>2. <code>WHERE</code></td><td>Строки отбрасываются — <strong>до</strong> группировки</td></tr>
+        <tr><td>3. <code>GROUP BY</code></td><td>Строки схлопываются в группы</td></tr>
+        <tr><td>4. <code>HAVING</code></td><td>Отбрасываются группы</td></tr>
+        <tr><td>5. <code>SELECT</code></td><td>Считаются выражения и алиасы</td></tr>
+        <tr><td>6. <code>DISTINCT</code></td><td>Убираются повторы результата</td></tr>
+        <tr><td>7. <code>ORDER BY</code></td><td>Результат сортируется (алиасы из <code>SELECT</code>
+          здесь уже видны)</td></tr>
+        <tr><td>8. <code>LIMIT</code> / <code>OFFSET</code></td><td>Берётся нужный кусок</td></tr>
+      </tbody>
+    </table>
+    <div class="codewrap">
+      <pre><code class="language-sql">SELECT total * 2 AS doubled FROM orders WHERE doubled &gt; 100;   -- ERROR: алиаса в WHERE ещё нет
+SELECT total * 2 AS doubled FROM orders ORDER BY doubled DESC;   -- работает: SELECT выполнен раньше</code></pre>
     </div>
+    <p>Прогон подтверждает: первый запрос падает с <code>undefined_column</code>, второй возвращает
+      максимум <code>10000</code> (2 × 5000). Из этого же порядка следует, что <strong>агрегат нельзя
+      поставить в <code>WHERE</code></strong> (групп ещё нет) — только в <code>HAVING</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">SELECT count(*) FROM orders WHERE count(*) &gt; 1;   -- ERROR: grouping_error
+SELECT customer_id FROM orders GROUP BY customer_id HAVING count(*) &gt;= 2;   -- правильно</code></pre>
+    </div>
+
+    <p>Дальше в главе используются две таблицы — клиенты и заказы; ровно те же, что в стенде:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE customer (                            -- клиенты
+    id   int  PRIMARY KEY,                         -- ключ клиента
+    name text NOT NULL,                            -- имя
+    city text                                      -- город может быть неизвестен (NULL)
+);
+INSERT INTO customer VALUES                            -- три клиента
+    (1, 'Анна',  'Москва'),                        -- два клиента из Москвы — для self join
+    (2, 'Борис', 'Москва'),                        -- второй москвич
+    (3, 'Вера',  NULL);                            -- город неизвестен
+
+CREATE TABLE orders (                              -- заказы
+    id          int  PRIMARY KEY,                  -- ключ заказа
+    customer_id int  NOT NULL REFERENCES customer(id),   -- чей заказ
+    total       numeric(10,2) NOT NULL,            -- сумма
+    created_at  date NOT NULL,                     -- дата
+    status      text NOT NULL                      -- 'paid' или 'new'
+);
+INSERT INTO orders VALUES                              -- три заказа
+    (10, 1, 5000.00, '2024-01-10', 'paid'),        -- заказ Анны
+    (11, 1, 1500.00, '2024-02-11', 'paid'),        -- второй заказ Анны
+    (12, 2,  300.00, '2024-03-12', 'new');         -- заказ Бориса</code></pre>
+    </div>
+
+    <h2>WHERE: фильтрация строк</h2>
+    <p><code>WHERE</code> оставляет строки, для которых условие истинно. Кроме <code>=</code>,
+      <code>&lt;</code>, <code>&gt;</code>, есть несколько операторов, у которых сфера применения шире:</p>
+    <table>
+      <thead><tr><th>Оператор</th><th>Смысл</th><th>Ловушка</th></tr></thead>
+      <tbody>
+        <tr><td><code>BETWEEN a AND b</code></td><td>Границы включительно</td>
+          <td>Для <code>timestamptz</code> «до конца дня» лучше <code>&gt;= a AND &lt; b+1</code>:
+            <code>BETWEEN</code> включит <code>23:59:59.999999</code>, но не «весь следующий день»</td></tr>
+        <tr><td><code>IN (…)</code></td><td>Значение входит в список</td>
+          <td>Список с <code>NULL</code> ведёт себя как <code>= NULL</code>, а <code>NOT IN</code> с NULL
+            вообще не пропускает строки</td></tr>
+        <tr><td><code>LIKE</code> / <code>ILIKE</code></td><td>Поиск по шаблону: <code>%</code> — любые
+          символы, <code>_</code> — один</td><td><code>LIKE</code> чувствителен к регистру,
+          <code>ILIKE</code> — нет; индекс по <code>LIKE '%…'</code> не работает</td></tr>
+        <tr><td><code>IS NULL</code> / <code>IS NOT NULL</code></td><td>Проверка «неизвестно»</td>
+          <td><code>= NULL</code> никогда не вернёт строк — это не «пусто», а «неизвестно»</td></tr>
+        <tr><td><code>EXISTS</code></td><td>Подзапрос вернул хотя бы одну строку</td>
+          <td>Не сравнивает значения — поэтому корректно работает с NULL</td></tr>
+      </tbody>
+    </table>
+    <div class="codewrap">
+      <pre><code class="language-sql">SELECT count(*) FROM orders WHERE total BETWEEN 1000 AND 6000;   -- 2: 5000 и 1500
+SELECT count(*) FROM customer WHERE name        LIKE 'А%';        -- 1: 'Анна'
+SELECT count(*) FROM customer WHERE name       ILIKE 'а%';        -- 1: тоже 'Анна'
+
+SELECT id FROM orders WHERE status = 'paid' AND total &gt; 2000;     -- 10: оплачен и дороже 2000
+SELECT id FROM orders WHERE status IN ('paid', 'new');            -- 10, 11, 12 — все</code></pre>
+    </div>
+
+    <h2>ORDER BY: сортировка, NULL и стабильность</h2>
+    <p>В PostgreSQL <code>NULL</code> в сортировке считается «больше любого значения»: при
+      <code>ASC</code> он оказывается <strong>в конце</strong>, при <code>DESC</code> — <strong>в
+      начале</strong>. Управляется явно: <code>NULLS FIRST</code> / <code>NULLS LAST</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">SELECT city FROM customer ORDER BY city ASC  LIMIT 1 OFFSET 2;    -- NULL: третья строка
+SELECT city FROM customer ORDER BY city DESC LIMIT 1;             -- NULL: первая строка
+SELECT city FROM customer ORDER BY city DESC NULLS LAST LIMIT 1;  -- 'Москва': NULL ушёл в конец
+
+SELECT total FROM orders ORDER BY 1 DESC LIMIT 1;                 -- 5000: номер колонки в SELECT
+SELECT id FROM orders WHERE status = 'paid' ORDER BY total DESC LIMIT 1;   -- 10: LIMIT после WHERE</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Пагинация без уникального ключа</span>
+      <p><code>ORDER BY created_at DESC LIMIT 20 OFFSET 20</code> на колонке с одинаковыми значениями даёт
+        «плавающие» страницы: строки с равным <code>created_at</code> могут попасть на обе страницы или ни
+        на одну — порядок внутри равных значений не определён. Лечится добавлением уникального «тайбрейкера»:
+        <code>ORDER BY created_at DESC, id DESC</code>. Это же — причина, по которой
+        <code>ORDER BY</code> без <code>ORDER BY id</code> в тестах «мигает».</p>
+    </div>
+    <p>Большие <code>OFFSET</code> — отдельная проблема: серверу приходится прочитать и выбросить все
+      предыдущие строки. Для «ключевой» пагинации (cursor/keyset) вместо номера страницы передают последний
+      увиденный ключ: <code>WHERE (created_at, id) &lt; ($1, $2) ORDER BY created_at DESC, id DESC
+      LIMIT 20</code>.</p>
+
+    <h2>JOIN: соединения и главная ловушка</h2>
+    <table>
+      <thead><tr><th>Соединение</th><th>Что оставляет</th><th>Строк в стенде</th></tr></thead>
+      <tbody>
+        <tr><td><code>INNER JOIN</code></td><td>Только совпавшие пары</td><td>3 (два заказа Анны + один Бориса)</td></tr>
+        <tr><td><code>LEFT JOIN</code></td><td>Все строки левой таблицы; справа — <code>NULL</code>, если пары
+          нет</td><td>4 (три пары + Вера без заказов)</td></tr>
+        <tr><td><code>FULL JOIN</code></td><td>Все строки с обеих сторон</td><td>4 (совпадения и «одинокие»)</td></tr>
+        <tr><td><code>CROSS JOIN</code></td><td>Декартово произведение</td><td>9 (3 × 3)</td></tr>
+      </tbody>
+    </table>
+    <div class="codewrap">
+      <pre><code class="language-sql">SELECT count(*) FROM customer c JOIN orders o      ON o.customer_id = c.id;   -- 3: только совпадения
+SELECT count(*) FROM customer c LEFT JOIN orders o ON o.customer_id = c.id;   -- 4: Вера тоже попала
+SELECT count(*) FROM customer c FULL JOIN orders o ON o.customer_id = c.id;   -- 4
+SELECT count(*) FROM customer c1 CROSS JOIN customer c2;                      -- 9</code></pre>
+    </div>
+    <p>Разница между <code>count(*)</code> и <code>count(o.id)</code> на <code>LEFT JOIN</code> — ещё одна
+      классика: <code>count(*)</code> посчитает и «пустую» строку Веры, а <code>count(o.id)</code> — нет,
+      потому что <code>count(col)</code> игнорирует <code>NULL</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">SELECT count(*), count(o.id) FROM customer c LEFT JOIN orders o ON o.customer_id = c.id;   -- 4 и 3</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Условие в WHERE «превращает» LEFT JOIN в INNER</span>
+      <p>Самая частая ошибка при работе с <code>LEFT JOIN</code>: фильтр по правой таблице ставят в
+        <code>WHERE</code>. Тогда строки, где справа <code>NULL</code>, отбрасываются — и внешнее соединение
+        превращается во внутреннее:</p>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- клиенты с оплаченными заказами, но «пустые» строки уже выкинуты: 2 строки
+SELECT count(*) FROM customer c LEFT JOIN orders o ON o.customer_id = c.id
+ WHERE o.status = 'paid';                                  -- 2: Вера потеряна
+
+-- фильтр в ON: соединение остаётся внешним, просто справа NULL
+SELECT count(*) FROM customer c LEFT JOIN orders o ON o.customer_id = c.id AND o.status = 'paid';
+                                                           -- 4: строка Веры осталась</code></pre>
+    </div>
+    <p>Правило: <strong>условие на правую таблицу при <code>LEFT JOIN</code> — в <code>ON</code></strong>
+      (если нужно сохранить левые строки), а в <code>WHERE</code> — только если вы сознательно хотите
+      <code>INNER</code>.</p>
+    <p>Ещё две тонкости самосоединения: пара находится только при явном условии
+      <code>a.id &lt; b.id</code> (иначе каждая пара считается дважды и добавляются «пары с собой»), а
+      <code>NULL</code> не соединяется сам с собой — Вера с неизвестным городом ни в одну пару не попала.
+      В прогоне <code>a.city = b.city AND a.id &lt; b.id</code> даёт ровно одну пару: Анна-Борис.</p>
+
+    <h2>GROUP BY, HAVING и агрегаты</h2>
+    <p><code>GROUP BY</code> схлопывает строки в группы, агрегаты считают что-то по каждой группе,
+      <code>HAVING</code> отбрасывает ненужные группы. Порядок важен: <code>WHERE</code> фильтрует строки
+      <em>до</em> группировки, <code>HAVING</code> — группы <em>после</em>.</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- все пять агрегатов в одном запросе
+SELECT count(*), sum(total), min(total), max(total) FROM orders;   -- 3, 6800.00, 300.00, 5000.00
+
+-- WHERE — до группировки: считаем только оплаченные
+SELECT customer_id, count(*) FROM orders WHERE status = 'paid' GROUP BY customer_id;   -- Анна: 2
+
+-- HAVING — после: оставляем клиентов с двумя и более заказами
+SELECT customer_id, count(*) FROM orders GROUP BY customer_id HAVING count(*) &gt;= 2;   -- только Анна
+
+-- HAVING работает и без GROUP BY: одна итоговая строка или ни одной
+SELECT count(*) FROM orders HAVING count(*) &gt; 2;                  -- одна строка (3)</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- FILTER — «условный агрегат»: два счётчика за один проход
+SELECT count(*) FILTER (WHERE status = 'paid') AS paid,            -- 2
+       count(*) FILTER (WHERE status = 'new')  AS fresh            -- 1
+FROM orders;                                               -- по всем заказам
+
+-- string_agg склеивает значения группы в строку
+SELECT string_agg(id::text, ',' ORDER BY id) FROM orders WHERE status = 'paid';   -- '10,11'
+
+-- ROLLUP добавляет итоговую строку к группам
+SELECT status, sum(total) FROM orders GROUP BY ROLLUP (status);    -- 2 группы + итог = 3 строки
+SELECT sum(total) FROM orders GROUP BY ROLLUP (status) HAVING grouping(status) = 1;   -- 6800.00</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Что можно писать в SELECT при GROUP BY</span>
+      <p>Только два вида выражений: <strong>агрегаты</strong> и <strong>колонки, перечисленные в
+        <code>GROUP BY</code></strong>. Иначе сервер не знает, какое из значений группы выбрать. PostgreSQL
+        разрешает «функционально зависимые» колонки, если группируете по первичному ключу
+        (<code>GROUP BY customer.id, customer.name</code> — <code>name</code> выводится из <code>id</code>),
+        но в переносимом коде лучше этого не использовать.</p>
+    </div>
+
+    <h2>Подзапросы: четыре формы</h2>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- 1. Скалярный подзапрос: возвращает одно значение — можно использовать как число
+SELECT id, total, (SELECT max(total) FROM orders) AS max_total FROM orders;   -- max_total = 5000
+
+-- 2. Подзапрос в IN: список значений
+SELECT id FROM orders WHERE customer_id IN (SELECT id FROM customer WHERE city = 'Москва');   -- 10, 11, 12
+
+-- 3. EXISTS: проверка «есть ли хоть одна строка» — без сравнения значений
+SELECT id FROM customer c
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);   -- 3: Вера без заказов
+
+-- 4. Подзапрос в FROM (derived table) и CTE — одно и то же по смыслу
+SELECT sum(cnt) FROM (SELECT customer_id, count(*) AS cnt FROM orders GROUP BY customer_id) s;   -- 3
+WITH per_customer AS (SELECT customer_id, count(*) AS cnt FROM orders GROUP BY customer_id)   -- CTE вместо подзапроса
+SELECT sum(cnt) FROM per_customer;                                         -- 3</code></pre>
+    </div>
+    <div class="box tip">
+      <span class="t">EXISTS или IN — что выбрать</span>
+      <p>Для «есть ли связанные строки» берите <code>EXISTS</code>: он останавливается на первой найденной
+        строке и не ломается на <code>NULL</code>. <code>IN (SELECT …)</code> тоже нормально работает, но
+        <code>NOT IN</code> с <code>NULL</code> в подзапросе всегда возвращает пусто (см. главу 2), а
+        <code>NOT EXISTS</code> — нет.</p>
+    </div>
+
+    <h2>Изменение данных</h2>
+    <p><code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> умеют возвращать изменённые строки через
+      <code>RETURNING</code> — это избавляет от второго запроса «а какой id получился»:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE cart (                                        -- корзина: id выдаёт СУБД
+    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,   -- суррогатный ключ
+    customer_id int NOT NULL,                              -- чья корзина
+    total       numeric(10,2) NOT NULL,                    -- сумма
+    note        text                                       -- пометка
+);
+
+INSERT INTO cart (customer_id, total, note) VALUES (3, 100.00, 'первая')   -- Вере 100.00
+RETURNING id;                                              -- 1: id пришёл в ответе
+
+INSERT INTO cart (customer_id, total, note)                -- копируем оплаченные заказы
+SELECT customer_id, total, 'из заказов ' || id FROM orders WHERE status = 'paid';   -- 2 строки
+
+UPDATE cart SET total = round(total * 0.9, 2) WHERE customer_id = 1;   -- скидка 10%: 2 строки
+
+DELETE FROM cart WHERE customer_id = 3;                    -- убираем строку Веры: 1 строка</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Сколько строк изменилось — <code>GET DIAGNOSTICS</code>, а не <code>RETURNING</code></span>
+      <p>В PL/pgSQL число затронутых строк даёт <code>GET DIAGNOSTICS n = ROW_COUNT</code>. Агрегат в
+        <code>RETURNING</code> писать нельзя — сервер ответит <code>grouping_error</code>. Если очень нужно
+        получить id изменённых строк, <code>RETURNING</code> оборачивают в CTE и агрегируют уже снаружи:</p>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-sql">DO $$                                                      -- анонимный блок PL/pgSQL
+DECLARE updated int;                                       -- сюда придёт число строк
+BEGIN                                                      -- начало блока
+    UPDATE cart SET note = 'x' WHERE customer_id = 1;      -- изменяем строки
+    GET DIAGNOSTICS updated = ROW_COUNT;                   -- 2
+END $$;                                                    -- конец блока
+
+WITH upd AS (                                              -- CTE оборачивает UPDATE
+    UPDATE cart SET note = 'скидка' WHERE customer_id = 1
+    RETURNING id                                           -- по строке на каждую запись
+)
+SELECT count(*) FROM upd;                                  -- 2: агрегат снаружи, ошибки нет</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- UPDATE ... FROM: значение берём из другой таблицы
+UPDATE cart c                                              -- что обновляем
+SET note = cu.name                                         -- чем: именем клиента
+FROM customer cu                                           -- откуда
+WHERE cu.id = c.customer_id AND c.note = 'скидка';         -- какие строки
+
+-- DELETE ... RETURNING + CTE: сначала удалить, потом сложить в архив
+CREATE TABLE cart_archive (id bigint, total numeric(10,2));   -- архив удалённого
+WITH gone AS (                                             -- CTE с DELETE
+    DELETE FROM cart WHERE customer_id = 1                 -- удаляем строки Анны
+    RETURNING id, total                                    -- что именно удалили
+)
+INSERT INTO cart_archive (id, total) SELECT id, total FROM gone;   -- 2 строки в архиве</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">UPDATE без WHERE — это изменение всей таблицы</span>
+      <p><code>UPDATE orders SET status = 'paid'</code> без условия затрагивает <strong>все</strong> строки и
+        в PostgreSQL ещё и создаёт новую версию каждой (см. главу 6 про heap). В psql полезно держать
+        <code>\set ECHO all</code> и привычку писать <code>WHERE</code> первым делом, а перед массовым
+        изменением — прогонять тот же <code>WHERE</code> через <code>SELECT count(*)</code>.</p>
+    </div>
+
+    <h2>UPSERT: вставить или обновить</h2>
+    <p>«Вставь запись, а если такая уже есть — прибавь количество» — типовая задача. Решается одним оператором
+      <code>INSERT ... ON CONFLICT</code>; делать руками «сначала SELECT, потом INSERT/UPDATE» нельзя — между
+      двумя запросами вклинится другой клиент.</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE stock (                                       -- остатки на складе
+    sku text PRIMARY KEY,                                  -- артикул
+    qty int  NOT NULL CHECK (qty &gt;= 0)                     -- остаток
+);
+
+INSERT INTO stock (sku, qty) VALUES ('A-1', 5)             -- первая вставка артикула
+ON CONFLICT (sku) DO UPDATE SET qty = stock.qty + EXCLUDED.qty   -- при конфликте — прибавить
+RETURNING (xmax = 0) AS inserted, qty;                     -- true и 5
+
+INSERT INTO stock (sku, qty) VALUES ('A-1', 3)             -- тот же артикул
+ON CONFLICT (sku) DO UPDATE SET qty = stock.qty + EXCLUDED.qty   -- снова прибавляем
+RETURNING (xmax = 0) AS inserted, qty;                     -- false и 8
+
+INSERT INTO stock (sku, qty) VALUES ('A-1', 100) ON CONFLICT (sku) DO NOTHING;   -- 0 строк, qty = 8</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Приём с <code>xmax = 0</code> — приём, а не контракт</span>
+      <p>Отличить «вставили» от «обновили» можно по системной колонке <code>xmax</code>: у только что
+        вставленной строки она равна 0, у обновлённой — номер транзакции. Это проверено прогоном
+        (<code>true</code>, затем <code>false</code>), но <strong>не документировано как гарантия</strong>:
+        полагаться на это стоит в диагностике и логах, а не в бизнес-логике.</p>
+    </div>
+
+    <h2>Транзакции, откат и точки сохранения</h2>
+    <p>По умолчанию каждый запрос — своя транзакция (autocommit). Явная транзакция склеивает несколько
+      операторов в «всё или ничего»:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">BEGIN;                                                     -- начало транзакции
+INSERT INTO stock (sku, qty) VALUES ('B-2', 1);            -- изменение внутри транзакции
+ROLLBACK;                                                  -- отменяем всё: строки B-2 нет
+
+BEGIN;                                                     -- вторая транзакция
+INSERT INTO stock (sku, qty) VALUES ('C-3', 1);            -- это останется
+SAVEPOINT sp;                                              -- точка сохранения
+INSERT INTO stock (sku, qty) VALUES ('D-4', 1);            -- это откатим
+ROLLBACK TO SAVEPOINT sp;                                  -- откат до точки
+COMMIT;                                                    -- фиксируем только C-3</code></pre>
+    </div>
+    <p>Прогон: после первого <code>ROLLBACK</code> строк <code>B-2</code> — 0; после второго сценария в
+      таблице есть только <code>C-3</code>. <code>SAVEPOINT</code> нужен, когда внутри большой операции надо
+      «попробовать и отступить»: например, вставить необязательную связанную запись и не ронять всю
+      транзакцию, если она конфликтует.</p>
+
+    <h2>DISTINCT, DISTINCT ON и CASE</h2>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- DISTINCT убирает повторяющиеся строки результата
+SELECT DISTINCT status FROM orders;                        -- 2: paid, new
+
+-- DISTINCT ON — «первая строка каждой группы» по ORDER BY (специфика PostgreSQL)
+SELECT DISTINCT ON (customer_id) id, customer_id, total    -- один заказ на клиента
+FROM orders                                                 -- источник — заказы
+ORDER BY customer_id, total DESC;                          -- 10 (5000) и 12 (300)
+
+-- CASE — условное выражение; в ORDER BY задаёт собственный порядок
+SELECT id FROM orders
+ORDER BY CASE status WHEN 'new' THEN 0 ELSE 1 END, id;     -- 12 первым, затем 10, 11</code></pre>
+    </div>
+    <p><code>DISTINCT ON</code> — короткая замена оконным функциям для задачи «последняя запись на клиента»:
+      PostgreSQL берёт первую строку каждой группы в порядке <code>ORDER BY</code>, поэтому
+      <code>ORDER BY customer_id, total DESC</code> даёт самого дорогого заказчика. Оконные функции и
+      <code>row_number()</code> — в главе 24.</p>
+
+    <h2>Как это проверено</h2>
+    <div class="codewrap">
+      <pre><code class="language-bash"># поднимает контейнер postgres:16 и прогоняет оба файла глав
+scripts/probe/sql/run.sh
+
+# sql02-relational-model.sql: проверок 31, расхождений 0
+# sql03-sql-basics.sql: проверок 44, расхождений 0
+# Проверок: 75, расхождений: 0</code></pre>
+    </div>
+    <p>Каждое число в главе (3 / 4 / 9 строк в соединениях, <code>6800.00</code> в <code>ROLLUP</code>,
+      <code>xmax</code> = 0 и затем ≠ 0) — вывод прогона на PostgreSQL 16.16, а не воспроизведение по
+      памяти.</p>
+
+    <div class="box gold">
+      <span class="t">Итоги главы</span>
+      <ul>
+        <li>Порядок выполнения: <code>FROM → WHERE → GROUP BY → HAVING → SELECT → DISTINCT → ORDER BY →
+          LIMIT</code>. Поэтому алиас из <code>SELECT</code> не виден в <code>WHERE</code>, а агрегат в
+          <code>WHERE</code> недопустим вообще.</li>
+        <li><code>ORDER BY</code> при <code>ASC</code> ставит <code>NULL</code> в конец, при
+          <code>DESC</code> — в начало; пагинация требует уникального тайбрейкера.</li>
+        <li><code>LEFT JOIN</code> + условие по правой таблице в <code>WHERE</code> = <code>INNER JOIN</code>;
+          фильтр нужно ставить в <code>ON</code>.</li>
+        <li><code>WHERE</code> фильтрует строки до группировки, <code>HAVING</code> — группы после;
+          <code>FILTER</code> и <code>ROLLUP</code> дают несколько агрегатов за один проход.</li>
+        <li><code>RETURNING</code> возвращает изменённые строки; число строк даёт
+          <code>GET DIAGNOSTICS ROW_COUNT</code>, а агрегировать <code>RETURNING</code> можно только через
+          CTE.</li>
+        <li>UPSERT — это <code>ON CONFLICT</code>, а не «SELECT + UPDATE»: иначе гонка между запросами.</li>
+        <li>Транзакция откатывается целиком, <code>SAVEPOINT</code> — частично.</li>
+      </ul>
+    </div>
+
     <div class="pager">
       <a href="sql02-relational-model.html">← <span class="sp">Глава 2. Реляционная модель: таблицы, ключи, связи</span></a>
       <a href="sql04-query-params.html"><span class="sp">Глава 4. Параметры в SQL: <code>:имя</code>, <code>@имя</code> и <code>$1</code></span> →</a>
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>

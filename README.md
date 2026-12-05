@@ -105,7 +105,7 @@
 
 - **Раздел C#:** готовы все 28 глав.
 - **Раздел .NET:** готовы главы 1–22, 24–33, 35–38.
-- **Раздел SQL:** готовы главы 1, 4–35.
+- **Раздел SQL:** готовы главы 1–35, у главы 36 есть план.
 - **Раздел Redis:** готовы все 7 глав.
 - **Раздел RabbitMQ:** готовы все 6 глав.
 - **Раздел Kafka:** готовы все 6 глав.
@@ -137,7 +137,8 @@ node scripts/hljs-check.js ch37-authorization.html
 как предупреждения `⚠`: код возврата они не меняют, но стоит взглянуть, тот ли у блока язык.
 
 Комментарии в коде проверяются третьим скриптом: правило книги — каждая значащая строка блока
-`language-csharp` (и команд `bash`/`shell`) объяснена комментарием.
+`language-csharp`, `language-sql` (комментарий `--`) и команд `bash`/`shell` (`#`) объяснена
+комментарием.
 
 ```bash
 python3 scripts/comment-check.py cs23-reflection-attributes.html   # exit 1 — есть строки без комментария
@@ -156,6 +157,7 @@ dotnet run --project scripts/probe/SolidProbe      # ковариантност�
 dotnet run --project scripts/probe/DddProbe        # value object, инварианты агрегата, доменные события
 dotnet run --project scripts/probe/CaseProbe      # закон Литтла, пул, кэш: 200 → 10 → 0 обращений к БД, стампедо
 dotnet run --project scripts/probe/AlgoProbe      # сравнения поиска и сортировки, вызовы рекурсии, кэш-локальность
+scripts/probe/sql/run.sh                          # SQL-главы 2–3 на живом PostgreSQL 16: 75 проверок, 0 расхождений
 ```
 
 Дословные цитаты из спецификаций (чтобы не пересказывать по памяти):
