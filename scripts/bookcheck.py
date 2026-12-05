@@ -44,6 +44,14 @@ for f in pages:
         bad.append((f, 'CUT-marker'))
     m = re.search(r'<h1>(.*?)</h1>', s, re.S)
     h1s[f] = re.sub(r'<[^>]+>', '', m.group(1)).strip() if m else None
+    # <title> обязан нести тот же номер главы, что и <h1>: при перенумерации
+    # номер в title забывается первым, потому что на экране его не видно
+    tt = re.search(r'<title>(.*?)</title>', s, re.S)
+    hh = re.match(r'Глава\s*(\d+)\.', h1s[f] or '')
+    if tt and hh:
+        tn = re.search(r'Глава\s*(\d+)', tt.group(1))
+        if tn and tn.group(1) != hh.group(1):
+            bad.append((f, 'title-number', tn.group(1), hh.group(1)))
     for h in re.findall(r'href="([^"#?]+\.html)', s):
         if not os.path.exists(h):
             bad.append((f, 'broken-link', h))
