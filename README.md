@@ -154,6 +154,7 @@ dotnet run --project scripts/probe/KestrelProbe     # лимиты Kestrel, ко
 dotnet run --project scripts/probe/MemoryModelProbe # ++, Interlocked, lock и CAS-цикл на 8 потоках
 dotnet run --project scripts/probe/SolidProbe      # ковариантность массивов, IList против IReadOnlyList, Stream.CanRead
 dotnet run --project scripts/probe/DddProbe        # value object, инварианты агрегата, доменные события
+dotnet run --project scripts/probe/CaseProbe      # закон Литтла, пул, кэш: 200 → 10 → 0 обращений к БД, стампедо
 ```
 
 Дословные цитаты из спецификаций (чтобы не пересказывать по памяти):
