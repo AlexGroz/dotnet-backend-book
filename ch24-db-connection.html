@@ -13,18 +13,18 @@
 <div class="topbar"><div class="in">
   <a href="net.html">← Оглавление</a>
   <span class="booktitle">Backend на .NET</span>
-  <a href="ch24-ef-core.html">Далее →</a>
+  <a href="ch25-ef-core.html">Далее →</a>
 </div></div>
 <div class="container">
   <div class="chapter">
     <div class="part">.NET · Часть VI · Данные и интеграции</div>
-    <h1>Глава 23. Подключение к БД из .NET: ADO.NET и пул соединений</h1>
+    <h1>Глава 24. Подключение к БД из .NET: ADO.NET и пул соединений</h1>
     <p class="sublead">Соединение как ресурс: пул соединений и его связь с нагрузкой</p>
     <p><span class="tag lead">подводящая глава</span></p>
     <h2>Кто и как ходит в базу</h2>
     <p>Снизу вверх: <strong>ADO.NET</strong> — базовый слой .NET для работы с БД (в PostgreSQL это драйвер
       <code>Npgsql</code>): соединение, команда, чтение результата. Поверх него работают <strong>Dapper</strong>
-      (микро-ORM) и <strong>EF Core</strong> (полноценный ORM, глава 24). Внизу всегда одно и то же — сокет,
+      (микро-ORM) и <strong>EF Core</strong> (полноценный ORM, глава 25). Внизу всегда одно и то же — сокет,
       протокол и <em>соединение</em>.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// «Сырой» ADO.NET: минимум слоёв, полный контроль
@@ -143,7 +143,7 @@ db.Outbox.Add(OutboxMessage.For(order));                           // 4) соб�
 await db.SaveChangesAsync(ct);                                     // 5) один пакет INSERT
 await tx2.CommitAsync(ct);                                         // 6) сразу закрыли — миллисекунды
 
-// 7) событие отправит воркер из outbox (глава 32), уже без транзакции</code></pre>
+// 7) событие отправит воркер из outbox (глава 33), уже без транзакции</code></pre>
     </div>
     <p><strong>Разбираем по шагам, кто что держит.</strong> Ключевая мысль: соединение из пула занято не
       «пока идёт запрос к базе», а <strong>пока открыта транзакция</strong> — от <code>BeginTransaction</code>
@@ -177,7 +177,7 @@ await tx2.CommitAsync(ct);                                         // 6) сра�
     всё это миллисекунды, соединение почти сразу возвращается в пул;
   • событие для соседей пишется В ТУ ЖЕ ТРАНЗАКЦИЮ (таблица outbox),
     поэтому «заказ есть — событие есть»: либо оба, либо ни одного;
-  • отправляет событие отдельный воркер, уже без транзакции (глава 32).</code></pre>
+  • отправляет событие отдельный воркер, уже без транзакции (глава 33).</code></pre>
     </div>
     <p><strong>Почему outbox появился только во втором варианте.</strong> В первом событие вообще не
       сохранялось: отправить его «после коммита» из того же метода — значит получить окно, в котором заказ
@@ -259,7 +259,7 @@ SHOW max_prepared_transactions;   -- 0</code></pre>
       (по умолчанию 0 — выключен), а на Windows-хостах для координации ещё нужен MSDTC. Включать это
       ради бизнес-операции — плохая идея: координатор становится точкой отказа, а блокировки живут до
       конца распределённой транзакции. Правильное решение — <strong>не соединять два ресурса одной
-      транзакцией</strong>: outbox и саги (глава 32).</p>
+      транзакцией</strong>: outbox и саги (глава 33).</p>
     <h3>Ловушка 3: EF Core внутри ambient</h3>
     <p>EF Core видит ambient-транзакцию и <strong>присоединяется</strong> к ней: <code>SaveChangesAsync</code>
       откатывается вместе со scope (проверено: после отката строк нет). Два разных <code>DbContext</code>
@@ -303,7 +303,7 @@ TransactionManager.MaximumTimeout   = 00:10:00</code></pre>
         <tr><td>Два ресурса (две БД, БД + брокер)</td><td>Нет (2PC, MSDTC, <code>prepared transactions</code>)</td>
           <td>Нет</td></tr>
         <tr><td>Как соединить две системы надёжно</td>
-          <td colspan="2">Outbox + идемпотентный воркер (глава 32) или саги с компенсациями</td></tr>
+          <td colspan="2">Outbox + идемпотентный воркер (глава 33) или саги с компенсациями</td></tr>
       </tbody>
     </table>
     <div class="box note">
@@ -326,7 +326,7 @@ TransactionManager.MaximumTimeout   = 00:10:00</code></pre>
         отсутствие неявных приведений, которые мешают использовать индексы.</li>
       <li><strong>Не собирайте SQL строками</strong> из значений: страдает и план, и безопасность.</li>
       <li><strong>Не забывайте про <code>CancellationToken</code></strong> во всех вызовах: если клиент отключился,
-        работа должна прекратиться, а соединение — вернуться в пул (глава 12).</li>
+        работа должна прекратиться, а соединение — вернуться в пул (глава 13).</li>
     </ul>
 
     <h2>Dapper: между ADO.NET и EF Core</h2>
@@ -385,8 +385,8 @@ await conn.ExecuteAsync("UPDATE orders SET status = @status WHERE id = @id",
     </div>
 
     <div class="pager">
-      <a href="ch22-sql.html">← <span class="sp">Глава 22. Реляционные БД и SQL: индексы и план запроса</span></a>
-      <a href="ch24-ef-core.html"><span class="sp">Глава 24. ORM и EF Core эффективно</span> →</a>
+      <a href="ch23-sql.html">← <span class="sp">Глава 23. Реляционные БД и SQL: индексы и план запроса</span></a>
+      <a href="ch25-ef-core.html"><span class="sp">Глава 25. ORM и EF Core эффективно</span> →</a>
     </div>
   </div>
 </div>

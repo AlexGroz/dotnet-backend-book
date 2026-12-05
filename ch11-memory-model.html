@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 11 · Модель памяти: volatile, Interlocked и lock-free</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="net.html">← Оглавление</a>
+  <span class="booktitle">Backend на .NET</span>
+  <a href="ch12-io.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">.NET · Часть III. Конкурентность</div>
+    <h1>Глава 11. Модель памяти: volatile, Interlocked и lock-free</h1>
+    <p class="sublead">Что процессор и JIT вправе сделать с вашими записями — и какие инструменты .NET это останавливают</p>
+
+    <p>В главе 10 мы увидели гонку: два потока делают <code>counter++</code> и одно обновление теряется. Там же
+      был ответ «ставьте <code>lock</code>». Ответ верный, но неполный: <code>lock</code> — самый тяжёлый из
+      инструментов, а между ним и «ничего не делать» стоит целая лестница вариантов. Чтобы выбрать ступень,
+      нужно понимать, <strong>что именно</strong> может произойти с полем, к которому обращаются два потока.</p>
+    <p>Происходит ровно три разные вещи, и их постоянно путают:</p>
+    <table>
+      <thead><tr><th>Проблема</th><th>В чём суть</th><th>Пример</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Атомарность</strong></td>
+          <td>операция состоит из нескольких шагов, и между ними вклинивается другой поток</td>
+          <td><code>counter++</code> — это чтение, сложение и запись; два потока могут прочитать одно и то же</td></tr>
+        <tr><td><strong>Видимость</strong></td>
+          <td>запись одного потока долго не видна другому: значение лежит в регистре или в кэше ядра</td>
+          <td>цикл <code>while (!flag)</code> не замечает, что флаг давно поставили</td></tr>
+        <tr><td><strong>Порядок</strong></td>
+          <td>компилятор, рантайм и процессор меняют местами независимые чтения и записи</td>
+          <td>«сначала заполнил объект, потом опубликовал ссылку» — а наблюдатель увидел наоборот</td></tr>
+      </tbody>
+    </table>
+    <p>Дальше — по одному инструменту на каждую проблему: <code>Interlocked</code> даёт атомарность,
+      <code>volatile</code> — видимость и порядок (но не атомарность), <code>lock</code> — всё сразу, ценой
+      ожидания. Все числа в главе получены запуском стенда <code>scripts/probe/MemoryModelProbe</code> на
+      .NET 8 (x64, 16 ядер): 8 потоков по 200 000 инкрементов, ожидаемый итог — 1 600 000.</p>
+
+    <h2>Атомарность: почему <code>counter++</code> теряет обновления</h2>
+    <p>Стенд считает одно и то же тремя способами. Первый — обычное поле без всякой синхронизации:</p>
+    <div class="codewrap">
+      <p class="cap">Один запуск стенда: потери на обычном <code>++</code></p>
+      <pre><code class="language-text">info  | счётчик без синхронизации | 686912 из 1600000 (потеряно 913088)</code></pre>
+    </div>
+    <p>Потеряно больше половины. Причина не в «медленной памяти», а в том, что <code>counter++</code> — это
+      <strong>три операции</strong>: прочитать значение в регистр, прибавить единицу, записать обратно. Два
+      потока читают одно и то же число, оба прибавляют по единице, оба записывают одно и то же — одно
+      обновление пропало. Число потерянных обновлений от запуска к запуску разное: оно зависит от того, как
+      потоки попали на ядра.</p>
+    <p>Лекарство — сделать «прочитать-изменить-записать» <strong>одной неделимой операцией</strong>. Для этого в
+      .NET есть класс <code>Interlocked</code>, и его описание в документации начинается с одной фразы:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">Provides atomic operations for variables that are shared by multiple threads.</code></pre>
+    </div>
+    <p>Конкретно про инкремент там же сказано дословно: «Increments a specified variable and stores the result, as
+      an atomic operation». Проверяем на том же стенде тем же числом потоков и итераций:</p>
+    <div class="codewrap">
+      <p class="cap">Те же 8 потоков, но счётчик через <code>Interlocked</code> и под <code>lock</code></p>
+      <pre><code class="language-text">ok     | Interlocked.Increment не теряет обновления | 1600000 из 1600000
+ok     | lock не теряет обновления | 1600000 из 1600000</code></pre>
+    </div>
+    <p>Обе строки точны до единицы. Разница между ними — в цене, и она не в этом счётчике, а в том, что
+      <code>lock</code> заставляет потоки <em>ждать</em> друг друга, а <code>Interlocked</code> — нет.</p>
+
+    <h2><code>Interlocked</code>: атомарно и без блокировки</h2>
+    <p>Класс маленький: статические методы, которым поле передают по ссылке. Основное:</p>
+    <table>
+      <thead><tr><th>Метод</th><th>Что делает</th><th>Когда брать</th></tr></thead>
+      <tbody>
+        <tr><td><code>Increment</code>, <code>Decrement</code>, <code>Add</code></td>
+          <td>атомарно меняет число и возвращает результат</td>
+          <td>счётчики: запросы, ошибки, длина очереди</td></tr>
+        <tr><td><code>Exchange</code></td>
+          <td>записывает значение и <em>возвращает прежнее</em> — так в документации и сказано:
+            «Sets a variable of the specified type T to a specified value and returns the original value,
+            as an atomic operation.»</td>
+          <td>одноразовый захват, публикация готового объекта</td></tr>
+        <tr><td><code>CompareExchange</code></td>
+          <td>записывает, только если в поле всё ещё лежит ожидаемое значение</td>
+          <td>CAS-цикл: «обнови, если никто не успел»</td></tr>
+        <tr><td><code>Read</code></td>
+          <td>атомарное чтение — «loaded as an atomic operation»</td>
+          <td>чтение <code>long</code> без блокировки на 32-битных платформах</td></tr>
+      </tbody>
+    </table>
+    <p>Первый пример — именно то, чего не умеет <code>Interlocked.Increment</code>: «оставить максимум».
+      Операции «сравнить и записать» в классе нет, но из <code>CompareExchange</code> она собирается циклом:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">private int _max;                                           // поле, в которое потоки «проталкивают» значения
+
+public void Offer(int value)                                // предложить значение: останется максимум
+{
+    var seen = Volatile.Read(ref _max);                     // что лежит в поле прямо сейчас
+    while (value &gt; seen)                                    // пока наше значение больше текущего
+    {
+        var previous = Interlocked.CompareExchange(ref _max, value, seen);   // заменить, если там всё ещё seen
+        if (previous == seen) break;                        // получилось: поле было ровно seen
+        seen = previous;                                    // не получилось: кто-то опередил, пробуем снова
+    }
+}</code></pre>
+    </div>
+    <p>Стенд запускает этот цикл из восьми потоков, и каждый предлагает все значения от 0 до 49 999. Если бы
+      CAS-цикл что-то терял, максимум вышел бы меньше:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | CAS-цикл находит максимум без блокировки | 49999, ожидалось 49999</code></pre>
+    </div>
+    <p>Второй приём — одноразовый захват через <code>Exchange</code>. Он возвращает прежнее значение, поэтому
+      «увидел 0» означает «захватил»:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">private int _flag;                                          // 0 — свободно, 1 — занято
+
+public bool TryCapture()                                    // захват без блокировки и без ожидания
+{
+    return Interlocked.Exchange(ref _flag, 1) == 0;         // 0 в ответе значит «было свободно, теперь наше»
+}</code></pre>
+    </div>
+    <p>Проверка: восемь потоков вызывают <code>TryCapture</code> одновременно, и успешным он оказывается ровно
+      у одного — <code>ok | Interlocked.Exchange пропускает ровно один поток | захватов: 1</code>.</p>
+    <div class="box note">
+      <span class="t">Почему это не «магия»: одна инструкция процессора</span>
+      <p>Каждый метод <code>Interlocked</code> опирается на атомарную инструкцию процессора (для сложения это
+        <code>lock xadd</code> на x86): она читает, меняет и записывает так, что никто не может вклиниться
+        между шагами. Ожидания потока при этом нет — поэтому на горячем пути <code>Interlocked</code> дешевле
+        <code>lock</code>. Но у него есть цена другого рода: под нагрузкой CAS-цикл может крутиться по кругу,
+        пока конкуренты успевают первыми.</p>
+    </div>
+
+    <h2>Видимость и переупорядочивание</h2>
+    <p>Вторая и третья проблемы видны там, где поток не меняет значение, а <em>ждёт</em> его. Документация по
+      <code>volatile</code> начинает с того, что «оптимизировать» может кто угодно — и компилятор, и рантайм, и
+      сам процессор:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">For performance reasons, the compiler, the runtime system, and even hardware might
+rearrange reads and writes to memory locations. Declaring a field as `volatile`
+excludes it from certain kinds of optimizations. There's no guarantee of a single total
+ordering of volatile writes as seen from all threads of execution.</code></pre>
+    </div>
+    <p>Отсюда два следствия, каждое из которых ломает «очевидный» код:</p>
+    <ul>
+      <li><strong>видимость.</strong> Запись одного потока может долго не доезжать до другого: значение живёт в
+        регистре или в кэше ядра. Читающий поток крутит цикл и не видит, что флаг давно поставлен;</li>
+      <li><strong>порядок.</strong> «Сначала заполнил объект, потом опубликовал ссылку» — а наблюдатель увидел
+        ссылку раньше, чем поля. Причина: независимые записи разрешено менять местами.</li>
+    </ul>
+    <p>И тут же — предупреждение, которое снимает главную иллюзию. Даже <code>volatile</code> не обещает, что
+      вы увидите <em>самое свежее</em> значение:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">On a multiprocessor system, a volatile read operation doesn't guarantee to obtain the latest
+value written to that memory location by any processor. Similarly, a volatile write
+operation doesn't guarantee that the value written is immediately visible to other processors.</code></pre>
+    </div>
+    <p>Именно поэтому поведение без <code>volatile</code> нельзя «поймать» один раз и запомнить — документация
+      говорит об этом прямо: «The behavior without the <code>volatile</code> modifier is non-deterministic.
+      Depending on runtime conditions, hardware architecture, and compiler or runtime optimizations, different
+      runs or environments might produce varying outcomes». Стенд главы это подтверждает: цикл по обычному полю
+      он печатает как наблюдение, а не как проверку:</p>
+    <div class="codewrap">
+      <p class="cap">Один запуск: что показал цикл ожидания</p>
+      <pre><code class="language-text">info  | цикл по обычному полю | флаг увиден за 51 мс
+ok    | цикл по volatile-полю завершается | флаг увиден за 50 мс</code></pre>
+    </div>
+    <p>На этой машине обычное поле сработало так же, как <code>volatile</code>. Это <strong>не</strong> значит,
+      что <code>volatile</code> не нужен: значит лишь, что «у меня работает» — не доказательство. Ровно поэтому
+      такие наблюдения в стенде помечены <code>info</code>, а не <code>ok</code>.</p>
+
+    <h2><code>volatile</code>: что он делает и чего не делает</h2>
+    <p>Одна строка <code>volatile bool _stop;</code> говорит компилятору и рантайму: «это поле читают и пишут
+      другие потоки — не кэшируй его в регистре и не переставляй обращения с ним». Почему это не мелочь —
+      дословно из документации:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">Without the `volatile` modifier, the runtime is allowed to optimize the loop by hoisting
+the read of `_shouldStop` outside the `while` loop. If hoisted, the loop never re-checks the
+field value in memory, causing the worker thread to loop indefinitely even after the main
+thread sets `_shouldStop` to `true`.</code></pre>
+    </div>
+    <p>На практике это выглядит так — обратите внимание, что в цикле нет ни одной «сложной» операции:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">private volatile bool _stop;                                // поле читают и пишут разные потоки
+
+public void Run()                                           // рабочий цикл фонового потока
+{
+    while (!_stop)                                          // каждая итерация обязана перечитать поле
+    {
+        DoWork();                                           // полезная работа: одна порция
+    }
+}</code></pre>
+    </div>
+    <p>А теперь ограничения — они важнее самой строки <code>volatile</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">The `volatile` keyword doesn't provide atomicity for operations other than assignment.
+It doesn't prevent race conditions, and it doesn't provide ordering guarantees for other
+memory operations. These limitations make it unsuitable for most concurrency scenarios.</code></pre>
+    </div>
+    <table>
+      <thead><tr><th><code>volatile</code> гарантирует</th><th><code>volatile</code> не гарантирует</th></tr></thead>
+      <tbody>
+        <tr><td>чтение поля на каждой итерации — без «поднятия» в регистр</td>
+          <td>атомарность <code>++</code>, «сравнить и записать» и любой составной операции</td></tr>
+        <tr><td>что обращения к этому полю не переставят сквозь друг друга</td>
+          <td>порядок <em>других</em> полей и объектов относительно этого</td></tr>
+        <tr><td>что вы увидите <em>какое-то</em> целое значение, а не «половину» ссылки</td>
+          <td>что это значение будет самым свежим на многопроцессорной машине</td></tr>
+      </tbody>
+    </table>
+    <p>Технические ограничения тоже записаны в документации: <code>volatile</code> ставится только на поля класса
+      или структуры (не на локальные переменные) и не ставится на <code>long</code> и <code>double</code> —
+      «reads and writes to fields of those types can't be guaranteed to be atomic». Для них есть
+      <code>Interlocked</code> и <code>lock</code>.</p>
+    <div class="box warn">
+      <span class="t">Документация сама не советует <code>volatile</code> «по умолчанию»</span>
+      <p>Дословно: «The <code>volatile</code> keyword is often misunderstood and misused in multithreaded
+        programming. In most scenarios, use safer and more reliable alternatives instead of
+        <code>volatile</code>». Практический вывод для сервиса: флаг остановки — это
+        <code>CancellationToken</code> (глава 13), счётчик — <code>Interlocked</code>, а составное состояние —
+        <code>lock</code> или канал из главы 27.</p>
+    </div>
+
+    <h2><code>lock</code>: когда одной переменной мало</h2>
+    <p>До сих пор состояние было одним числом, и хватало атомарной операции. Но инвариант часто связывает
+      <strong>несколько</strong> полей: «сумма и количество меняются вместе», «два счётчика всегда согласованы».
+      Атомарно обновить два поля нельзя — здесь нужен замок.</p>
+    <p>Что именно обещает <code>lock</code>, сказано в документации: «The <code>lock</code> statement acquires the
+      mutual-exclusion lock for a given object, executes a statement block, and then releases the lock… The
+      <code>lock</code> statement ensures that at most only one thread executes its body at any moment in time».
+      Кто не успел — ждёт: «Any other thread is blocked from acquiring the lock and waits until the lock is
+      released». А в списке альтернатив <code>volatile</code> уточняется, что <code>lock</code> даёт «mutual
+      exclusion and memory barriers» — то есть закрывает сразу все три проблемы.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">private readonly object _gate = new();                      // отдельный объект-замок: только для этого состояния
+private long _sum;                                          // первая половина инварианта
+private int _count;                                         // вторая половина инварианта
+
+public void Add(long value)                                 // обновляем оба поля как одно целое
+{
+    lock (_gate)                                            // внутри тела одновременно только один поток
+    {
+        _sum += value;                                      // сначала сумма
+        _count++;                                           // потом количество: наружу видны обе записи
+    }
+}
+
+public (long Sum, int Count) Snapshot()                      // чтение тоже под замком
+{
+    lock (_gate)                                            // тот же объект-замок, что и при записи
+    {
+        return (_sum, _count);                               // согласованная пара: «половину» не отдадим
+    }
+}</code></pre>
+    </div>
+    <p>Два требования из документации, которые нарушают чаще всего. Первое — тело короткое: «Hold a lock for as
+      short time as possible to reduce lock contention». Второе — замок отдельный: «avoid using the following
+      instances as lock objects: <code>this</code>, as callers might also lock <code>this</code>;
+      <code>Type</code> instances …; string instances, including string literals, as they might be interned».
+      Захватить <code>this</code> или строку-литерал может любой чужой код — и ваш замок перестанет быть вашим.</p>
+    <div class="box note">
+      <span class="t">Когда <code>lock</code> дорогой</span>
+      <p>Пока замок свободен, ожидания нет. Дорогим он становится, когда поток замок <em>не получил</em>:
+        его останавливают, уводят из планировщика и потом будят — это то самое переключение контекста из главы 8.
+        Отсюда правило: счётчики — на <code>Interlocked</code>, <code>lock</code> — вокруг действительно
+        составного состояния и на минимальное время.</p>
+    </div>
+
+    <h2>lock-free: что это даёт и чем платят</h2>
+    <p>CAS-цикл из раздела про <code>Interlocked</code> — это и есть <strong>lock-free</strong>: потоки не ждут
+      друг друга, каждый пытается записать своё и при неудаче повторяет попытку. На стенде такой цикл корректно
+      находит максимум из 400 000 попыток (8 потоков по 50 000 значений) — без потерь и без замка.</p>
+    <p>Плата за это — три вещи, о которых на интервью спрашивают чаще, чем про сам приём:</p>
+    <ul>
+      <li><strong>повторы.</strong> Чем больше конкурентов, тем чаще попытка не удаётся: под нагрузкой CAS-цикл
+        может крутиться, пока соседние потоки успевают первыми. Ожидания потока нет, но работа может пропасть
+        зря;</li>
+      <li><strong>ABA.</strong> Классическая ловушка: поток A прочитал значение <code>X</code> и собрался его
+        заменить, поток B успел сделать <code>X → Y → X</code>. Для <code>CompareExchange</code> ничего не
+        изменилось (там снова <code>X</code>), и обмен проходит — хотя состояние объекта уже другое. На числах
+        это безобидно, на структурах (стек, список) — источник тонких ошибок;</li>
+      <li><strong>сложность.</strong> Проверить глазами код, который «работает на восьми ядрах», гораздо труднее,
+        чем код с <code>lock</code>. Ошибка проявляется раз в миллион запусков — то есть в проде.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Правило для сервиса: lock-free — не цель</span>
+      <p>Сначала попробуйте <strong>не делить состояние</strong> между потоками: передать работу через
+        <code>Channel&lt;T&gt;</code> (глава 27) или свести состояние к одному счётчику. Если не выходит —
+        <code>Interlocked</code>. Если и этого мало — <code>lock</code> с коротким телом. Собственный lock-free
+        алгоритм стоит писать, только когда измерение показало, что замок — узкое место: это единственный случай,
+        когда сложность окупается.</p>
+    </div>
+
+    <h2>Что выбрать: короткая таблица</h2>
+    <table>
+      <thead><tr><th>Задача</th><th>Инструмент</th><th>Почему он</th></tr></thead>
+      <tbody>
+        <tr><td>счётчик запросов, ошибок, длина очереди</td><td><code>Interlocked</code></td>
+          <td>атомарно и без ожидания потока</td></tr>
+        <tr><td>флаг «фоновый поток должен остановиться»</td><td><code>CancellationToken</code> (глава 13)</td>
+          <td>документация прямо советует его вместо <code>volatile</code>-флага</td></tr>
+        <tr><td>максимум, «обнови, если не изменилось»</td><td>CAS-цикл на <code>CompareExchange</code></td>
+          <td>готовой операции в классе нет, но она собирается в три строки</td></tr>
+        <tr><td>два и больше связанных поля</td><td><code>lock</code></td>
+          <td>инвариант обновляется целиком, память синхронизируется барьером</td></tr>
+        <tr><td>передача работы между потоками</td><td><code>Channel&lt;T&gt;</code> (глава 27)</td>
+          <td>очередь с ограничением и backpressure вместо общей переменной</td></tr>
+        <tr><td>словарь: читают много, пишут редко</td><td><code>ConcurrentDictionary</code> (книга «C#: язык и
+          типы», глава 12)</td><td>синхронизацию держит сам, снаружи — ни <code>lock</code>, ни <code>volatile</code></td></tr>
+      </tbody>
+    </table>
+
+    <h2>Три вопроса, которые задают</h2>
+    <p>Эту главу на собеседовании проверяют тремя короткими вопросами — и все три про одно и то же: понимаете
+      ли вы разницу между «атомарно», «видно» и «в правильном порядке».</p>
+    <ul>
+      <li><strong>«Чем <code>volatile</code> отличается от <code>Interlocked</code>?»</strong> — <code>volatile</code>
+        отвечает за видимость и порядок одного поля, но атомарности не даёт: <code>++</code> под ним всё так же
+        теряет обновления. <code>Interlocked</code> делает атомарной саму операцию, но про составное состояние
+        (два поля, инвариант) ничего не знает;</li>
+      <li><strong>«Почему <code>counter++</code> теряет обновления?»</strong> — это три шага (прочитать,
+        прибавить, записать), и между ними вклинивается другой поток. В стенде из 1 600 000 ожидаемых
+        инкрементов дошло 686 912;</li>
+      <li><strong>«Когда <code>lock</code>, а когда CAS?»</strong> — если состояние сводится к одному числу и
+        нужная операция есть в <code>Interlocked</code>, замок не нужен; если инвариант связывает несколько
+        полей — нужен <code>lock</code>. И до обоих вариантов стоит спросить себя, нельзя ли вообще не делить
+        состояние (глава 27).</li>
+    </ul>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>С полем, которое видят два потока, возможны три разные беды: <strong>атомарность</strong>
+          (потерянные обновления), <strong>видимость</strong> (поток не видит чужую запись) и
+          <strong>порядок</strong> (перестановка чтений и записей).</li>
+        <li><code>counter++</code> не атомарен: 8 потоков по 200 000 инкрементов дали 686 912 вместо 1 600 000.
+          <code>Interlocked.Increment</code> и <code>lock</code> дали ровно 1 600 000 — разница только в цене.</li>
+        <li><code>volatile</code> — про видимость и порядок, не про атомарность: «doesn't provide atomicity for
+          operations other than assignment». Не ставится на <code>long</code> и <code>double</code>, и
+          документация советует вместо него <code>Interlocked</code>, <code>lock</code> и
+          <code>CancellationToken</code>.</li>
+        <li><code>lock</code> закрывает все три проблемы сразу, но платит ожиданием потока. Замок — отдельный
+          объект (не <code>this</code>, не <code>Type</code>, не строка), тело — как можно короче.</li>
+        <li>CAS-цикл на <code>CompareExchange</code> — это lock-free: без ожидания, но с повторами и ловушкой ABA.
+          В сервисе сначала «не делить состояние», потом <code>Interlocked</code>, и только потом свой lock-free.</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="ch10-synchronization.html">← <span class="sp">Глава 10. Общие данные и синхронизация</span></a>
+      <a href="ch12-io.html"><span class="sp">Глава 12. Ввод-вывод: блокирующее и неблокирующее ожидание</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>

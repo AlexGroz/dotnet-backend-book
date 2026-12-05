@@ -13,12 +13,12 @@
 <div class="topbar"><div class="in">
   <a href="net.html">← Оглавление</a>
   <span class="booktitle">Backend на .NET</span>
-  <a href="ch19-middleware.html">Далее →</a>
+  <a href="ch20-middleware.html">Далее →</a>
 </div></div>
 <div class="container">
   <div class="chapter">
     <div class="part">.NET · Часть V · Путь запроса</div>
-    <h1>Глава 18. HTTP и веб-сервер: сокеты и Kestrel</h1>
+    <h1>Глава 19. HTTP и веб-сервер: сокеты и Kestrel</h1>
     <p class="sublead">Как запрос попадает в приложение и что делает веб-сервер</p>
     <p><span class="tag lead">подводящая глава</span></p>
     <p>До этой главы мы смотрели внутрь процесса: потоки, память, асинхронность. Теперь — с другого конца.
@@ -39,7 +39,7 @@
         HttpContext (метод, путь, заголовки, тело, ответ)
              │
              ▼
-        конвейер middleware (глава 19) → ваш обработчик
+        конвейер middleware (глава 20) → ваш обработчик
    ▲
    └── ответ: статус + заголовки + тело — тем же соединением</code></pre>
     </div>
@@ -102,7 +102,7 @@ connection.</code></pre>
     </div>
     <p>Отсюда следствие для ёмкости: <em>соединение</em> и <em>поток</em> — не одно и то же. Простаивающее
       соединение висит открытым, но поток при этом свободен — поэтому сервер держит тысячи соединений на
-      десятке потоков (главы 9 и 11). Сколько именно соединение живёт без запросов, задаёт
+      десятке потоков (главы 9 и 12). Сколько именно соединение живёт без запросов, задаёт
       <code>KeepAliveTimeout</code>: по умолчанию <strong>130 секунд</strong> (проверено рефлексией по
       <code>KestrelServerLimits</code>); в стенде таймаут снижен до 2 секунд, и после простоя чтение вернуло
       0 байт — сервер соединение закрыл.</p>
@@ -159,7 +159,7 @@ the entire message.</code></pre>
     <h2>Где это настраивается</h2>
     <p>Всё перечисленное меняется через <code>ConfigureKestrel</code> — им настраивают тот же объект, что
       создаёт <code>WebApplication.CreateBuilder</code>. Адрес и порт в разработке обычно приходят из
-      <code>launchSettings.json</code> (глава 16), а лимиты и протоколы задают в коде:</p>
+      <code>launchSettings.json</code> (глава 17), а лимиты и протоколы задают в коде:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">using Microsoft.AspNetCore.Server.Kestrel.Core;                  // HttpProtocols: Http1 / Http2 / Http3
 
@@ -190,14 +190,14 @@ app.Run();                                                        // старт:
       <li>разбирать строку запроса и заголовки — с теми же лимитами и ответами 400 / 414 / 431;</li>
       <li>определять конец тела: <code>Content-Length</code>, <code>chunked</code> или закрытие соединения;</li>
       <li>держать <code>keep-alive</code> и таймауты простоя, иначе соединения копятся и кончаются дескрипторы;</li>
-      <li>читать и писать асинхронно, а не по потоку на соединение (главы 11 и 12);</li>
+      <li>читать и писать асинхронно, а не по потоку на соединение (главы 12 и 13);</li>
       <li>переиспользовать буферы, иначе каждый запрос — новая аллокация (глава 7).</li>
     </ul>
     <p>Про асинхронность есть доказательство прямо в настройках: <code>AllowSynchronousIO</code> по умолчанию
       <code>false</code> (проверено), и синхронная запись в тело ответа падает с
       <code>InvalidOperationException: Synchronous operations are disallowed. Call WriteAsync or set
       AllowSynchronousIO to true instead.</code> То есть Kestrel даже не даёт случайно заблокировать поток —
-      ровно тот принцип, что в главе 11.</p>
+      ровно тот принцип, что в главе 12.</p>
 
     <h2>HTTP/2 и HTTP/3: зачем понадобились ещё протоколы</h2>
     <p>В HTTP/1.1 у одного TCP-соединения нет настоящей параллельности: конвейеризация запросов есть, но
@@ -267,14 +267,14 @@ Application started. Press Ctrl+C to shut down.</code></pre>
         <li>Без TLS «Http1AndHttp2» — это HTTP/1.1: HTTP/2 по cleartext включается только явным
           <code>HttpProtocols.Http2</code>; HTTP/3 требует HTTPS.</li>
         <li>Соединение не равно потоку: тысячи простаивающих соединений обслуживает десяток потоков — поэтому
-          обработчик должен быть асинхронным (главы 11 и 12), а <code>AllowSynchronousIO</code> по умолчанию
+          обработчик должен быть асинхронным (главы 12 и 13), а <code>AllowSynchronousIO</code> по умолчанию
           выключен.</li>
       </ul>
     </div>
 
     <div class="pager">
-      <a href="ch17-config.html">← <span class="sp">Глава 17. Конфигурация и опции</span></a>
-      <a href="ch19-middleware.html"><span class="sp">Глава 19. Конвейер: middleware и маршрутизация</span> →</a>
+      <a href="ch18-config.html">← <span class="sp">Глава 18. Конфигурация и опции</span></a>
+      <a href="ch20-middleware.html"><span class="sp">Глава 20. Конвейер: middleware и маршрутизация</span> →</a>
     </div>
   </div>
 </div>

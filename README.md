@@ -102,8 +102,8 @@
 
 ## Статус
 
-- **Раздел C#:** готовы все 26 глав.
-- **Раздел .NET:** готовы главы 1–21, 23–32, 34–37.
+- **Раздел C#:** готовы все 27 глав.
+- **Раздел .NET:** готовы главы 1–22, 24–33, 35–38.
 - **Раздел SQL:** готовы главы 1, 4–35.
 - **Раздел Redis:** готовы все 7 глав.
 - **Раздел RabbitMQ:** готовы все 6 глав.
@@ -129,7 +129,7 @@ python3 scripts/bookcheck.py
 
 ```bash
 node scripts/hljs-check.js                  # все главы: только замечания + итог
-node scripts/hljs-check.js ch36-authorization.html
+node scripts/hljs-check.js ch37-authorization.html
 ```
 
 Блоки без раскраски (hljs не нашёл ни одного токена — например, `$ docker images orders-api`) печатаются
@@ -149,7 +149,8 @@ python3 scripts/comment-check.py                                   # рейти�
 ```bash
 dotnet run --project scripts/probe/JwtProbe       # alg / typ / kid, ValidTypes, RequireSignedTokens
 dotnet run --project scripts/probe/AuthzProbe     # требования-маркеры, обработчики, context.Resource
-dotnet run --project scripts/probe/KestrelProbe   # лимиты Kestrel, коды 400/408/413/414/431, h2c/HTTP-3
+dotnet run --project scripts/probe/KestrelProbe     # лимиты Kestrel, коды 400/408/413/414/431, h2c/HTTP-3
+dotnet run --project scripts/probe/MemoryModelProbe # ++, Interlocked, lock и CAS-цикл на 8 потоках
 ```
 
 Дословные цитаты из спецификаций (чтобы не пересказывать по памяти):
