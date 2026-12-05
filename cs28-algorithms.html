@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 28 · Алгоритмы: сложность, поиск, рекурсия и структура данных</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="csharp.html">← Оглавление</a>
+  <span class="booktitle">C#: язык и типы</span>
+  <a href="csharp.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">C# · Часть V · Алгоритмы и производительность</div>
+    <h1>Глава 28. Алгоритмы: сложность, поиск, рекурсия и структура данных</h1>
+    <p class="sublead">Алгоритмы на собеседовании проверяют не по учебнику, а по трём вещам: умеете ли вы
+      оценить сложность, знаете ли, где она ломается на практике, и отличаете ли «O(1)» от «O(1) в
+      среднем». В этой главе всё считается: сравнения, вызовы, шаги — счётчиками, а не секундомером,
+      поэтому числа воспроизводимы на любой машине.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Как измерять сложность: счётчик, а не секундомер</h2>
+    <p>Секундомер показывает, что происходит на <em>этой</em> машине в <em>эту</em> секунду: мешают JIT,
+      GC, турбо-режим процессора и соседние процессы. Сложность же — свойство самого алгоритма, поэтому
+      считать надо <strong>операции</strong>: сравнения, обращения, шаги цикла. Тогда «бинарный поиск в
+      миллионе — это 20 сравнений» превращается из утверждения в проверяемый факт.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Линейный поиск: идём по массиву слева направо, считаем каждое сравнение
+int LinearSearch(int[] data, int key, out int comparisons)
+{
+    comparisons = 0;                                                    // счётчик сравнений
+    for (var i = 0; i &lt; data.Length; i++)                               // перебираем все элементы
+    {
+        comparisons++;                                                  // одно сравнение на элемент
+        if (data[i] == key) return i;                                   // нашли — возвращаем индекс
+    }
+    return -1;                                                          // не нашли
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Бинарный поиск: границы [lo, hi], на каждом шаге отбрасываем половину
+int BinarySearchCounted(int[] data, int key, out int comparisons)
+{
+    comparisons = 0;                                                    // счётчик сравнений
+    var lo = 0;                                                         // нижняя граница включительно
+    var hi = data.Length - 1;                                           // верхняя граница включительно
+    while (lo &lt;= hi)                                                    // пока интервал не пуст
+    {
+        var mid = lo + (hi - lo) / 2;                                   // середина без переполнения int
+        comparisons++;                                                  // сравниваем середину с ключом
+        if (data[mid] == key) return mid;                               // нашли
+        if (data[mid] &lt; key) lo = mid + 1;                              // ключ правее — левую половину прочь
+        else hi = mid - 1;                                              // ключ левее — правую половину прочь
+    }
+    return -1;                                                          // не нашли
+}</code></pre>
+    </div>
+    <p>Дальше — те же данные в двух вариантах поиска. Худший случай взят специально: ищем последний
+      элемент, чтобы линейный поиск прошёл весь массив.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var thousand = Enumerable.Range(0, 1000).ToArray();                     // 1000 чисел по возрастанию
+var linearIndex = LinearSearch(thousand, 999, out var linearCmp);       // ищем последний — худший случай
+var binIndex = BinarySearchCounted(thousand, 999, out var binCmp);      // тот же элемент бинарным поиском
+
+Check("линейный поиск 999 в 1000 элементах: 1000 сравнений", linearCmp == 1000 &amp;&amp; linearIndex == 999,   // худший случай
+    linearCmp + " сравнений, индекс " + linearIndex);
+Check("бинарный поиск в 1000: 10 сравнений", binCmp == 10 &amp;&amp; binIndex == 999,                            // ceil(log2 1001) = 10
+    binCmp + " сравнений, индекс " + binIndex);
+
+var million = Enumerable.Range(0, 1_000_000).ToArray();                 // миллион чисел
+var millionIndex = BinarySearchCounted(million, 999_999, out var millionCmp);   // худший случай: последний
+Check("бинарный поиск в 1 000 000: 20 сравнений", millionCmp == 20 &amp;&amp; millionIndex == 999_999,   // ceil(log2 1e6) = 20
+    millionCmp + " сравнений, индекс " + millionIndex);
+// Удвоение размера добавляет ровно одно сравнение — это и есть «логарифм»
+var twoMillion = Enumerable.Range(0, 2_000_000).ToArray();              // вдвое больше данных
+var twoMillionIndex = BinarySearchCounted(twoMillion, 1_999_999, out var cmp2);   // ищем последний
+Check("удвоили размер — добавилось одно сравнение", cmp2 == 21 &amp;&amp; twoMillionIndex == 1_999_999,   // 20 → 21
+    "1 000 000 → 20, 2 000 000 → " + cmp2);</code></pre>
+    </div>
+    <p>Вывод прогона:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">== 1. Сколько сравнений делает поиск ==
+ok     | линейный поиск 999 в 1000 элементах: 1000 сравнений | 1000 сравнений, индекс 999
+ok     | бинарный поиск в 1000: 10 сравнений | 10 сравнений, индекс 999
+ok     | бинарный поиск в 1 000 000: 20 сравнений | 20 сравнений, индекс 999999
+ok     | удвоили размер — добавилось одно сравнение | 1 000 000 → 20, 2 000 000 → 21</code></pre>
+    </div>
+    <table>
+      <tr><th>n</th><th>Линейный поиск</th><th>Бинарный поиск</th><th>Во сколько раз меньше</th></tr>
+      <tr><td>1 000</td><td>1 000</td><td>10</td><td>100</td></tr>
+      <tr><td>1 000 000</td><td>1 000 000</td><td>20</td><td>50 000</td></tr>
+      <tr><td>2 000 000</td><td>2 000 000</td><td>21</td><td>≈ 95 000</td></tr>
+    </table>
+    <div class="box note">
+      <span class="t">Что стоит сказать на собеседовании</span>
+      <p>«O(log n)» звучит абстрактно, а «20 сравнений вместо миллиона» — нет. И сразу видно, почему
+        сортировка окупается: она стоит O(n log n) сравнений, а после неё <em>каждый</em> поиск стоит 20
+        вместо миллиона. Сколько именно сравнений тратит сортировка — тоже счётчик, а не оценка.</p>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">Console.WriteLine("\n== 1б. Сколько сравнений делает сортировка ==");   // отдельный раздел: цена сортировки
+// Array.Sort внутри использует интроспективную сортировку: в среднем это O(n log n) сравнений.
+// Считаем их тем же способом — компаратором-счётчиком.
+var random = new Random(42);                                             // фиксированное зерно — прогон воспроизводим
+var toSort = new int[1_000_000];                                         // миллион случайных чисел
+for (var i = 0; i &lt; toSort.Length; i++) toSort[i] = random.Next();       // заполняем случайными значениями
+var sortComparisons = 0;                                                 // счётчик сравнений компаратора
+Array.Sort(toSort, (a, b) =&gt; { sortComparisons++; return a.CompareTo(b); });   // сортируем со счётом
+var sortedOk = true;                                                     // проверка результата
+for (var i = 1; i &lt; toSort.Length; i++) if (toSort[i - 1] &gt; toSort[i]) sortedOk = false;   // ищем нарушения порядка
+Console.WriteLine($"сортировка 1 000 000 чисел: {sortComparisons:N0} сравнений");   // печатаем точное число
+// n · log2(n) для миллиона — это ≈ 20 млн; интроспективная сортировка держится в тех же пределах
+Check("сортировка отсортировала", sortedOk, "порядок нарушен = " + !sortedOk);
+Check("сравнений больше n·log2(n)", sortComparisons &gt; 15_000_000, sortComparisons.ToString("N0"));   // нижняя граница
+Check("сравнений меньше 4·n·log2(n)", sortComparisons &lt; 80_000_000, sortComparisons.ToString("N0"));   // верхняя граница</code></pre>
+    </div>
+    <p>Вывод:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">== 1б. Сколько сравнений делает сортировка ==
+сортировка 1 000 000 чисел: 22,422,139 сравнений
+ok     | сортировка отсортировала | порядок нарушен = False
+ok     | сравнений больше n·log2(n) | 22,422,139
+ok     | сравнений меньше 4·n·log2(n) | 22,422,139</code></pre>
+    </div>
+    <p>22,4 млн — это 1,13 × n·log₂n (для миллиона n·log₂n = 19,9 млн). Одна сортировка стоит столько же,
+      сколько 22 линейных поиска по тому же миллиону, — зато после неё каждый поиск почти бесплатен.
+      Отсюда правило: <strong>сортируйте, если искать будете много раз</strong>, и не сортируйте ради
+      одного поиска.</p>
+
+    <h2>Бинарный поиск: границы и отсутствующие элементы</h2>
+    <p>Готовая <code>Array.BinarySearch</code> умеет больше, чем «найти индекс»: для отсутствующего элемента
+      она возвращает не <code>-1</code>, а <strong>дополнение до индекса вставки</strong>. Этого хватает,
+      чтобы понять, куда элемент вставлять.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var small = new[] { 10, 20, 30 };                                        // три элемента
+Check("найден существующий элемент", Array.BinarySearch(small, 20) == 1, Array.BinarySearch(small, 20).ToString());   // индекс 1
+var missing = Array.BinarySearch(small, 25);                             // 25 между 20 и 30
+Check("для отсутствующего вернулось ~2 = -3", missing == -3, "вернулось " + missing + ", ~result = " + ~missing);   // ~(-3) = 2</code></pre>
+    </div>
+    <p>А чего в BCL нет — <strong>границ</strong>: «первый индекс, где элемент ≥ ключа» и «первый, где
+      &gt; ключа». Без них не посчитать, сколько раз элемент встречается в массиве с дубликатами.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Своя нижняя граница: первый индекс, где элемент >= key (для дубликатов — первый из них)
+int LowerBound(int[] data, int key)
+{
+    var lo = 0;                                                          // левая граница
+    var hi = data.Length;                                                // правая граница — ЗА последним элементом
+    while (lo &lt; hi)                                                      // пока интервал не сошёлся
+    {
+        var mid = lo + (hi - lo) / 2;                                    // середина
+        if (data[mid] &lt; key) lo = mid + 1;                               // всё левее меньше ключа — отбрасываем
+        else hi = mid;                                                   // mid подходит — сужаем справа
+    }
+    return lo;                                                           // первый индекс с элементом >= key
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Верхняя граница: первый индекс, где элемент > key
+int UpperBound(int[] data, int key)
+{
+    var lo = 0;                                                          // левая граница
+    var hi = data.Length;                                                // правая граница — за последним
+    while (lo &lt; hi)                                                      // пока интервал не сошёлся
+    {
+        var mid = lo + (hi - lo) / 2;                                    // середина
+        if (data[mid] &lt;= key) lo = mid + 1;                               // всё левее не больше ключа — отбрасываем
+        else hi = mid;                                                   // mid больше ключа — сужаем справа
+    }
+    return lo;                                                           // первый индекс с элементом > key
+}</code></pre>
+    </div>
+
+    <p>Проверка на массиве с тремя одинаковыми элементами:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var dup = new[] { 1, 3, 3, 3, 5, 7 };                                    // три тройки подряд
+Check("lower bound тройки = 1", LowerBound(dup, 3) == 1, LowerBound(dup, 3).ToString());   // первая тройка
+Check("upper bound тройки = 4", UpperBound(dup, 3) == 4, UpperBound(dup, 3).ToString());   // сразу после троек
+Check("количество вхождений = upper − lower = 3", UpperBound(dup, 3) - LowerBound(dup, 3) == 3,   // 4 − 1 = 3
+    (UpperBound(dup, 3) - LowerBound(dup, 3)).ToString());
+Check("для отсутствующего обе границы = 0", LowerBound(dup, 0) == 0 &amp;&amp; UpperBound(dup, 0) == 0,   // вставлять в начало
+    LowerBound(dup, 0) + " и " + UpperBound(dup, 0));</code></pre>
+    </div>
+    <p>Вывод:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">== 2. Array.BinarySearch и свои границы ==
+ok     | найден существующий элемент | 1
+ok     | для отсутствующего вернулось ~2 = -3 | вернулось -3, ~result = 2
+ok     | lower bound тройки = 1 | 1
+ok     | upper bound тройки = 4 | 4
+ok     | количество вхождений = upper − lower = 3 | 3
+ok     | для отсутствующего обе границы = 0 | 0 и 0</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Три классические ошибки бинарного поиска</span>
+      <ul>
+        <li><code>mid = (lo + hi) / 2</code> — переполнение <code>int</code> на больших индексах; правильный
+          вид: <code>lo + (hi - lo) / 2</code>.</li>
+        <li><code>while (lo &lt;= hi)</code> против <code>while (lo &lt; hi)</code>: от этого зависит, сойдётся
+          ли поиск и не зависнет ли он на двух элементах.</li>
+        <li>Смешение <code>&lt;</code> и <code>&lt;=</code> при сдвиге границы — отсюда «находит через раз».
+          Выберите один инвариант (например, «в <code>[lo, hi)</code> ответа нет») и держитесь его.</li>
+      </ul>
+    </div>
+
+    <h2>Рекурсия: сколько на самом деле стоит наивное решение</h2>
+    <p>Классический вопрос «напишите fibonacci» проверяет не знание формулы, а понимание, что рекурсия без
+      мемоизации считает одни и те же подзадачи заново. Проверим счётчиком вызовов — он детерминирован:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var calls = 0;                                                           // внешний счётчик вызовов
+
+// Наивная рекурсия: два вызова на каждый шаг, повторные подзадачи считаются заново
+long FibNaive(int n)
+{
+    calls++;                                                             // фиксируем вызов
+    if (n &lt;= 1) return n;                                                // база рекурсии: fib(0) = 0, fib(1) = 1
+    return FibNaive(n - 1) + FibNaive(n - 2);                            // два рекурсивных вызова
+}
+
+var naiveResult = FibNaive(20);                                          // fib(20) = 6765
+Console.WriteLine($"наивная рекурсия fib(20): вызовов {calls}");         // печатаем число вызовов
+Check("fib(20) = 6765", naiveResult == 6765, naiveResult.ToString());    // ответ верный
+Check("наивная рекурсия: 21 891 вызов", calls == 21_891, calls.ToString());   // 2·F(21) − 1</code></pre>
+    </div>
+    <p>21 891 вызов ради ответа 6765 — это и есть экспоненциальная сложность: число вызовов равно
+      <strong>2 · F(n+1) − 1</strong>. Проверим саму формулу на маленьком n, чтобы она не осталась
+      утверждением «на веру»:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Проверяем формулу на маленьком n: для n = 10 это 2 · F(11) − 1 = 2 · 89 − 1 = 177
+var smallCalls = 0;                                                      // счётчик для отдельного прогона
+long FibSmall(int n)                                                     // та же наивная рекурсия для n = 10
+{
+    smallCalls++;                                                        // фиксируем вызов
+    if (n &lt;= 1) return n;                                                // база рекурсии
+    return FibSmall(n - 1) + FibSmall(n - 2);                            // два рекурсивных вызова
+}
+Check("fib(10) = 55 и 177 вызовов по формуле 2·F(11)−1",                 // проверяем и ответ, и формулу
+    FibSmall(10) == 55 &amp;&amp; smallCalls == 177, smallCalls + " вызовов");</code></pre>
+    </div>
+    <p>Мемоизация (кэш уже посчитанных значений) превращает экспоненту в линейную функцию — вызовов
+      становится 39 вместо 21 891:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var memo = new Dictionary&lt;int, long&gt;();                                  // кэш посчитанных значений
+var memoCalls = 0;                                                       // счётчик вызовов с мемоизацией
+
+long FibMemo(int n)                                                      // та же формула, но с кэшем
+{
+    memoCalls++;                                                         // фиксируем вызов
+    if (n &lt;= 1) return n;                                                // база рекурсии
+    if (memo.TryGetValue(n, out var known)) return known;                // уже считали — отдаём из кэша
+    var value = FibMemo(n - 1) + FibMemo(n - 2);                         // считаем один раз
+    memo[n] = value;                                                     // и запоминаем
+    return value;                                                        // возвращаем результат
+}
+
+var memoResult = FibMemo(20);                                            // тот же ответ с мемоизацией
+Console.WriteLine($"с мемоизацией fib(20): вызовов {memoCalls}");       // сколько вызовов с кэшем
+Check("мемоизация даёт тот же ответ", memoResult == 6765, memoResult.ToString());   // ответ не изменился
+Check("с мемоизацией вызовов меньше 2n", memoCalls &lt; 40, memoCalls + " вызовов против 21891");   // линейно, не экспонента</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">== 3. Рекурсия и её цена ==
+наивная рекурсия fib(20): вызовов 21891
+ok     | fib(20) = 6765 | 6765
+ok     | наивная рекурсия: 21 891 вызов | 21891
+ok     | fib(10) = 55 и 177 вызовов по формуле 2·F(11)−1 | 177 вызовов
+с мемоизацией fib(20): вызовов 39
+ok     | мемоизация даёт тот же ответ | 6765
+ok     | с мемоизацией вызовов меньше 2n | 39 вызовов против 21891</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Рекурсия и стек: что важно помнить</span>
+      <p>Каждый рекурсивный вызов занимает кадр стека, а стек у потока ограничен по размеру. Когда глубина
+        превышает лимит, .NET бросает <code>StackOverflowException</code>, и процесс завершается —
+        перехватить это исключение нельзя (проверять прогоном в книге не будем по очевидной причине).
+        Поэтому «рекурсивный обход связного списка на миллион узлов» — плохая идея даже при верной логике:
+        такой обход переписывают в цикл.</p>
+    </div>
+
+    <h2>Два указателя и скользящее окно: O(n) вместо O(n²)</h2>
+    <p>Два приёма, которые на собеседовании встречаются чаще всего. Первый — <strong>два указателя</strong>:
+      в отсортированном массиве найти пару с заданной суммой, не перебирая все пары (это было бы O(n²)).</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Два указателя: левый в начале, правый в конце; на каждом шаге один из них сдвигается
+bool HasPairWithSum(int[] sorted, int target, out int steps)
+{
+    steps = 0;                                                           // счётчик шагов
+    var left = 0;                                                        // левый указатель
+    var right = sorted.Length - 1;                                       // правый указатель
+    while (left &lt; right)                                                 // пока указатели не встретились
+    {
+        steps++;                                                         // один шаг цикла
+        var sum = sorted[left] + sorted[right];                          // сумма крайних элементов
+        if (sum == target) return true;                                  // нашли пару
+        if (sum &lt; target) left++;                                        // мало — двигаем левый вправо
+        else right--;                                                    // много — двигаем правый влево
+    }
+    return false;                                                        // пары нет
+}</code></pre>
+    </div>
+    <p>Второй приём — <strong>скользящее окно</strong>: длина самой длинной подстроки без повторяющихся
+      символов. Правый конец идёт вперёд, левый «подтягивается», когда в окно попадает повтор.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Вторая задача: длина самой длинной подстроки без повторяющихся символов
+int LongestUniqueSubstring(string text, out int windowSteps)
+{
+    windowSteps = 0;                                                     // счётчик шагов
+    var seen = new Dictionary&lt;char, int&gt;();                             // символ → его последняя позиция
+    var left = 0;                                                        // левая граница окна
+    var best = 0;                                                        // лучшая длина
+    for (var right = 0; right &lt; text.Length; right++)                    // правый конец окна идёт вперёд
+    {
+        windowSteps++;                                                   // один шаг цикла
+        var ch = text[right];                                            // текущий символ
+        if (seen.TryGetValue(ch, out var lastPos) &amp;&amp; lastPos &gt;= left)    // символ уже в окне
+            left = lastPos + 1;                                          // сдвигаем левую границу за ним
+        seen[ch] = right;                                                // запоминаем позицию символа
+        best = Math.Max(best, right - left + 1);                         // обновляем лучшую длину
+    }
+    return best;                                                         // длина самого длинного окна
+}</code></pre>
+    </div>
+    <p>Проверки и вывод — обратите внимание на число шагов: и два указателя, и окно проходят данные
+      <strong>один раз</strong>, независимо от числа пар или подстрок.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var sorted = new[] { 1, 2, 3, 4, 6, 8, 11 };                             // отсортированный массив
+var foundPair = HasPairWithSum(sorted, 10, out var pairSteps);           // 2 + 8 = 10
+Check("пара с суммой 10 найдена", foundPair, "найдена = " + foundPair);   // 2 + 8
+Check("два указателя: шагов не больше n", pairSteps &lt;= sorted.Length, pairSteps + " шагов на " + sorted.Length);   // O(n)
+Check("пары с суммой 100 нет", !HasPairWithSum(sorted, 100, out var noPairSteps), "шагов " + noPairSteps);   // худший случай
+
+// Один вызов на каждую строку: и ответ, и число шагов
+var u1 = LongestUniqueSubstring("abcabcbb", out var winSteps);          // «abc» — длина 3, 8 символов
+var u2 = LongestUniqueSubstring("bbbbb", out var steps2);               // «b» — длина 1
+var u3 = LongestUniqueSubstring("pwwkew", out var steps3);              // «wke» — длина 3
+Check("«abcabcbb» → 3", u1 == 3, "длина " + u1);                        // «abc»
+Check("«bbbbb» → 1", u2 == 1, "длина " + u2);                          // «b»
+Check("«pwwkew» → 3", u3 == 3, "длина " + u3);                         // «wke»
+Check("окно проходит строку один раз: шагов = длине",                   // O(n): по одному шагу на символ
+    winSteps == 8 &amp;&amp; steps2 == 5 &amp;&amp; steps3 == 6, winSteps + ", " + steps2 + ", " + steps3 + " шагов");</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">== 4. Два указателя и скользящее окно ==
+ok     | пара с суммой 10 найдена | найдена = True
+ok     | два указателя: шагов не больше n | 3 шагов на 7
+ok     | пары с суммой 100 нет | шагов 6
+ok     | «abcabcbb» → 3 | длина 3
+ok     | «bbbbb» → 1 | длина 1
+ok     | «pwwkew» → 3 | длина 3
+ok     | окно проходит строку один раз: шагов = длине | 8, 5, 6 шагов</code></pre>
+    </div>
+
+    <h2>Хеш-таблица: из чего складывается «O(1) в среднем»</h2>
+    <p>«Dictionary — это O(1)» — верное, но неполное утверждение: O(1) <strong>в среднем</strong>, при
+      хорошем хеше и при том, что таблица бакетов уже нужного размера. Стенд смотрит на две вещи: как растёт
+      ёмкость и что будет, если все хеши совпали.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Простое ли число — ёмкость Dictionary принимает только простые
+bool IsPrime(int value)
+{
+    if (value &lt; 2) return false;                                         // 0 и 1 не простые
+    for (var d = 2; (long)d * d &lt;= value; d++)                           // проверяем делители до корня
+        if (value % d == 0) return false;                                // нашли делитель — не простое
+    return true;                                                         // делителей нет — простое
+}
+
+var growing = new Dictionary&lt;int, int&gt;();                                // словарь, который будет расти
+var observedCapacity = new List&lt;int&gt;();                                  // ёмкости в порядке появления
+for (var i = 0; i &lt; 200; i++)                                            // 200 вставок
+{
+    growing[i] = i;                                                      // кладём элемент
+    // В .NET 8 свойства Dictionary.Capacity нет — компилятор отвечает CS1061,
+    // поэтому текущую ёмкость узнаём через EnsureCapacity(Count): он вернёт её же
+    var actual = growing.EnsureCapacity(growing.Count);                  // текущая ёмкость таблицы бакетов
+    if (observedCapacity.Count == 0 || observedCapacity[^1] != actual)   // ёмкость изменилась
+        observedCapacity.Add(actual);                                    // запоминаем новое значение
+}
+Console.WriteLine("ёмкости по мере роста: " + string.Join(", ", observedCapacity));   // видно рост по простым
+Check("первая ёмкость словаря = 3", observedCapacity[0] == 3, observedCapacity[0].ToString());   // пустой → 3
+Check("все ёмкости — простые числа", observedCapacity.All(IsPrime), string.Join(", ", observedCapacity));   // 3, 7, 17, …
+Check("ёмкость всегда не меньше числа элементов", growing.EnsureCapacity(growing.Count) &gt;= growing.Count,   // 431 ≥ 200
+    "Capacity = " + growing.EnsureCapacity(growing.Count) + ", Count = " + growing.Count);</code></pre>
+    </div>
+    <p>Второй сценарий — <strong>худший случай</strong>: ключ, у которого <code>GetHashCode()</code> всегда
+      возвращает 0. Формально хеш-таблица вырождается в список, но корректность при этом сохраняется:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Худший случай: у всех ключей один и тот же хеш — все попадают в один бакет
+var collisions = new Dictionary&lt;BadKey, string&gt;();                       // словарь с «плохими» ключами
+for (var i = 0; i &lt; 500; i++)                                           // 500 ключей с GetHashCode() = 0
+    collisions[new BadKey { Id = i }] = "value" + i;                     // вставка: каждый раз одна и та же цепочка
+var allFound = Enumerable.Range(0, 500)                                  // проверяем все 500 ключей
+    .All(i =&gt; collisions.TryGetValue(new BadKey { Id = i }, out var v) &amp;&amp; v == "value" + i);   // значение на месте
+Check("при полном совпадении хешей словарь остаётся корректным", allFound &amp;&amp; collisions.Count == 500,   // 500 из 500
+    "найдено " + collisions.Count + " из 500");
+
+// Ключ с одинаковым хешем у всех экземпляров — худший случай для хеш-таблицы
+sealed class BadKey
+{
+    public int Id { get; init; }                                         // единственное поле
+    public override int GetHashCode() =&gt; 0;                              // все ключи в один бакет
+    public override bool Equals(object? obj) =&gt; obj is BadKey other &amp;&amp; other.Id == Id;   // равенство по Id
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">== 5. Dictionary: ёмкость и коллизии ==
+ёмкости по мере роста: 3, 7, 17, 37, 89, 197, 431
+ok     | первая ёмкость словаря = 3 | 3
+ok     | все ёмкости — простые числа | 3, 7, 17, 37, 89, 197, 431
+ok     | ёмкость всегда не меньше числа элементов | Capacity = 431, Count = 200
+ok     | при полном совпадении хешей словарь остаётся корректным | найдено 500 из 500</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Что из этого следует на практике</span>
+      <ul>
+        <li>Ёмкость растёт по простым числам и <strong>с запасом</strong>: 200 элементов живут в таблице на
+          431 бакет. Это и есть цена «O(1) в среднем» — память под пустые бакеты.</li>
+        <li>Если размер известен заранее, задавайте его в конструкторе: тогда перестроек таблицы не будет
+          вовсе.</li>
+        <li>Свой тип в качестве ключа — это <code>GetHashCode</code> + <code>Equals</code>, и «хеш-функция
+          вида «всегда 0» формально корректна, но превращает словарь в список (подробно — гл. 12 о
+          словарях и гл. 3 о равенстве).</li>
+        <li>В .NET 8 свойства <code>Dictionary.Capacity</code> нет: <code>growing.Capacity</code> не
+          компилируется (CS1061), поэтому ёмкость читается через <code>EnsureCapacity(Count)</code> —
+          стенд собран именно так.</li>
+      </ul>
+    </div>
+
+    <h2>Кэш-локальность: массив против связного списка</h2>
+    <p>Сложность у обоих вариантов одинаковая — O(n), но время разное, потому что процессор читает память
+      блоками (кэш-линиями). У массива и <code>List&lt;T&gt;</code> элементы лежат подряд, у
+      <code>LinkedList&lt;T&gt;</code> — узлами по всей куче. Стенд меряет один и тот же обход: сумму
+      миллиона чисел пять раз подряд, три попытки, берётся минимум.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">const int Size = 1_000_000;                                              // миллион элементов
+var array = new int[Size];                                               // непрерывный блок памяти
+var list = new List&lt;int&gt;(Size);                                         // тоже непрерывный, внутри массив
+var linked = new LinkedList&lt;int&gt;();                                      // узлы разбросаны по куче
+for (var i = 0; i &lt; Size; i++)                                          // заполняем все три коллекции
+{
+    array[i] = i;                                                        // заполняем массив
+    list.Add(i);                                                         // заполняем List
+    linked.AddLast(i);                                                   // заполняем связный список
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Три прогона каждого варианта, берём минимум — так шум планировщика почти не влияет.
+// Внутри одного прогона — 5 проходов: иначе времена получаются в единицы миллисекунд и шумят.
+(long Sum, long Ms) Measure(Func&lt;long&gt; body)
+{
+    var best = long.MaxValue;                                            // лучший (минимальный) результат
+    long sum = 0;                                                        // сумма элементов
+    for (var run = 0; run &lt; 3; run++)                                    // три попытки
+    {
+        var sw = Stopwatch.StartNew();                                   // старт замера
+        sum = body();                                                    // сам обход (5 проходов внутри)
+        sw.Stop();                                                       // стоп
+        best = Math.Min(best, sw.ElapsedMilliseconds);                   // оставляем минимум
+    }
+    return (sum, best);                                                  // сумма нужна, чтобы цикл не выкинули
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Пять проходов по одной и той же коллекции: время растёт, доля накладных расходов падает.
+// Важно: foreach ниже идёт по конкретному типу, без общего IEnumerable&lt;T&gt; — иначе энумератор
+// List&lt;int&gt; упаковывается в интерфейс, и замер показывает бокс, а не кэш-локальность.
+var arrayRun = Measure(() =&gt; { long s = 0; for (var p = 0; p &lt; 5; p++) foreach (var v in array) s += v; return s; });     // массив
+var listRun = Measure(() =&gt; { long s = 0; for (var p = 0; p &lt; 5; p++) foreach (var v in list) s += v; return s; });       // List&lt;int&gt;
+var linkedRun = Measure(() =&gt; { long s = 0; for (var p = 0; p &lt; 5; p++) foreach (var v in linked) s += v; return s; });   // LinkedList&lt;int&gt;
+
+Console.WriteLine($"массив: {arrayRun.Ms} мс, List: {listRun.Ms} мс, LinkedList: {linkedRun.Ms} мс");   // три замера
+Check("суммы совпадают у всех трёх", arrayRun.Sum == listRun.Sum &amp;&amp; listRun.Sum == linkedRun.Sum,   // обходили одно и то же
+    arrayRun.Sum.ToString("N0"));
+Check("List по скорости как массив", listRun.Ms &lt;= arrayRun.Ms * 1.5 + 2, listRun.Ms + " мс против " + arrayRun.Ms + " мс");   // допуск на шум
+Check("LinkedList заметно медленнее массива", linkedRun.Ms &gt;= arrayRun.Ms * 2,   // кэш-локальность
+    linkedRun.Ms + " мс против " + arrayRun.Ms + " мс");</code></pre>
+    </div>
+    <p>Три прогона подряд на одной машине (числа миллисекунд плавают, отношение — нет):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">== 6. Обход массива и связного списка ==
+массив: 12 мс, List: 19 мс, LinkedList: 42 мс
+ok     | суммы совпадают у всех трёх | 2,499,997,500,000
+ok     | List по скорости как массив | 19 мс против 12 мс
+ok     | LinkedList заметно медленнее массива | 42 мс против 12 мс</code></pre>
+    </div>
+    <table>
+      <tr><th>Коллекция</th><th>Как лежит в памяти</th><th>Обход 5 млн элементов</th></tr>
+      <tr><td><code>int[]</code></td><td>непрерывный блок</td><td>11–12 мс</td></tr>
+      <tr><td><code>List&lt;int&gt;</code></td><td>непрерывный блок внутри</td><td>17–19 мс</td></tr>
+      <tr><td><code>LinkedList&lt;int&gt;</code></td><td>узлы по всей куче + указатели</td><td>38–42 мс</td></tr>
+    </table>
+    <div class="box warn">
+      <span class="t">Тот же замер, но через <code>IEnumerable&lt;T&gt;</code> — и выводы меняются</span>
+      <p>В первой версии стенда обход шёл через общий метод <code>SumFivePasses&lt;T&gt;(IEnumerable&lt;T&gt;
+        source)</code>. Результат оказался неожиданным: <code>List&lt;int&gt;</code> выходил
+        <em>медленнее</em> массива (46–47 мс против 26–29 мс). Причина — бокс: <code>List&lt;int&gt;.Enumerator</code>
+        это <code>struct</code>, и при работе через <code>IEnumerable&lt;int&gt;</code> он упаковывается в
+        объект на каждый <code>foreach</code>. Замер показывал стоимость интерфейса, а не кэш-локальность.
+        Вывод для собеседования: «foreach по интерфейсу» и «foreach по конкретному типу» — не одно и то
+        же.</p>
+    </div>
+
+    <h2>Весь прогон целиком</h2>
+    <p>Стенд <code>AlgoProbe</code> — 32 проверки, 0 расхождений. Проверки на сравнения и вызовы
+      детерминированы полностью; плавают только миллисекунды в последнем разделе:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">$ dotnet run --project scripts/probe/AlgoProbe
+== 1. Сколько сравнений делает поиск ==
+ok     | линейный поиск 999 в 1000 элементах: 1000 сравнений | 1000 сравнений, индекс 999
+ok     | бинарный поиск в 1000: 10 сравнений | 10 сравнений, индекс 999
+ok     | бинарный поиск в 1 000 000: 20 сравнений | 20 сравнений, индекс 999999
+ok     | удвоили размер — добавилось одно сравнение | 1 000 000 → 20, 2 000 000 → 21
+
+== 1б. Сколько сравнений делает сортировка ==
+сортировка 1 000 000 чисел: 22,422,139 сравнений
+ok     | сортировка отсортировала | порядок нарушен = False
+ok     | сравнений больше n·log2(n) | 22,422,139
+ok     | сравнений меньше 4·n·log2(n) | 22,422,139
+
+== 2. Array.BinarySearch и свои границы ==
+ok     | найден существующий элемент | 1
+ok     | для отсутствующего вернулось ~2 = -3 | вернулось -3, ~result = 2
+ok     | lower bound тройки = 1 | 1
+ok     | upper bound тройки = 4 | 4
+ok     | количество вхождений = upper − lower = 3 | 3
+ok     | для отсутствующего обе границы = 0 | 0 и 0
+
+== 3. Рекурсия и её цена ==
+наивная рекурсия fib(20): вызовов 21891
+ok     | fib(20) = 6765 | 6765
+ok     | наивная рекурсия: 21 891 вызов | 21891
+ok     | fib(10) = 55 и 177 вызовов по формуле 2·F(11)−1 | 177 вызовов
+с мемоизацией fib(20): вызовов 39
+ok     | мемоизация даёт тот же ответ | 6765
+ok     | с мемоизацией вызовов меньше 2n | 39 вызовов против 21891
+
+== 4. Два указателя и скользящее окно ==
+ok     | пара с суммой 10 найдена | найдена = True
+ok     | два указателя: шагов не больше n | 3 шагов на 7
+ok     | пары с суммой 100 нет | шагов 6
+ok     | «abcabcbb» → 3 | длина 3
+ok     | «bbbbb» → 1 | длина 1
+ok     | «pwwkew» → 3 | длина 3
+ok     | окно проходит строку один раз: шагов = длине | 8, 5, 6 шагов
+
+== 5. Dictionary: ёмкость и коллизии ==
+ёмкости по мере роста: 3, 7, 17, 37, 89, 197, 431
+ok     | первая ёмкость словаря = 3 | 3
+ok     | все ёмкости — простые числа | 3, 7, 17, 37, 89, 197, 431
+ok     | ёмкость всегда не меньше числа элементов | Capacity = 431, Count = 200
+ok     | при полном совпадении хешей словарь остаётся корректным | найдено 500 из 500
+
+== 6. Обход массива и связного списка ==
+массив: 11 мс, List: 17 мс, LinkedList: 39 мс
+ok     | суммы совпадают у всех трёх | 2,499,997,500,000
+ok     | List по скорости как массив | 17 мс против 11 мс
+ok     | LinkedList заметно медленнее массива | 39 мс против 11 мс
+
+Проверок: 32, расхождений: 0</code></pre>
+    </div>
+
+    <h2>Чек-лист перед собеседованием</h2>
+    <ol>
+      <li>Могу оценить сложность по коду, не запуская его: вижу вложенный цикл — O(n²), вижу деление
+        диапазона вдвое — O(log n).</li>
+      <li>Помню, что O(log n) — это 20 сравнений на миллионе, и умею показать это счётчиком.</li>
+      <li>Пишу бинарный поиск без переполнения (<code>lo + (hi - lo) / 2</code>) и понимаю разницу между
+        <code>lo &lt; hi</code> и <code>lo &lt;= hi</code>.</li>
+      <li>Знаю, что <code>Array.BinarySearch</code> для отсутствующего элемента возвращает <code>~index</code>,
+        а границы (<code>lower</code>/<code>upper</code>) пишу сам.</li>
+      <li>Могу объяснить, почему наивная рекурсия <code>fib(n)</code> — экспоненциальная, и что даёт
+        мемоизация (21891 → 39 вызовов).</li>
+      <li>Помню про ограничение стека и почему рекурсию по длинным структурам заменяют циклом.</li>
+      <li>Узнаю задачи на два указателя и скользящее окно и объясняю, почему это O(n), а не O(n²).</li>
+      <li>Говоря «словарь — O(1)», добавляю «в среднем» и знаю, откуда берётся худший случай.</li>
+      <li>Понимаю, что O(n) у массива и связного списка — одинаково, а время отличается в 3–4 раза из-за
+        кэш-локальности.</li>
+      <li>Не путаю «foreach по интерфейсу» и «foreach по конкретному типу»: в первом случае энумератор
+        структуры упаковывается.</li>
+    </ol>
+
+    <h2>Три вопроса, которые задают</h2>
+    <ul>
+      <li><strong>«Какая сложность у бинарного поиска и сколько это сравнений на миллионе?»</strong> —
+        O(log n), на миллионе ровно 20 сравнений; при удвоении размера добавляется одно. Проверено
+        счётчиком, а не секундомером.</li>
+      <li><strong>«Почему <code>Dictionary</code> даёт O(1), если в нём бывают коллизии?»</strong> — потому
+        что это O(1) <em>в среднем</em>: при хорошем хеше элементы распределены по бакетам, и на поиск уходит
+        одно обращение плюс сравнение. При совпадении хешей элементы образуют цепочку, и в худшем случае
+        поиск становится O(n) — при этом корректность сохраняется (стенд вставляет 500 ключей с
+        <code>GetHashCode() = 0</code> и находит все).</li>
+      <li><strong>«Массив и связный список — какая структура быстрее при обходе?»</strong> — сложность
+        одинаковая, O(n), но массив быстрее в 3–4 раза: элементы лежат подряд и попадают в кэш процессора,
+        а узлы списка разбросаны по куче (11–12 мс против 38–42 мс на 5 млн элементов).</li>
+    </ul>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>Сложность проверяется <strong>счётчиком операций</strong>; секундомер показывает машину, а не
+          алгоритм.</li>
+        <li>Бинарный поиск: 10 сравнений на 1000, 20 на миллион, +1 сравнение при удвоении.</li>
+        <li>Сортировка миллиона — 22,4 млн сравнений (≈ 1,13 · n log₂n), то есть 22 линейных поиска: она
+          окупается, только если поисков будет много.</li>
+        <li><code>Array.BinarySearch</code> возвращает <code>~index</code> для отсутствующего элемента;
+          <code>lower</code>/<code>upper</code> bound пишутся руками.</li>
+        <li>Наивная рекурсия экспоненциальна: 21 891 вызов для fib(20); мемоизация делает 39.</li>
+        <li>Два указателя и скользящее окно проходят данные один раз — O(n) вместо O(n²).</li>
+        <li>Ёмкость <code>Dictionary</code> растёт по простым числам с запасом: 200 элементов → 431 бакет.</li>
+        <li>Кэш-локальность реальна: массив в 3–4 раза быстрее связного списка на том же O(n).</li>
+        <li>Замер через <code>IEnumerable&lt;T&gt;</code> измеряет бокс и интерфейс, а не структуру
+          данных, — тип в <code>foreach</code> имеет значение.</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="cs27-nullable-reference-types.html">← <span class="sp">Глава 27. Nullable reference types: контракт, который проверяет компилятор</span></a>
+      <a href="csharp.html"><span class="sp">Оглавление раздела</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>

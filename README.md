@@ -103,7 +103,7 @@
 
 ## Статус
 
-- **Раздел C#:** готовы все 27 глав.
+- **Раздел C#:** готовы все 28 глав.
 - **Раздел .NET:** готовы главы 1–22, 24–33, 35–38.
 - **Раздел SQL:** готовы главы 1, 4–35.
 - **Раздел Redis:** готовы все 7 глав.
@@ -155,6 +155,7 @@ dotnet run --project scripts/probe/MemoryModelProbe # ++, Interlocked, lock и C
 dotnet run --project scripts/probe/SolidProbe      # ковариантность массивов, IList против IReadOnlyList, Stream.CanRead
 dotnet run --project scripts/probe/DddProbe        # value object, инварианты агрегата, доменные события
 dotnet run --project scripts/probe/CaseProbe      # закон Литтла, пул, кэш: 200 → 10 → 0 обращений к БД, стампедо
+dotnet run --project scripts/probe/AlgoProbe      # сравнения поиска и сортировки, вызовы рекурсии, кэш-локальность
 ```
 
 Дословные цитаты из спецификаций (чтобы не пересказывать по памяти):
