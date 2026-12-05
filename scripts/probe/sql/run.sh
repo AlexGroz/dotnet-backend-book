@@ -27,7 +27,7 @@ done
 cd "$(dirname "$0")" || exit 1                           # работаем от каталога стенда
 
 # 3. Прогнать файлы по порядку.
-for f in sql02-relational-model.sql sql03-sql-basics.sql; do
+for f in sql02-relational-model.sql sql03-sql-basics.sql sql23-indexes-plan.sql; do
     out=$(docker exec -i "$CONTAINER" psql -U postgres -d "$DB" \
             -v ON_ERROR_STOP=1 -q -f - < "$f" 2>&1)      # скрипт подаём в psql через stdin
     ok=$(printf '%s\n' "$out" | grep -c 'NOTICE:  ok')    # посчитали успешные проверки

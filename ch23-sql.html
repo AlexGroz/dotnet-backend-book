@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 23 · Реляционные БД и SQL: индексы и план запроса</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/sql.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -18,15 +22,279 @@
     <h1>Глава 23. Реляционные БД и SQL: индексы и план запроса</h1>
     <p class="sublead">Что происходит в базе, прежде чем говорить про EF Core</p>
     <p><span class="tag lead">подводящая глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>Материал этой главы добавляется постепенно, в порядке следования книги.</p>
+
+    <h2>Зачем это в книге про .NET</h2>
+    <p>Приложение на .NET почти всегда разговаривает с реляционной базой, и самый частый источник
+      медленного эндпоинта — не код на C#, а запрос, который читает больше, чем нужно. При этом
+      разработчик видит только свою сторону: <code>DbContext</code>, LINQ, объекты. Что база делает с
+      полученным SQL — сколько страниц прочитала, какой план выбрала — остаётся за кадром, пока не
+      открыть <code>EXPLAIN</code>.</p>
+    <p>Эта глава — мостик. Здесь минимум теории, ровно столько, чтобы понимать ответ базы, и один
+      стенд, на котором видно разницу между «запрос читает 200 000 строк» и «запрос читает 20 строк».
+      Дальше глава 24 — про подключение и пул соединений, глава 25 — про EF Core. Подробный SQL
+      разбирается в отдельном разделе книги: <a href="sql02-relational-model.html">реляционная
+      модель</a>, <a href="sql03-sql-basics.html">основы SQL</a>, <a href="sql09-what-is-index.html">индексы</a>,
+      <a href="sql15-explain.html">план запроса</a>.</p>
+
+    <div class="box tip">
+      <span class="t">Главная мысль главы</span>
+      <p>Скорость запроса определяет не текст SQL, а <strong>план</strong>: сколько строк база
+        собирается прочитать и каким способом. Один и тот же SQL может выполняться за 17 мс и за
+        0,02 мс — разница только в индексе.</p>
     </div>
+
+    <h2>Что нужно знать про устройство базы (минимум)</h2>
+    <p>Три факта, из которых следует всё остальное.</p>
+    <ol>
+      <li><strong>Данные лежат страницами</strong> — таблица в PostgreSQL хранится блоками по 8 КБ
+        (в этой роли её называют <em>heap</em>, «куча»). Чтение одной строки означает чтение страницы,
+        а иногда и восьми килобайт ради одной строки (<a href="sql06-pages-heap.html">гл. 6 раздела
+        SQL</a>).</li>
+      <li><strong>Индекс — отдельная структура с порядком.</strong> B-tree хранит значения колонки
+        отсортированными и умеет за несколько шагов дойти до нужного места. За это платят местом и
+        скоростью записи: каждая вставка обновляет и таблицу, и все её индексы.</li>
+      <li><strong>Планировщик выбирает способ чтения по статистике.</strong> Сколько в таблице строк,
+        насколько условие избирательно, есть ли подходящий индекс — по этим оценкам он считает
+        стоимость вариантов и берёт самый дешёвый.</li>
+    </ol>
+
+    <p>Стенд этой главы создаёт таблицу на 200 000 строк — тот размер, где разница между способами
+      чтения уже видна на секундомере:</p>
+    <pre><code class="language-sql">CREATE TABLE orders (                               -- таблица заказов
+    id          int  PRIMARY KEY,                   -- ключ: по нему сразу есть B-tree индекс
+    customer_id int  NOT NULL,                      -- чей заказ
+    total       numeric(10,2) NOT NULL,             -- сумма
+    created_at  date NOT NULL,                      -- дата
+    status      text NOT NULL                       -- 'paid' или 'new'
+);                                                  -- индексов пока только один: по id
+
+INSERT INTO orders (id, customer_id, total, created_at, status)   -- колонки перечислены явно
+SELECT g,                                          -- id = номер строки
+       g % 1000,                                   -- 1000 клиентов
+       (g % 10000)::numeric / 10,                  -- суммы от 0.00 до 999.90
+       DATE '2024-01-01' + (g % 365),              -- даты в пределах года
+       CASE WHEN g % 10 = 0 THEN 'new' ELSE 'paid' END   -- каждый десятый — новый
+FROM generate_series(1, 200000) AS g;              -- 200 000 строк
+
+ANALYZE orders;                                    -- собрать статистику планировщику</code></pre>
+
+    <h2>План запроса: что база собирается делать</h2>
+    <p>Плана два: предполагаемый (<code>EXPLAIN</code>) и фактический (<code>EXPLAIN ANALYZE</code> —
+      запрос действительно выполняется). В книге везде второй: он показывает, сколько строк база
+      прочитала на самом деле.</p>
+    <pre><code class="language-sql">EXPLAIN ANALYZE SELECT * FROM orders WHERE total = 42.00;   -- план + реальные строки и время</code></pre>
+
+    <p>Ответ базы на этот запрос (строки времени меняются от прогона к прогону, строки — нет):</p>
+    <pre><code class="language-text">Seq Scan on orders  (actual rows=20 loops=1)
+  Filter: (total = 42.00)
+  Rows Removed by Filter: 199980
+Planning Time: 0.035 ms
+Execution Time: 16.936 ms</code></pre>
+
+    <p>Читается сверху вниз: <code>Seq Scan</code> — последовательное чтение всей таблицы;
+      <code>Filter</code> — условие, которое проверяется для каждой строки; <code>Rows Removed by
+      Filter</code> — сколько строк прочитано и выброшено. Итог: база прочитала 200 000 строк, чтобы
+      отдать 20. <code>loops=1</code> означает, что узел выполнился один раз (у вложенных узлов значение
+      больше единицы — тогда строки умножаются на число циклов).</p>
+    <p>А теперь тот же вопрос к таблице, но по первичному ключу — тут индекс уже есть:</p>
+
+    <pre><code class="language-text">Index Scan using orders_pkey on orders  (actual rows=1 loops=1)
+  Index Cond: (id = 12345)
+Planning Time: 0.013 ms
+Execution Time: 0.005 ms</code></pre>
+
+    <p><code>Index Cond</code> — условие, по которому идём по индексу (в отличие от
+      <code>Filter</code>, который проверяется уже после чтения строки). Время: 0,005 мс против 16,9 мс
+      — в три тысячи раз, при том что SQL отличается одной колонкой в условии.</p>
+
+    <h2>Индекс меняет план, а не запрос</h2>
+    <p>Добавим индекс по <code>total</code> и повторим тот же самый запрос. Ни строчки SQL не
+      поменялось:</p>
+    <pre><code class="language-sql">CREATE INDEX orders_total_idx ON orders (total);   -- индекс по колонке, по которой ищем
+ANALYZE orders;                                    -- обновить статистику после создания индекса
+EXPLAIN ANALYZE SELECT * FROM orders WHERE total = 42.00;   -- тот же запрос, что и раньше</code></pre>
+
+    <pre><code class="language-text">Bitmap Heap Scan on orders  (actual rows=20 loops=1)
+  Recheck Cond: (total = 42.00)
+  Heap Blocks: exact=20
+  -&gt;  Bitmap Index Scan on orders_total_idx  (actual rows=20 loops=1)
+        Index Cond: (total = 42.00)
+Planning Time: 0.015 ms
+Execution Time: 0.017 ms</code></pre>
+
+    <p>Узлов стало два, и работают они в паре: <code>Bitmap Index Scan</code> собирает по индексу
+      адреса подходящих строк, <code>Bitmap Heap Scan</code> затем читает нужные страницы таблицы.
+      <code>Heap Blocks: exact=20</code> — прочитано 20 страниц на 20 строк; остальные 199 980 строк не
+      читались вовсе. Время: 0,017 мс вместо 16,9 мс.</p>
+
+    <div class="box tip">
+      <span class="t">Почему не Index Scan, а Bitmap</span>
+      <p><code>Index Scan</code> — это «нашёл в индексе → сразу сходил за строкой». Если подходящих
+        строк много и они разбросаны по разным страницам, такой обход дорог: страницы читаются в
+        случайном порядке. Тогда планировщик собирает адреса в битовую карту и читает страницы подряд.
+        Оба варианта — «по индексу»; в плане важно видеть, что индекс <strong>использован</strong>, а не
+        как именно.</p>
+    </div>
+
+    <h2>Порядок колонок в составном индексе</h2>
+    <p>Индекс можно построить по нескольким колонкам сразу. Работает он при этом как справочник,
+      отсортированный сначала по первой колонке, потом по второй: найти запись по <em>второй</em>
+      колонке, не зная первой, так же неудобно, как искать в телефонном справочнике по имени, не зная
+      фамилии.</p>
+    <pre><code class="language-sql">CREATE INDEX orders_customer_created_idx            -- имя индекса
+    ON orders (customer_id, created_at);           -- сначала клиент, потом дата
+ANALYZE orders;                                    -- статистика
+
+EXPLAIN ANALYZE SELECT * FROM orders WHERE customer_id = 42;              -- первая колонка индекса
+EXPLAIN ANALYZE SELECT * FROM orders               -- вторая колонка, без первой
+ WHERE created_at = DATE '2024-03-01';             -- сравнение с датой</code></pre>
+
+    <pre><code class="language-text">Bitmap Heap Scan on orders  (actual rows=200 loops=1)
+  Recheck Cond: (customer_id = 42)
+  Heap Blocks: exact=200
+  -&gt;  Bitmap Index Scan on orders_customer_created_idx  (actual rows=200 loops=1)
+        Index Cond: (customer_id = 42)
+Execution Time: 0.095 ms</code></pre>
+
+    <pre><code class="language-text">Seq Scan on orders  (actual rows=548 loops=1)
+  Filter: (created_at = '2024-03-01'::date)
+  Rows Removed by Filter: 199452
+Execution Time: 10.498 ms</code></pre>
+
+    <p>Первая колонка — 0,095 мс по индексу. Вторая — 10,5 мс и полное чтение таблицы: индекс
+      <code>(customer_id, created_at)</code> для такого условия бесполезен. Порядок колонок задаётся не
+      привычкой, а запросами, которые должны работать.</p>
+    <p>Убедимся, что дело именно в левом префиксе: построим индекс по одной дате.</p>
+    <pre><code class="language-sql">CREATE INDEX orders_created_idx ON orders (created_at);   -- индекс по дате отдельно
+ANALYZE orders;                                           -- статистика
+
+EXPLAIN ANALYZE SELECT * FROM orders               -- то же условие, теперь есть индекс
+ WHERE created_at = DATE '2024-03-01';             -- индекс по одной дате подходит</code></pre>
+
+    <pre><code class="language-text">Bitmap Heap Scan on orders  (actual rows=548 loops=1)
+  Recheck Cond: (created_at = '2024-03-01'::date)
+  Heap Blocks: exact=548
+  -&gt;  Bitmap Index Scan on orders_created_idx  (actual rows=548 loops=1)
+        Index Cond: (created_at = '2024-03-01'::date)
+Execution Time: 0.339 ms</code></pre>
+
+    <h2>Функция над колонкой отключает индекс</h2>
+    <p>Самая частая причина «индекс есть, а не работает»: колонку обернули в функцию или в приведение
+      типа. Индекс построен по <em>значениям колонки</em>, а в условии стоит <em>результат
+      выражения</em> — совпадения нет.</p>
+    <pre><code class="language-sql">-- Так индекс по created_at применим: сравниваем колонку со значением даты.
+EXPLAIN ANALYZE SELECT * FROM orders               -- условие по колонке без функции
+ WHERE created_at = DATE '2024-03-01';             -- индекс применим
+
+-- А так — нет: слева от знака сравнения стоит функция от колонки.
+EXPLAIN ANALYZE SELECT * FROM orders
+ WHERE created_at::text LIKE '2024-03-01%';        -- приведение типа = функция над колонкой</code></pre>
+
+    <pre><code class="language-text">Gather  (actual rows=548 loops=1)
+  Workers Planned: 1
+  Workers Launched: 1
+  -&gt;  Parallel Seq Scan on orders  (actual rows=274 loops=2)
+        Filter: ((created_at)::text ~~ '2024-03-01%'::text)
+        Rows Removed by Filter: 99726
+Execution Time: 21.557 ms</code></pre>
+
+    <p>Вместо 0,34 мс — 21,6 мс и два параллельных чтения всей таблицы: индекс не использован вообще.
+      Лечится не подсказками планировщику, а переписыванием условия в «голый» вид — сравнение с
+      <code>date</code> или с диапазоном дат.</p>
+
+    <h2>Сортировка и страницы</h2>
+    <p><code>ORDER BY ... LIMIT</code> — самый частый запрос в API, и здесь индекс работает иначе: он
+      не ищет, а <em>отдаёт готовый порядок</em>. Если данные уже отсортированы в индексе, сортировать
+      нечего — база читает первые N записей и останавливается.</p>
+    <pre><code class="language-sql">EXPLAIN ANALYZE SELECT * FROM orders ORDER BY id LIMIT 20;             -- порядок по ключу
+EXPLAIN ANALYZE SELECT * FROM orders ORDER BY total DESC LIMIT 20;     -- порядок по индексу, наоборот
+EXPLAIN ANALYZE SELECT sum(total) FROM orders;                         -- агрегат по всей таблице</code></pre>
+
+    <pre><code class="language-text">Limit  (actual rows=20 loops=1)
+  -&gt;  Index Scan using orders_pkey on orders  (actual rows=20 loops=1)
+Execution Time: 0.019 ms</code></pre>
+
+    <pre><code class="language-text">Limit  (actual rows=20 loops=1)
+  -&gt;  Index Scan Backward using orders_total_idx on orders  (actual rows=20 loops=1)
+Execution Time: 0.010 ms</code></pre>
+
+    <p>Двадцать строк из 200 000 — за сотые доли миллисекунды, и в плане нет узла <code>Sort</code>.
+      <code>Index Scan Backward</code> — чтение индекса в обратном порядке, для <code>DESC</code>
+      отдельный индекс не нужен.</p>
+    <p>А вот агрегат по всем строкам индекс не спасает: чтобы сложить <code>total</code> у всех
+      200 000 заказов, их все придётся прочитать.</p>
+
+    <pre><code class="language-text">Aggregate  (actual rows=1 loops=1)
+  -&gt;  Seq Scan on orders  (actual rows=200000 loops=1)
+Execution Time: 23.045 ms</code></pre>
+
+    <div class="box warn">
+      <span class="t">Границы: индекс — не «всегда быстрее»</span>
+      <p>Планировщик решает по статистике, и иногда правильный ответ — именно <code>Seq Scan</code>.
+        Стенд это проверяет: на таблице из 10 строк с индексом по колонке база всё равно читает
+        таблицу целиком.</p>
+      <pre><code class="language-text">Seq Scan on tiny  (actual rows=10 loops=1)
+  Filter: (v = 'x'::text)
+Execution Time: 0.005 ms</code></pre>
+      <p>Причина проста: страниц в таблице меньше, чем шагов по индексу. А ещё индексы — это плата
+        при записи: каждая вставка и удаление обновляют и таблицу, и все её индексы. Поэтому «добавить
+        индекс на всякий случай» — не бесплатное решение.</p>
+    </div>
+
+    <h2>Что с этим делать в .NET-коде</h2>
+    <p>Всё, что выше, относится к базе, но решения принимаются в приложении. Три следствия.</p>
+    <ol>
+      <li><strong>Смотреть SQL, который уходит в базу.</strong> EF Core умеет логировать команды и
+        параметры — этого достаточно, чтобы увидеть проблему до продакшена. Глава 25 показывает, как
+        включить такой лог и как поймать лишние запросы.</li>
+      <li><strong>Не судить о скорости по тестам на пустой таблице.</strong> На десяти записях любой
+        запрос мгновенный: планировщик честно выберет <code>Seq Scan</code>, и это ничего не говорит о
+        продакшене. Оценка имеет смысл на объёме, близком к реальному.</li>
+      <li><strong>Индекс — часть схемы, а не настройка.</strong> Он появляется вместе с запросом, под
+        который построен: в миграции, в том же коммите, с проверкой плана. Иначе через полгода никто не
+        вспомнит, зачем он.</li>
+    </ol>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
+      <ul>
+        <li>Скорость определяет <strong>план</strong>, а не текст SQL: <code>EXPLAIN ANALYZE</code>
+          показывает, сколько строк база прочитала на самом деле.</li>
+        <li><code>Seq Scan</code> + <code>Rows Removed by Filter</code> — читаем всё и выбрасываем
+          (199 980 из 200 000 в стенде). <code>Index Cond</code> — идём по индексу.</li>
+        <li>Индекс меняет план того же запроса: 16,9 мс → 0,017 мс.</li>
+        <li>Составной индекс работает по левому префиксу: <code>(customer_id, created_at)</code> —
+          0,095 мс по клиенту и 10,5 мс по дате.</li>
+        <li>Функция или приведение типа над колонкой отключают индекс: 0,34 мс → 21,6 мс.</li>
+        <li><code>ORDER BY</code> по индексу не требует <code>Sort</code> (0,010 мс на 20 строк), а
+          агрегат по всей таблице читает все 200 000 строк — 23 мс.</li>
+        <li>Индекс — не всегда быстрее: на 10 строках планировщик выберет <code>Seq Scan</code>, а
+          запись становится дороже на каждый индекс.</li>
+      </ul>
+    </div>
+
+    <h2>Как это проверено</h2>
+    <p>Все планы и времена в главе — вывод стенда в контейнере <code>postgres:16</code>. Файл стенда:
+      <code>scripts/probe/sql/sql23-indexes-plan.sql</code>, запуск — <code>scripts/probe/sql/run.sh</code>
+      (нужен только Docker). Стенд создаёт схему, таблицу на 200 000 строк и проверяет 15 утверждений
+      этой главы, включая те, что звучат как «очевидно».</p>
+    <pre><code class="language-bash">bash scripts/probe/sql/run.sh                       # поднять postgres:16 и прогнать все SQL-стенды
+docker exec -it sqlprobe psql -U postgres -d probe  # зайти в базу стенда руками и смотреть планы</code></pre>
+    <p>Времена зависят от машины и от прогона: в разных запусках стенда <code>Seq Scan</code> занимал
+      от 16,9 до 17,0 мс, агрегат — от 22,9 до 23,0 мс. Строки в планах — <code>rows=20</code>,
+      <code>Rows Removed by Filter: 199980</code>, <code>Heap Blocks: exact=20</code> —
+      воспроизводятся одинаково, потому что данные в стенде детерминированные.</p>
+
     <div class="pager">
       <a href="ch22-measurements.html">← <span class="sp">Глава 22. Измерения и профилирование</span></a>
       <a href="ch24-db-connection.html"><span class="sp">Глава 24. Подключение к БД из .NET: ADO.NET и пул соединений</span> →</a>
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>
+
+
+
+
