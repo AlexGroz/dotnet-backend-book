@@ -58,6 +58,32 @@ while (await reader.ReadAsync(ct))                                              
         возвращают его в пул.</li>
       <li>Если соединение не возвращать (не вызвать <code>Dispose</code>), пул исчерпается — и сервис встанет.</li>
     </ul>
+    <p>Утечка выглядит невинно: метод вернул наружу уже открытое соединение, а закрывать его вызывающему
+      было нечем — и слот пула остался занятым.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// ✘ ПЛОХО: соединение уехало из метода наружу и в пул не вернулось
+static async Task&lt;NpgsqlConnection&gt; OpenAsync(string cs)   // метод обещает готовое соединение
+{
+    var conn = new NpgsqlConnection(cs);                     // объект соединения создан
+    await conn.OpenAsync();                                  // взяли слот из пула...
+    return conn;                                             // ...и отдали наружу — закрывать некому
+}
+
+await OpenAsync(cs);                                         // вызов без using: слот в пул не вернулся
+await OpenAsync(cs);                                         // и этот тоже — каждый такой вызов съедает по слоту</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// ✔ ХОРОШО: соединение живёт внутри await using — Dispose вернёт его в пул
+await using var conn = new NpgsqlConnection(cs);             // await using вызовет DisposeAsync в конце области
+await conn.OpenAsync();                                      // взяли слот из пула
+await using var cmd = new NpgsqlCommand("SELECT 1", conn);   // команда на этом же соединении
+await cmd.ExecuteScalarAsync();                              // запрос выполнен за миллисекунды
+// здесь соединение вернулось в пул — даже если выше было исключение</code></pre>
+    </div>
+    <p>Соединение возвращается в пул по <code>Dispose</code>, а не по выходу из метода: пока слот занят,
+      <code>OpenAsync</code> у остальных запросов ждёт свободное соединение из этого же пула. Когда
+      свободных не осталось, приходит <code>Timeout expired … obtaining a connection from the pool</code>
+      (первая строка таблицы симптомов ниже): сервис встал, хотя база и CPU свободны.</p>
     <div class="box danger">
       <span class="t">Главное правило</span>
       <p>Соединение нужно <strong>возвращать как можно быстрее</strong>. Держать его открытым, пока идут расчёты,
@@ -127,23 +153,24 @@ Multiplexing=true          -- (Npgsql) несколько команд чере�
       транзакция — только вокруг работы с БД, а подготовка и внешние вызовы — вне её.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// ✘ ПЛОХО: транзакция открыта, пока идут сетевые вызовы
-await using var tx = await db.Database.BeginTransactionAsync(ct);  // 1) взяли соединение из пула
-db.Orders.Add(order);                                              // 2) заказ в память (в БД ещё ничего)
-await db.SaveChangesAsync(ct);                                     // 3) INSERT, транзакция ОТКРЫТА
-await _payment.ChargeAsync(order.Id, ct);                          // 4) HTTP 300 мс…3 с, соединение занято
-await tx.CommitAsync(ct);                                          // 5) только теперь освободили
+await using var tx = await db.Database.BeginTransactionAsync(ct);   // 1) взяли соединение из пула
+db.Orders.Add(order);                                               // 2) заказ в память (в БД ещё ничего)
+await db.SaveChangesAsync(ct);                                      // 3) INSERT, транзакция ОТКРЫТА
+order.Total = await _pricing.CalculateAsync(order, ct);             // 4) HTTP: расчёт цены 300 мс…3 с — соединение занято
+await _payment.ChargeAsync(order.Id, ct);                           // 5) HTTP: оплата — соединение всё ещё занято
+await tx.CommitAsync(ct);                                           // 6) только теперь вернули его в пул
 
-// ✔ ХОРОШО: в транзакции — только работа с БД
-var total = await _pricing.CalculateAsync(order, ct);              // 1) расчёт — вне транзакции
-order.Total = total;                                                                                          // расчёт применили до транзакции
+// ✔ ХОРОШО: те же два вызова, но ни один из них не держит транзакцию
+var total = await _pricing.CalculateAsync(order, ct);               // 1) тот же расчёт — ДО транзакции, соединение не взято
+order.Total = total;                                                // 2) результат применили к заказу
 
-await using var tx2 = await db.Database.BeginTransactionAsync(ct); // 2) открыли транзакцию
-db.Orders.Add(order);                                              // 3) заказ
-db.Outbox.Add(OutboxMessage.For(order));                           // 4) событие — в ТОЙ ЖЕ транзакции
-await db.SaveChangesAsync(ct);                                     // 5) один пакет INSERT
-await tx2.CommitAsync(ct);                                         // 6) сразу закрыли — миллисекунды
+await using var tx2 = await db.Database.BeginTransactionAsync(ct);  // 3) соединение из пула взято только сейчас
+db.Orders.Add(order);                                               // 4) заказ
+db.Outbox.Add(OutboxMessage.For(order));                            // 5) событие «списать оплату» — в ТОЙ ЖЕ транзакции
+await db.SaveChangesAsync(ct);                                      // 6) один пакет INSERT
+await tx2.CommitAsync(ct);                                          // 7) сразу закрыли — миллисекунды
 
-// 7) событие отправит воркер из outbox (глава 33), уже без транзакции</code></pre>
+// 8) тот же _payment.ChargeAsync вызовет воркер по событию из outbox (глава 33) — уже без транзакции</code></pre>
     </div>
     <p><strong>Разбираем по шагам, кто что держит.</strong> Ключевая мысль: соединение из пула занято не
       «пока идёт запрос к базе», а <strong>пока открыта транзакция</strong> — от <code>BeginTransaction</code>
@@ -155,11 +182,13 @@ await tx2.CommitAsync(ct);                                         // 6) сра�
 шаг 2  Add(order)        → только в памяти, в БД ничего
 шаг 3  SaveChanges       → INSERT выполнен, но транзакция НЕ закоммичена:
                            строка не видна другим, блокировки на месте
-шаг 4  HTTP 300 мс…3 с   → всё это время:
-                           • соединение занято (другие запросы стоят в очереди пула)
+шаг 4  расчёт цены       → HTTP 300 мс…3 с, соединение занято всё это время
+шаг 5  оплата            → ещё один HTTP, соединение всё ещё занято
+                           и всё это время:
+                           • другие запросы стоят в очереди пула
                            • транзакция держит снимок → VACUUM не убирает мёртвые версии (bloat)
                            • строка заказа заблокирована для других операций
-шаг 5  Commit            → только теперь соединение вернулось в пул
+шаг 6  Commit            → только теперь соединение вернулось в пул
 
 Что это даёт под нагрузкой: пул на 20 соединений, 100 RPS, внешний вызов 1 с
 → 100 запросов в секунду хотят соединение, а оно освобождается через секунду:
@@ -172,7 +201,7 @@ await tx2.CommitAsync(ct);                                         // 6) сра�
   • Commit упал → деньги списаны, заказа нет.
 
 ✔ ХОРОШО: в транзакции только БД
-  • расчёт цены и платёж — ВНЕ транзакции (до неё);
+  • расчёт цены — ДО транзакции; оплата — в воркере по событию из outbox (тоже вне транзакции);
   • BeginTransaction → Add(order) → Add(outbox) → SaveChanges → Commit —
     всё это миллисекунды, соединение почти сразу возвращается в пул;
   • событие для соседей пишется В ТУ ЖЕ ТРАНЗАКЦИЮ (таблица outbox),
@@ -188,7 +217,7 @@ await tx2.CommitAsync(ct);                                         // 6) сра�
       <tbody>
         <tr><td>Сколько занято соединение</td><td>Всё время вызова платёжной системы</td><td>Миллисекунды записи</td></tr>
         <tr><td>Блокировки строк</td><td>Держатся, пока идёт сетевой запрос</td><td>Освобождаются сразу после коммита</td></tr>
-        <tr><td>Если платёж упал</td><td>Откат, но HTTP уже ушёл — данные разошлись</td><td>Транзакция вообще не открывалась</td></tr>
+        <tr><td>Если платёж упал</td><td>Откат, но HTTP уже ушёл — данные разошлись</td><td>Заказ сохранён, платёж повторит воркер</td></tr>
         <tr><td>Если упал коммит</td><td>Деньги списаны, заказа нет</td><td>Событие в outbox откатится вместе с заказом</td></tr>
         <tr><td>Под нагрузкой</td><td>Пул исчерпан, <code>idle in transaction</code>, растёт bloat</td><td>Пул свободен, VACUUM не блокирован</td></tr>
       </tbody>
@@ -244,12 +273,34 @@ B) одно соединение, без Complete()  → строки после
     <h3>Ловушка 2: два разных сервера — это уже распределённая транзакция</h3>
     <p>Два соединения к <em>одному</em> серверу в одном scope работают атомарно (проверено: без
       <code>Complete()</code> откатились обе вставки). А вот два <em>разных</em> сервера требуют
-      двухфазного коммита:</p>
+      двухфазного коммита. Код ниже — весь опыт; второй сервер отличается только строкой подключения:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">const string cs1 = "Host=server1;Database=app;Username=app;Password=***";   // сервер 1
+const string cs2 = "Host=server2;Database=app;Username=app;Password=***";   // сервер 2
+
+using (var scope = new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))   // одна ambient-транзакция
+{
+    await using var conn1 = new NpgsqlConnection(cs1);                      // соединение к серверу 1
+    await conn1.OpenAsync();                                                // присоединилось к ambient
+    await using var cmd1 = new NpgsqlCommand("INSERT INTO ledger VALUES (1)", conn1);   // вставка на сервере 1
+    await cmd1.ExecuteNonQueryAsync();                                      // выполнили — внутри транзакции
+
+    await using var conn2 = new NpgsqlConnection(cs2);                      // второе соединение — к серверу 2
+    await conn2.OpenAsync();                                                // открылось без ошибки
+    await using var cmd2 = new NpgsqlCommand("INSERT INTO ledger VALUES (2)", conn2);   // вставка на сервере 2
+    await cmd2.ExecuteNonQueryAsync();                                      // тоже выполнили — внутри той же транзакции
+
+    scope.Complete();                                                       // ✘ здесь нужен two-phase commit
+}</code></pre>
+    </div>
+    <p>Оба <code>OpenAsync</code> проходят молча — ошибка приходит только на <code>Complete()</code>,
+      когда транзакции нужно подготовить оба сервера:</p>
     <div class="codewrap">
       <pre><code class="language-text">2) два разных сервера в одном scope
+   шаг: Complete()
    TransactionAbortedException: The transaction has aborted.
    PostgresException: 55000: prepared transactions are disabled
-   строки на сервере 1: -</code></pre>
+   строк на server1: 0</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-sql">-- значение по умолчанию в PostgreSQL 16
