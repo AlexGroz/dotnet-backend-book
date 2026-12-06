@@ -87,6 +87,11 @@
     </div>
 
     <h2>LSP: принцип, который нарушает сама платформа</h2>
+    <p>Начнём с того, что ломается без этого принципа. Метод принимает базовый тип и работает по его
+      контракту, а на наследнике падает или врёт — при том, что вызывающий код ничего не нарушил. В рабочем
+      проекте это выглядит как исключение из метода, который вчера работал, или как результат, расходящийся
+      с тестом базового класса, и причину начинают искать не там, где она есть. Ниже два примера про одно
+      и то же: один даёт исключение, второй — тихо неверное число.</p>
     <p>Принцип подстановки Лисков звучит так: если функция принимает базовый тип, ей можно передать любой
       наследник, и она продолжит работать. Проверим на самом простом и самом старом примере — массивах.
       В C# массив ссылочного типа <strong>ковариантен</strong>: <code>string[]</code> можно присвоить
@@ -177,8 +182,13 @@ Area = 20</code></pre>
       <p>Убрать наследование: сделать <code>Square</code> отдельным типом с одним свойством <code>Side</code>,
         или оба типа сделать неизменяемыми (<code>readonly record struct</code>) и передавать размеры в
         конструктор. Пока классы изменяемы, наследник может «поправить» состояние, которое базовый тип считает
-        своим. Правило простое: <strong>наследник не должен усиливать предусловия и ослаблять
-        постусловия</strong>, а инвариант «стороны независимы» — это постусловие базового типа.</p>
+        своим.</p>
+      <p>То же правило простыми словами: <strong>наследник не должен требовать от вызывающего больше, чем
+        требовал базовый тип, и не должен обещать меньше.</strong> Базовый <code>Rectangle</code> обещает:
+        «ширину и высоту можно задать по отдельности, а площадь — их произведение». Квадрат это обещание
+        нарушил, не бросив ни одного исключения. В учебниках ту же мысль записывают суше — «не усиливать
+        предусловия и не ослаблять постусловия»: предусловие здесь — «ширина и высота задаются
+        независимо», постусловие — «площадь равна произведению сторон».</p>
     </div>
     <div class="box note">
       <span class="t">Тот же симптом в реальном коде</span>
@@ -192,80 +202,64 @@ Area = 20</code></pre>
 
 
     <h2>ISP: платформа сама разделяет «читать» и «менять»</h2>
-    <p>Принцип разделения интерфейсов говорит: не заставляйте реализацию отвечать на методы, которые ей не
-      нужны. В .NET это видно буквально — по составу <code>IList&lt;T&gt;</code> и
-      <code>IReadOnlyList&lt;T&gt;</code>. Стенд считает методы рефлексией — то есть спрашивает у самой
-      платформы, какие методы и свойства объявлены в типе, вместо того чтобы верить документации:</p>
+    <p>Начнём с того, что ломается без этого принципа. В проекте заводится один «универсальный» интерфейс
+      на все случаи — репозиторий с двадцатью методами или клиент внешнего сервиса «на все ручки». Дальше
+      каждый, кому нужна одна операция, тащит остальные: в тестах появляются заглушки, где девять методов
+      из десяти — <code>throw new NotImplementedException()</code>, а класс-реализация отвечает на вопросы,
+      которых ему никогда не задают. Ошибка в такой заглушке выясняется не при компиляции, а в тот момент,
+      когда кто-то всё-таки вызовет «лишний» метод.</p>
+    <p>В .NET этот принцип виден буквально — по составу двух родственных интерфейсов. Вот всё, что в них
+      есть; имена и числа взяты из прогона стенда (раздел «Весь стенд целиком»), а не из документации
+      по памяти:</p>
+    <table>
+      <thead><tr><th>Интерфейс</th><th>Что умеет</th><th>Имён методов</th></tr></thead>
+      <tbody>
+        <tr><td><code>IReadOnlyList&lt;T&gt;</code></td>
+          <td>только чтение: <code>Count</code>, индексатор <code>this[int]</code>,
+            <code>GetEnumerator</code></td>
+          <td>3</td></tr>
+        <tr><td><code>IList&lt;T&gt;</code></td>
+          <td>то же плюс <code>Add</code>, <code>Insert</code>, <code>Remove</code>, <code>RemoveAt</code>,
+            <code>Clear</code>, <code>IndexOf</code>, <code>Contains</code>, <code>CopyTo</code>,
+            <code>IsReadOnly</code> и запись через индексатор</td>
+          <td>13</td></tr>
+      </tbody>
+    </table>
+    <p>Откуда 13 против 3. <code>IList&lt;T&gt;</code> наследует <code>ICollection&lt;T&gt;</code> — там
+      <code>Add</code>, <code>Remove</code>, <code>Clear</code>, <code>Contains</code>, <code>CopyTo</code>,
+      <code>Count</code> и <code>IsReadOnly</code>; тот, в свою очередь, наследует
+      <code>IEnumerable&lt;T&gt;</code>, откуда берётся <code>GetEnumerator</code>. Сверху
+      <code>IList&lt;T&gt;</code> добавляет свои <code>IndexOf</code>, <code>Insert</code>,
+      <code>RemoveAt</code> и запись в индексатор. У <code>IReadOnlyList&lt;T&gt;</code> цепочка обрывается
+      на чтении: <code>Count</code> приходит из <code>IReadOnlyCollection&lt;T&gt;</code>, индексатор
+      объявлен в самом <code>IReadOnlyList&lt;T&gt;</code>, <code>GetEnumerator</code> — из
+      <code>IEnumerable&lt;T&gt;</code>. Имён в счёте больше, чем свойств, потому что для CLR свойство —
+      это метод: <code>Count</code> — это <code>get_Count</code>, а индексатор — пара <code>get_Item</code>
+      и <code>set_Item</code>. Отсюда в списке и появляются <code>get_Count</code>, <code>get_Item</code>,
+      <code>set_Item</code>.</p>
+    <p>Как это защищает код от случайного изменения: метод, которому список нужен только для чтения,
+      объявляет параметр <code>IReadOnlyList&lt;T&gt;</code> — и запись внутри него просто не компилируется,
+      потому что такого метода в типе нет:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// GetMethods() по интерфейсу в базовые интерфейсы НЕ заходит,
-// поэтому цепочку обходим через GetInterfaces()
-static HashSet&lt;string&gt; Members(Type t) =&gt;
-    t.GetInterfaces().Append(t)                               // сам интерфейс плюс все базовые
-        .SelectMany(i =&gt; i.GetMethods())                      // методы каждого интерфейса
-        .Select(m =&gt; m.Name)                                  // только имена
-        .ToHashSet();                                         // без повторов
-
-var listMembers = Members(typeof(IList&lt;int&gt;));                // состав IList&lt;T&gt; вместе с унаследованными
-var roListMembers = Members(typeof(IReadOnlyList&lt;int&gt;));      // состав IReadOnlyList&lt;T&gt;
-// Check — функция стенда: печатает «ok | что проверяли | подробность» и считает расхождения
-Check("в IList&lt;T&gt; есть Add",                                  // IList&lt;T&gt; наследует ICollection&lt;T&gt;, где объявлен Add
-    listMembers.Contains("Add"),                              // проверяем наличие имени
-    "имён методов: " + listMembers.Count + " (" + string.Join(", ", listMembers.OrderBy(x =&gt; x)) + ")");   // что нашлось
-Check("в IReadOnlyList&lt;T&gt; нет Add",                           // у «только читать» метода записи нет вовсе
-    !roListMembers.Contains("Add"),                           // проверяем отсутствие
-    "имён методов: " + roListMembers.Count + " (" + string.Join(", ", roListMembers.OrderBy(x =&gt; x)) + ")");   // что нашлось</code></pre>
-    </div>
-    <p>Реальный вывод программы — ровно эти два вызова:</p>
-    <div class="codewrap">
-      <pre><code class="language-text">ok     | в IList&lt;T&gt; есть Add | имён методов: 13 (Add, Clear, Contains, CopyTo, get_Count, get_IsReadOnly, get_Item, GetEnumerator, IndexOf, Insert, Remove, RemoveAt, set_Item)
-ok     | в IReadOnlyList&lt;T&gt; нет Add | имён методов: 3 (get_Count, get_Item, GetEnumerator)</code></pre>
-    </div>
-    <p>Откуда в списке «методов» взялись <code>get_Count</code>, <code>get_Item</code> и <code>set_Item</code>?
-      Потому что в C# <strong>свойство и индексатор — это не поля, а методы доступа</strong>:
-      <code>Count { get; }</code> компилируется в метод <code>get_Count()</code>, а индексатор
-      <code>this[int i]</code> — в свойство <code>Item</code> с параметром, то есть в
-      <code>get_Item(int)</code> и <code>set_Item(int, T)</code>. <code>Type.GetMethods()</code> возвращает
-      именно методы, поэтому аксессоры видны среди них. Стенд проверяет это отдельно:</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">var countOnIList = typeof(IList&lt;int&gt;).GetProperty("Count");        // прямой поиск по IList&lt;T&gt; — ничего
-var countBase = typeof(IList&lt;int&gt;).GetInterfaces()                 // обходим базовые интерфейсы
-    .Select(i =&gt; i.GetProperty("Count"))                           // ищем свойство Count в каждом
-    .FirstOrDefault(p =&gt; p is not null);                           // находим в ICollection&lt;T&gt;
-
-Check("свойство Count объявлено в базовом интерфейсе",              // та же ловушка, что и с методами
-    countOnIList is null &amp;&amp; countBase is not null,                 // на IList&lt;T&gt; — null, на базовом — есть
-    "IList: " + (countOnIList?.PropertyType.Name ?? "null") + ", база: " + countBase!.PropertyType.Name);   // null, int
-
-Check("get_Count — метод доступа к свойству",                       // аксессоры помечены как специальные
-    countBase!.GetGetMethod()!.IsSpecialName,                      // IsSpecialName = True
-    "IsSpecialName: " + countBase!.GetGetMethod()!.IsSpecialName); // True
-
-Check("индексатор — свойство Item с одним параметром",              // this[int] компилируется в Item
-    typeof(IList&lt;int&gt;).GetProperty("Item")!.GetIndexParameters().Length == 1,   // у него ровно один параметр
-    "параметров у Item: " + typeof(IList&lt;int&gt;).GetProperty("Item")!.GetIndexParameters().Length);   // 1</code></pre>
+      <pre><code class="language-csharp">static decimal Total(IReadOnlyList&lt;decimal&gt; prices)          // параметр обещает только чтение
+{
+    prices.Add(1m);                                            // попытка записи — ошибка компиляции
+    decimal sum = 0;                                           // накопитель суммы
+    foreach (var p in prices) sum += p;                        // Count и перебор в интерфейсе есть
+    return sum;                                                // вернули сумму
+}</code></pre>
     </div>
     <div class="codewrap">
-      <pre><code class="language-text">ok     | свойство Count объявлено в базовом интерфейсе | IList: null, база: Int32
-ok     | get_Count — метод доступа к свойству | IsSpecialName: True
-ok     | индексатор — свойство Item с одним параметром | параметров у Item: 1</code></pre>
+      <pre><code class="language-text">error CS1061: 'IReadOnlyList&lt;decimal&gt;' does not contain a definition for 'Add' and no accessible extension method 'Add' accepting a first argument of type 'IReadOnlyList&lt;decimal&gt;' could be found (are you missing a using directive or an assembly reference?)</code></pre>
     </div>
-    <p>Читается так: <code>GetProperty("Count")</code> на <code>IList&lt;int&gt;</code> возвращает
-      <code>null</code> (свойство объявлено выше по цепочке, в <code>ICollection&lt;T&gt;</code>), а на базовом
-      интерфейсе находится и имеет тип <code>Int32</code>. Аксессор <code>get_Count</code> помечен
-      <code>IsSpecialName = True</code> — признак «сгенерирован компилятором для свойства», а не отдельный
-      метод. У <code>Item</code> ровно один параметр — индекс, поэтому в списке есть
-      <code>get_Item</code> и <code>set_Item</code>.</p>
     <ul>
-      <li><strong>13 имён против 3</strong> — <code>IList&lt;T&gt;</code> наследует <code>ICollection&lt;T&gt;</code>
-        (там <code>Add</code>, <code>Remove</code>, <code>Clear</code>) и добавляет свои
-        <code>IndexOf</code>, <code>Insert</code>, <code>RemoveAt</code>. У <code>IReadOnlyList&lt;T&gt;</code>
-        остаётся ровно чтение: <code>Count</code>, индексатор и <code>GetEnumerator</code>.</li>
-      <li>Это и есть ISP в исполнении платформы: метод, которому нужен только перебор, принимает
-        <code>IReadOnlyList&lt;T&gt;</code> или <code>IEnumerable&lt;T&gt;</code> и не получает права на запись
-        — не потому что «так красивее», а потому что метода <code>Add</code> в типе нет вовсе.</li>
-      <li><strong>Приставка <code>ok</code> и текст названия</strong> — из функции <code>Check</code> стенда, а
-        не из кода примера: она печатает «ok / ПРОВАЛ», название проверки и подробность. Поэтому вывод
-        совпадает с кодом построчно: два вызова — две строки.</li>
+      <li>Запрет записан в типе параметра, поэтому ошибка приходит на сборке, а не в проде: «этот список
+        не трогать» перестаёт быть договорённостью на словах.</li>
+      <li>Метод по-прежнему принимает обычный <code>List&lt;decimal&gt;</code>: <code>List&lt;T&gt;</code>
+        реализует оба интерфейса (в стенде это проверка «<code>List&lt;int&gt;</code> реализует оба
+        интерфейса»), так что сужение параметра ничего не ломает у вызывающих.</li>
+      <li>Внутри остаётся только то, что нужно для суммы: <code>Count</code>, индексатор и перебор —
+        ни одной операции, которая меняет чужой список.</li>
     </ul>
     <p>Второй пример — <code>Stream</code>, который честно сообщает, что умеет:</p>
     <div class="codewrap">
@@ -294,6 +288,10 @@ stdout: CanRead=False, CanWrite=True</code></pre>
 
 
     <h2>S: одна причина изменения — и как её искать</h2>
+    <p>Начнём с того, что ломается без этого принципа. Класс считает скидку и сам же печатает счёт — и при
+      первом изменении макета счёта править приходится файл с расчётом, а тест на формулу падает от нового
+      заголовка. Постепенно появляется «страшный» класс, к которому боятся прикасаться, и правки разных
+      людей начинают мешать друг другу. Цена — не «некрасивый код», а скорость работы команды.</p>
     <p>Формулировка «у класса должна быть одна причина изменения» бесполезна, пока не сказано, что считать
       причиной. Рабочее уточнение: <strong>причина изменения — это человек или отдел, который приходит с
       требованием</strong>. Бухгалтерия просит изменить ставку налога, маркетинг — текст письма, DBA — набор
@@ -325,6 +323,11 @@ stdout: CanRead=False, CanWrite=True</code></pre>
     </div>
 
     <h2>O: открыт для расширения, закрыт для изменения</h2>
+    <p>Начнём с того, что ломается без этого принципа. Каждое новое требование — «ещё один тариф», «ещё
+      один способ оплаты» — превращается в правку готового метода, а не в новый файл: строка добавляется
+      вплотную к работающему коду, и ошибка рядом ломает соседние варианты. Компилятор молчит, потому что
+      выбор идёт по строке, а забытый вариант находит клиент в проде. Чем больше требований через такой
+      метод прошло, тем страшнее в него смотреть.</p>
     <p>Нарушение видно по коду, который растёт при каждом новом требовании. Типичный пример — расчёт скидки
       по строковому типу клиента:</p>
     <div class="codewrap">
@@ -374,6 +377,10 @@ public sealed class PercentDiscount : IDiscountPolicy                // реал
 
 
     <h2>D: зависимость направлена на абстракцию</h2>
+    <p>Начнём с того, что ломается без этого принципа. Сервис расчёта скидки сам создаёт внутри себя
+      отправитель писем — и тест на формулу «1000 минус 20 %» теперь требует живого SMTP, а замена
+      почтового провайдера означает правку бизнес-логики. Признак нарушения простой: чтобы проверить
+      арифметику, нужно поднять пол-системы.</p>
     <p>Инверсия зависимостей — единственный из пяти принципов, у которого есть проверяемое следствие: какой
       тип стоит в подписи конструктора и можно ли подменить реализацию, не трогая вызывающий код. Стенд
       проверяет и то, и другое:</p>
@@ -535,8 +542,9 @@ ok     | одна и та же строка кода даёт разные су�
         <li>Квадрат, выданный за прямоугольник, даёт площадь <strong>16 вместо 20</strong>: контракт базового
           типа нарушил наследник, а не вызывающий код.</li>
         <li>ISP в .NET виден по составу интерфейсов: <code>IList&lt;T&gt;</code> — 13 имён вместе с
-          унаследованными, <code>IReadOnlyList&lt;T&gt;</code> — 3. Плюс ловушка рефлексии:
-          <code>GetMethods()</code> по интерфейсу базовые интерфейсы не видит.</li>
+          унаследованными, <code>IReadOnlyList&lt;T&gt;</code> — 3. Метод с параметром
+          <code>IReadOnlyList&lt;T&gt;</code> физически не может вызвать <code>Add</code>: компилятор
+          отвечает ошибкой CS1061.</li>
         <li>DIP проверяется подписью конструктора: тип параметра — интерфейс, и подмена реализации меняет
           результат (1000 и 800 на одной и той же строке кода).</li>
         <li>Цена принципов реальна: интерфейс на каждый класс, наследники с <code>NotSupportedException</code>
