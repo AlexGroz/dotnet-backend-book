@@ -25,7 +25,7 @@
 
     <h2>Настройки consumer'а</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">var config = new ConsumerConfig
+      <pre><code class="language-csharp">var config = new ConsumerConfig                       // все настройки клиента в одном объекте
 {
     BootstrapServers = "localhost:9092",          // точка входа в кластер
     GroupId          = "orders-workers",          // имя группы: по нему хранятся оффсеты
@@ -60,7 +60,7 @@
     <div class="codewrap">
       <pre><code class="language-csharp">using Confluent.Kafka;                                   // ConsumerConfig, ConsumerBuilder, ConsumeResult
 
-var config = new ConsumerConfig
+var config = new ConsumerConfig                       // все настройки клиента в одном объекте
 {
     BootstrapServers = "localhost:9092",                 // адрес брокера
     GroupId          = "orders-workers",                 // группа: под ней будут храниться оффсеты
@@ -73,13 +73,13 @@ using var consumer = new ConsumerBuilder&lt;string, string&gt;(config).Build(); 
 consumer.Subscribe("orders");                            // подписка на топик целиком (все партиции)
 
 var idleUntil = DateTime.UtcNow.AddSeconds(10);          // первая подписка ждёт ребаланс — даём до 10 с
-while (DateTime.UtcNow &lt; idleUntil)
+while (DateTime.UtcNow &lt; idleUntil)                  // читаем, пока не истекло окно ожидания
 {
     var cr = consumer.Consume(TimeSpan.FromMilliseconds(200)); // null, если за 200 мс ничего не пришло
-    if (cr is null)
+    if (cr is null)                                   // за 200 мс ничего не пришло
         continue;                                        // ждём дальше, пока не истечёт окно
 
-    Console.WriteLine($"got key={cr.Message.Key} partition={cr.Partition.Value} offset={cr.Offset.Value}");
+    Console.WriteLine($"got key={cr.Message.Key} partition={cr.Partition.Value} offset={cr.Offset.Value}");   // что и откуда
     consumer.Commit(cr);                                 // сдвинуть оффсет группы: сообщение обработано
     idleUntil = DateTime.UtcNow.AddSeconds(2);           // после сообщения ждём тишины 2 с
 }
@@ -101,7 +101,7 @@ got key=order-2 partition=0 offset=0</code></pre>
       <pre><code class="language-csharp">using System.Text;                                      // Encoding.UTF8 — разобрать байты заголовка
 using Confluent.Kafka;                                  // ConsumerConfig, ConsumerBuilder, ConsumeResult
 
-var config = new ConsumerConfig
+var config = new ConsumerConfig                       // все настройки клиента в одном объекте
 {
     BootstrapServers = "localhost:9092",                // адрес брокера
     GroupId          = "fields-demo",                   // своя группа: оффсета нет, читаем с начала
@@ -114,7 +114,7 @@ using var consumer = new ConsumerBuilder&lt;string, string&gt;(config).Build(); 
 consumer.Subscribe("orders");                           // подписка на все партиции топика
 
 var cr = consumer.Consume(TimeSpan.FromSeconds(10));    // одно сообщение; null — если 10 с ничего не пришло
-if (cr is null) { Console.WriteLine("no messages"); return; }
+if (cr is null) { Console.WriteLine("no messages"); return; }   // за 10 с ничего не пришло — выходим
 
 Console.WriteLine($"cr.Topic={cr.Topic} cr.Partition={cr.Partition.Value} cr.Offset={cr.Offset.Value}"); // откуда прочитано
 Console.WriteLine($"cr.Message.Key={cr.Message.Key} cr.Message.Value={cr.Message.Value}");              // что прочитано
@@ -124,7 +124,7 @@ Console.WriteLine($"headers count={cr.Message.Headers.Count} trace={Encoding.UTF
 Console.WriteLine($"cr.IsPartitionEOF={cr.IsPartitionEOF}");                                            // признак конца партиции
 
 consumer.Commit(cr);                                    // сохранить позицию: offset + 1
-Console.WriteLine("committed");</code></pre>
+Console.WriteLine("committed");                                                                         // коммит выполнен</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-text">cr.Topic=orders cr.Partition=2 cr.Offset=0
@@ -173,8 +173,7 @@ committed</code></pre>
 # --describe               — показать состояние группы по партициям (ничего не менять)
 # --group orders-workers   — имя группы; то же значение, что GroupId в коде потребителя
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
-docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
-  --describe --group orders-workers
+docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group orders-workers
 # Что означает каждая колонка:
 #   CURRENT-OFFSET — последний закоммиченный оффсет: следующее сообщение, которое группа прочитает
 #   LOG-END-OFFSET — сколько записей в партиции всего (следующий оффсет для записи)
@@ -201,8 +200,7 @@ docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:90
 
 # --describe --entity-type brokers --entity-name 1 --all — настройки брокера 1 целиком
 # grep offsets.topic.num.partitions — оставить только число партиций служебного топика
-docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 \
-  --describe --entity-type brokers --entity-name 1 --all | grep offsets.topic.num.partitions
+docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type brokers --entity-name 1 --all | grep offsets.topic.num.partitions
 # offsets.topic.num.partitions=50   ... DEFAULT_CONFIG:offsets.topic.num.partitions=50</code></pre>
     </div>
 
@@ -231,13 +229,10 @@ docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9
 # --property parse.key=true — первая часть строки это ключ
 # --property key.separator=: — разделитель ключа и значения (по умолчанию табуляция)
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
-printf 'order-4:{"id":4}\norder-5:{"id":5}\norder-6:{"id":6}\n' | docker exec -i kafka \
-  /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders \
-  --property parse.key=true --property key.separator=:
+printf 'order-4:{"id":4}\norder-5:{"id":5}\norder-6:{"id":6}\n' | docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders --property parse.key=true --property key.separator=:
 
 # --describe --group orders-workers — снова смотрим оффсеты и lag: три сообщения ещё не прочитаны
-docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
-  --describe --group orders-workers
+docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group orders-workers
 # Consumer group 'orders-workers' has no active members.
 # GROUP           TOPIC   PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG  CONSUMER-ID  HOST  CLIENT-ID
 # orders-workers  orders  0          1               2               1    -            -     -
@@ -266,26 +261,26 @@ docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server loc
     <div class="codewrap">
       <pre><code class="language-csharp">static ConsumerConfig Cfg() =&gt; new()                 // одинаковая конфигурация для обоих
 {
-    BootstrapServers = "localhost:9092",
+    BootstrapServers = "localhost:9092",              // адрес брокера
     GroupId          = "assign-demo",                 // одна группа — значит делят партиции
-    AutoOffsetReset  = AutoOffsetReset.Earliest,
-    EnableAutoCommit = false,
+    AutoOffsetReset  = AutoOffsetReset.Earliest,      // без коммита — с начала
+    EnableAutoCommit = false,                         // коммитить не будем вовсе
 };
 
-using var c1 = new ConsumerBuilder&lt;string, string&gt;(Cfg()).Build();
-using var c2 = new ConsumerBuilder&lt;string, string&gt;(Cfg()).Build();
-c1.Subscribe("orders");
-c2.Subscribe("orders");
+using var c1 = new ConsumerBuilder&lt;string, string&gt;(Cfg()).Build();   // первый участник группы
+using var c2 = new ConsumerBuilder&lt;string, string&gt;(Cfg()).Build();   // второй участник той же группы
+c1.Subscribe("orders");                                 // подписка: партиции назначит координатор
+c2.Subscribe("orders");                                 // вторая подписка запускает ребаланс
 
 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10)); // даём время на ребаланс
-while (!cts.IsCancellationRequested)
+while (!cts.IsCancellationRequested)                     // десять секунд на ребаланс
 {
     c1.Consume(100);                                  // опрос обязателен: он же держит участие в группе
-    c2.Consume(100);
+    c2.Consume(100);                                  // второй тоже обязан опрашивать
 }
 
-Console.WriteLine($"c1: {string.Join(",", c1.Assignment.Select(p =&gt; p.Partition.Value))}");
-Console.WriteLine($"c2: {string.Join(",", c2.Assignment.Select(p =&gt; p.Partition.Value))}");</code></pre>
+Console.WriteLine($"c1: {string.Join(",", c1.Assignment.Select(p =&gt; p.Partition.Value))}");   // что досталось первому
+Console.WriteLine($"c2: {string.Join(",", c2.Assignment.Select(p =&gt; p.Partition.Value))}");   // что досталось второму</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-text">c1: 2

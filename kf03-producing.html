@@ -41,7 +41,7 @@ dotnet add package Confluent.Kafka
     <h2>Настройки producer'а</h2>
     <p>Конфигурация — обычный объект; каждая настройка отвечает на свой вопрос:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var config = new ProducerConfig
+      <pre><code class="language-csharp">var config = new ProducerConfig                    // все настройки клиента в одном объекте
 {
     BootstrapServers  = "localhost:9092",   // точка входа: адрес любого брокера кластера
     ClientId          = "orders-producer",  // имя клиента в логах брокера и в метриках
@@ -87,17 +87,17 @@ var config = new ProducerConfig                          // все настро�
 
 using var producer = new ProducerBuilder&lt;string, string&gt;(config).Build(); // ключ и значение — строки
 
-for (int i = 1; i &lt;= 3; i++)
+for (int i = 1; i &lt;= 3; i++)                            // три сообщения: по одному на итерацию
 {
     var msg = new Message&lt;string, string&gt; { Key = $"order-{i}", Value = $"{{\"id\":{i}}}" }; // ключ задаёт партицию
     try
     {
         var dr = await producer.ProduceAsync("orders", msg);   // ждём отчёт о доставке этого сообщения
-        Console.WriteLine($"delivered: key={msg.Key} partition={dr.Partition.Value} offset={dr.Offset.Value}");
+        Console.WriteLine($"delivered: key={msg.Key} partition={dr.Partition.Value} offset={dr.Offset.Value}");   // куда легло
     }
     catch (ProduceException&lt;string, string&gt; e)               // брокер не принял или истёк таймаут
     {
-        Console.WriteLine($"failed: key={msg.Key} error={e.Error.Reason}");
+        Console.WriteLine($"failed: key={msg.Key} error={e.Error.Reason}");   // причина отказа
     }
 }
 
@@ -154,13 +154,13 @@ delivered: key=order-3 partition=2 offset=0</code></pre>
     <p>Проверено, что идемпотентность действительно требует <code>Acks.All</code>: клиент не даёт собрать
       несовместимую конфигурацию:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var bad = new ProducerConfig
+      <pre><code class="language-csharp">var bad = new ProducerConfig                        // заведомо несовместимая конфигурация
 {
-    BootstrapServers  = "localhost:9092",
-    Acks              = Acks.None,     // несовместимо с идемпотентностью
-    EnableIdempotence = true,
+    BootstrapServers  = "localhost:9092",           // адрес брокера
+    Acks              = Acks.None,                  // несовместимо с идемпотентностью
+    EnableIdempotence = true,                       // требует Acks.All — сейчас конфликт
 };
-using var p = new ProducerBuilder&lt;string, string&gt;(bad).Build();</code></pre>
+using var p = new ProducerBuilder&lt;string, string&gt;(bad).Build();   // здесь клиент и откажет</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-text">InvalidOperationException: `acks` must be set to `all` when `enable.idempotence` is true</code></pre>
@@ -238,7 +238,7 @@ producer.Produce("orders", msg, report =&gt;
 
 // Flush возвращает число сообщений, которые не удалось доставить за отведённое время
 int left = producer.Flush(TimeSpan.FromSeconds(5));
-Console.WriteLine($"in flight after flush: {left}");</code></pre>
+Console.WriteLine($"in flight after flush: {left}");   // 0 — всё доставлено</code></pre>
     </div>
     <p>Правило простое: <strong>ждём подтверждения пачкой, а не по одному</strong>. <code>Flush</code> перед
       остановкой процесса обязателен — иначе очередь клиента потеряется вместе с процессом.</p>

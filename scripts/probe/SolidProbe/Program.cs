@@ -84,6 +84,25 @@ Check("List<int> реализует оба интерфейса",               
     ViaIList().Count == ViaReadOnly().Count,                                         // оба приведения видят один и тот же список
     "оба приведения работают");                                                      // что проверяли
 
+// Имена get_Count / get_Item в списке — это методы доступа к свойствам, а не отдельные операции
+var countOnIList = typeof(IList<int>).GetProperty("Count");                         // прямой поиск по IList<T> — ничего
+var countBase = typeof(IList<int>).GetInterfaces()                                  // обходим базовые интерфейсы
+    .Select(i => i.GetProperty("Count"))                                            // ищем свойство Count в каждом
+    .FirstOrDefault(p => p is not null);                                            // находим в ICollection<T>
+Check("свойство Count объявлено в базовом интерфейсе",                               // та же ловушка, что с методами
+    countOnIList is null && countBase is not null,                                   // на IList<T> — null, на базовом — есть
+    "IList: " + (countOnIList?.PropertyType.Name ?? "null") + ", база: " + countBase!.PropertyType.Name);   // null, int
+
+Check("get_Count — метод доступа к свойству",                                        // аксессоры помечены как специальные
+    countBase!.GetGetMethod()!.IsSpecialName,                                        // IsSpecialName = True
+    "IsSpecialName: " + countBase!.GetGetMethod()!.IsSpecialName);                   // True
+
+Check("индексатор — свойство Item с одним параметром",                               // this[int] компилируется в Item
+    typeof(IList<int>).GetProperty("Item")!.GetIndexParameters().Length == 1,         // у него ровно один параметр — индекс
+    "параметров у Item: " + typeof(IList<int>).GetProperty("Item")!.GetIndexParameters().Length);   // 1
+
+
+
 // Два приведения одного и того же списка к разным интерфейсам
 static List<int> ViaIList()
 {

@@ -34,9 +34,7 @@
 # --all                   — все настройки, включая унаследованные, с источником значения (synonyms)
 # | grep -E '...'         — оставить в выводе четыре нужные строки
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
-docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 \
-  --describe --entity-type topics --entity-name orders --all \
-  | grep -E 'retention.ms|retention.bytes|cleanup.policy|segment.bytes'
+docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type topics --entity-name orders --all | grep -E 'retention.ms|retention.bytes|cleanup.policy|segment.bytes'
 # cleanup.policy=delete     ... DEFAULT_CONFIG:log.cleanup.policy=delete
 # retention.bytes=-1        ... DEFAULT_CONFIG:log.retention.bytes=-1
 # retention.ms=604800000    ... synonyms={}   &lt;- вычислено из log.retention.hours=168
@@ -69,13 +67,11 @@ docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9
 # --entity-name orders     — какого именно топика
 # --add-config retention.ms=60000 — переопределить настройку: хранить записи одну минуту
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
-docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 \
-  --alter --entity-type topics --entity-name orders --add-config retention.ms=60000
+docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type topics --entity-name orders --add-config retention.ms=60000
 # Completed updating config for topic orders.   — ответ брокера: настройка применена
 
 # --describe … --all | grep retention.ms — проверяем результат: значение стало динамическим
-docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 \
-  --describe --entity-type topics --entity-name orders --all | grep retention.ms
+docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type topics --entity-name orders --all | grep retention.ms
 # retention.ms=60000 ... synonyms={DYNAMIC_TOPIC_CONFIG:retention.ms=60000}</code></pre>
     </div>
     <div class="box warn">
@@ -97,10 +93,7 @@ docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9
 # --config min.cleanable.dirty.ratio=0.01 — чистить сегмент, как только в нём 1% «мусора»
 # --config можно повторять: каждый раз одна настройка «имя=значение»
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
-docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
-  --create --topic state --partitions 1 --replication-factor 1 \
-  --config cleanup.policy=compact --config segment.bytes=4096 \
-  --config min.cleanable.dirty.ratio=0.01
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic state --partitions 1 --replication-factor 1 --config cleanup.policy=compact --config segment.bytes=4096 --config min.cleanable.dirty.ratio=0.01
 
 # --describe --topic state — проверяем, что настройки применились (строка Configs)
 docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic state
@@ -117,12 +110,10 @@ docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:90
 # --topic state            — в какой топик писать
 # --property parse.key=true / key.separator=: — ключ и значение разделены двоеточием
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
-for r in $(seq 0 9); do
-  for i in $(seq 0 39); do echo "a$((i % 5)):v$r$i"; done | \
-    docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh \
-      --bootstrap-server localhost:9092 --topic state \
-      --property parse.key=true --property key.separator=:
-done
+for r in $(seq 0 9); do                            # внешний цикл: десять пачек
+  # строки пачки уходят на stdin утилиты публикации
+  for i in $(seq 0 39); do echo "a$((i % 5)):v$r$i"; done | docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic state --property parse.key=true --property key.separator=:
+done                                               # конец внешнего цикла
 
 # сколько всего записано: без --time утилита печатает latest — следующий оффсет для записи
 docker exec kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --topic state
@@ -135,8 +126,7 @@ docker exec kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localho
 # --timeout-ms 8000        — выйти, если 8 секунд не пришло ни одного нового сообщения
 # --property print.key / print.offset — печатать ключ и оффсет каждой записи
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
-docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
-  --topic state --from-beginning --timeout-ms 8000 --property print.key=true --property print.offset=true
+docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic state --from-beginning --timeout-ms 8000 --property print.key=true --property print.offset=true
 # ...
 # Offset:395  a0  v935
 # Offset:396  a1  v936
@@ -199,8 +189,7 @@ docker exec kafka ls -l /tmp/kraft-combined-logs/state-0
 
 # 1) отставание групп: LAG = LOG-END-OFFSET - CURRENT-OFFSET (глава 4)
 # --describe — оффсеты и отставание по партициям; --group orders-workers — какую группу смотреть
-docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
-  --describe --group orders-workers
+docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group orders-workers
 # Consumer group 'orders-workers' has no active members.   &lt;- сейчас никто не читает: это не ошибка
 # GROUP           TOPIC   PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG  CONSUMER-ID  HOST  CLIENT-ID
 # orders-workers  orders  0          1               2               1    -            -     -
@@ -210,21 +199,18 @@ docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server loc
 
 # 2) состояние групп: Empty — участников нет, Stable — читают
 # --all-groups — все группы кластера, а не одна; --state — добавить колонку состояния
-docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
-  --describe --all-groups --state
+docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --all-groups --state
 # GROUP           COORDINATOR (ID)   ASSIGNMENT-STRATEGY  STATE   #MEMBERS
 # orders-workers  localhost:9092 (1)                      Empty   0
 
 # 3) партиции, у которых реплики отстали от лидера: пусто — всё синхронно
 # --under-replicated-partitions — фильтр к --describe: показать только недореплицированные партиции
-docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
-  --describe --under-replicated-partitions
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --under-replicated-partitions
 # (пусто)
 
 # 4) размер партиций на диске
 # --describe — показать данные; --topic-list orders — по каким топикам (через запятую)
-docker exec kafka /opt/kafka/bin/kafka-log-dirs.sh --bootstrap-server localhost:9092 \
-  --describe --topic-list orders
+docker exec kafka /opt/kafka/bin/kafka-log-dirs.sh --bootstrap-server localhost:9092 --describe --topic-list orders
 # Querying brokers for log directories information     &lt;- прогресс самой утилиты, а не данные
 # Received log directory information from brokers 1    &lt;- от какого брокера пришёл ответ
 # тот же JSON, что в разделе «Сегменты на диске»: топик с тех пор не менялся
@@ -265,6 +251,81 @@ docker exec kafka /opt/kafka/bin/kafka-log-dirs.sh --bootstrap-server localhost:
       партиций. Lag удобнее брать из CLI или Admin API: он считается по данным кластера, а не клиента, и
       виден даже когда потребитель лежит.</p>
 
+
+    <h2>Отказ брокера: лидер переезжает, ISR сужается</h2>
+    <p>Репликация нужна ради этого опыта, и увидеть его можно только на кластере. Стенд — трёхброкерный
+      <code>scripts/probe/kafka/run.sh</code>; четвёртый и пятый опыты гасят брокера, который ведёт партицию 2,
+      ждут пятнадцать секунд и описывают топик заново.</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># кто лидер партиции 2: номер брокера виден в выводе --describe
+docker exec kafka1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka1:9092 --describe --topic orders
+#   Topic: orders  Partition: 2  Leader: 3  Replicas: 3,1,2  Isr: 3,1,2  Elr:  LastKnownElr:
+# останавливаем именно его — имитируем отказ машины
+docker stop kafka3
+# пятнадцать секунд: контроллер замечает пропажу и выбирает нового лидера из Isr
+sleep 15
+# описываем топик заново: кто теперь лидер и кто остался синхронным
+docker exec kafka1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka1:9092 --describe --topic orders
+#   Topic: orders  Partition: 0  Leader: 1  Replicas: 1,2,3  Isr: 1,2    Elr:  LastKnownElr:
+#   Topic: orders  Partition: 1  Leader: 2  Replicas: 2,3,1  Isr: 2,1    Elr:  LastKnownElr:
+#   Topic: orders  Partition: 2  Leader: 1  Replicas: 3,1,2  Isr: 1,2    Elr:  LastKnownElr:
+# --under-replicated-partitions — фильтр к --describe: только партиции, потерявшие копию
+docker exec kafka1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka1:9092 --describe --under-replicated-partitions
+# недокопированных партиций orders: 3
+# запись продолжает работать: пишем ещё одно сообщение
+printf 'k7:g\n' | docker exec -i kafka1 /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka1:9092 --topic orders --property parse.key=true --property key.separator=:
+# смотрим оффсеты: в какой партиции прибавилось
+docker exec kafka1 /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server kafka1:9092 --topic orders
+# orders:0:2      — было 2, осталось 2
+# orders:1:4      — было 3, стало 4: новое сообщение легло в партицию 1
+# orders:2:1      — было 1, осталось 1</code></pre>
+    </div>
+    <p>Что произошло по шагам:</p>
+    <ul>
+      <li><strong>Лидер партиции 2 сменился:</strong> был брокер 3, стал брокер 1. Клиенты об этом не
+        спрашивают — они получают новые метаданные от любого живого брокера и переподключаются сами.</li>
+      <li><strong><code>Isr</code> сузился до двух брокеров</strong> во всех партициях: у каждой была копия на
+        брокере 3, и он выпал из синхронного набора.</li>
+      <li><strong>Недокопированных партиций — 3:</strong> все три партиции потеряли по реплике. Счётчик
+        <code>--under-replicated-partitions</code> показывает именно это, а не «сколько данных потеряно».</li>
+      <li><strong>Запись не остановилась:</strong> <code>acks=all</code> подтверждают лидер и хотя бы одна
+        синхронная реплика. Пока <code>Isr</code> не меньше <code>min.insync.replicas</code> (в стенде
+        настройка не задана, значит действует значение по умолчанию), producer работает.</li>
+    </ul>
+    <div class="codewrap">
+      <pre><code class="language-bash"># какие настройки действуют у топика orders: ищем две, отвечающие за надёжность
+docker exec kafka1 /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka1:9092 --describe --entity-type topics --entity-name orders --all | grep -E 'min.insync.replicas|unclean.leader'
+# min.insync.replicas=1                  ... DEFAULT_CONFIG:min.insync.replicas=1
+# unclean.leader.election.enable=false   ... DEFAULT_CONFIG:unclean.leader.election.enable=false</code></pre>
+    </div>
+    <p>Обе настройки в стенде — значения по умолчанию: <code>min.insync.replicas=1</code>, то есть порог не
+      мешает записи при двух живых репликах, а <code>unclean.leader.election.enable=false</code>, то есть лидер
+      выбирается только из <code>Isr</code>. В проде первое значение поднимают до 2: тогда запись считается
+      успешной, только когда её подтвердили две синхронные копии, и при их нехватке producer получает отказ
+      вместо тихой потери надёжности.</p>
+    <p>Возвращаем брокера и смотрим, как восстанавливается синхронный набор:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># поднимаем брокера обратно: он читает свой журнал и догоняет лидеров
+docker start kafka3
+# ждём, пока все партиции снова окажутся с тремя репликами в Isr, и описываем топик
+docker exec kafka1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka1:9092 --describe --topic orders
+#   Topic: orders  Partition: 0  Leader: 1  Replicas: 1,2,3  Isr: 1,2,3  Elr:  LastKnownElr:
+#   Topic: orders  Partition: 1  Leader: 2  Replicas: 2,3,1  Isr: 2,1,3  Elr:  LastKnownElr:
+#   Topic: orders  Partition: 2  Leader: 1  Replicas: 3,1,2  Isr: 1,2,3  Elr:  LastKnownElr:
+# повторяем проверку недокопированных партиций
+docker exec kafka1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka1:9092 --describe --under-replicated-partitions
+# недокопированных партиций orders: 0</code></pre>
+    </div>
+    <p>Лидером партиции 2 остался брокер 1, а не вернувшийся брокер 3: Kafka не переизбирает лидера без
+      нужды, чтобы не дёргать клиентов. Главное здесь другое — <strong>лидер это роль, а не свойство
+      брокера</strong>: один и тот же узел может вести одну партицию и быть репликой другой.</p>
+    <div class="box warn">
+      <span class="t">Отказ, который данные всё-таки теряет</span>
+      <p>ISR восстанавливается потому, что новый лидер выбирается только из синхронных реплик
+        (<code>unclean.leader.election.enable=false</code>). Если разрешить выбирать отставшую реплику, кластер
+        вернётся в строй быстрее — но записи, которые были только на упавшем лидере, исчезнут. Поэтому в проде
+        этот флаг оставляют выключенным: лучше подождать, чем потерять подтверждённое.</p>
+    </div>
 
     <h2>Чек-лист перед продакшеном</h2>
     <ul>

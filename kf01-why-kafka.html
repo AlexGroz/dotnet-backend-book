@@ -139,20 +139,24 @@ docker exec kafka /opt/kafka/bin/kafka-topics.sh --version
         означает единственную копию партиции: потеря брокера — потеря данных. Для продакшена нужны минимум три
         брокера и фактор репликации 3 (глава 5).</p>
     </div>
+    <p>Стендов в книге два, и они не мешают друг другу. Одиночный контейнер <code>kafka</code> (он же —
+      контейнер глав 1–4) нужен для простых опытов: там видны оффсеты и партиции, но все роли исполняет один
+      брокер. Для глав 2 и 5 есть кластер из трёх брокеров: <code>scripts/probe/kafka/docker-compose.yml</code>
+      поднимает <code>kafka1</code>, <code>kafka2</code> и <code>kafka3</code>, а
+      <code>scripts/probe/kafka/run.sh</code> создаёт топик с тремя партициями и тремя репликами, пишет
+      сообщения, гасит брокера и поднимает его обратно. Порты не пересекаются: у одиночного контейнера 9092,
+      у кластера — 39092, 49092 и 59092.</p>
 
 
     <h2>Первый топик и первые сообщения</h2>
     <p>Создадим топик из трёх партиций и одной реплики — кластер у нас один:</p>
     <div class="codewrap">
-      <pre><code class="language-bash"># docker exec, путь к утилите и --bootstrap-server — как в блоке выше:
-#   docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092
-# \                        — перенос длинной команды на следующую строку (экранирует Enter)
+      <pre><code class="language-bash"># docker exec, путь к утилите и --bootstrap-server — как в блоке выше
 # --create                 — создать новый топик
 # --topic demo             — имя создаваемого топика: по нему потом публикуют и читают
 # --partitions 3           — три независимых журнала внутри топика (единица параллелизма и порядка)
 # --replication-factor 1   — одна копия каждой партиции (при одном брокере иначе нельзя)
-docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
-  --create --topic demo --partitions 3 --replication-factor 1
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic demo --partitions 3 --replication-factor 1
 # Created topic demo.      — ответ брокера: топик создан</code></pre>
     </div>
     <p>Посмотрим, что получилось:</p>
@@ -186,9 +190,7 @@ docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:90
 # --topic demo             — в какой топик писать
 # --property parse.key=true — считать первую часть строки ключом (по умолчанию ключа нет)
 # --property key.separator=: — чем отделён ключ от значения (по умолчанию табуляция)
-printf 'k1:a\nk2:b\nk3:c\n' | docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh \
-  --bootstrap-server localhost:9092 --topic demo \
-  --property parse.key=true --property key.separator=:</code></pre>
+printf 'k1:a\nk2:b\nk3:c\n' | docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic demo --property parse.key=true --property key.separator=:</code></pre>
     </div>
     <p>Теперь прочитаем с начала и попросим печатать ключ, партицию и оффсет:</p>
     <div class="codewrap">
@@ -200,9 +202,7 @@ printf 'k1:a\nk2:b\nk3:c\n' | docker exec -i kafka /opt/kafka/bin/kafka-console-
 # --property print.key=true       — печатать ключ перед значением
 # --property print.partition=true — печатать номер партиции
 # --property print.offset=true    — печатать оффсет записи
-docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
-  --topic demo --from-beginning --max-messages 3 \
-  --property print.key=true --property print.partition=true --property print.offset=true
+docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic demo --from-beginning --max-messages 3 --property print.key=true --property print.partition=true --property print.offset=true
 # Partition:0  Offset:0  k2  b
 # Partition:1  Offset:0  k3  c
 # Partition:2  Offset:0  k1  a
@@ -219,9 +219,7 @@ docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server lo
 # --property print.key / print.partition / print.offset — печатать ключ, партицию и оффсет
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
 # --from-beginning снова читает журнал с нуля: после первого чтения сообщения не удалились
-docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
-  --topic demo --from-beginning --max-messages 3 \
-  --property print.key=true --property print.partition=true --property print.offset=true
+docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic demo --from-beginning --max-messages 3 --property print.key=true --property print.partition=true --property print.offset=true
 # Partition:0  Offset:0  k2  b
 # Partition:1  Offset:0  k3  c
 # Partition:2  Offset:0  k1  a

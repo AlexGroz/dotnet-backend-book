@@ -1,0 +1,59 @@
+# Три брокера Kafka 3.9.1 в режиме KRaft — стенд глав 1–6 раздела Kafka.
+# Каждый брокер одновременно broker и controller: кворум из трёх узлов.
+# Запуск: docker compose -f scripts/probe/kafka/docker-compose.yml up -d
+# Порты: 39092 (kafka1), 49092 (kafka2), 59092 (kafka3) — внешние листенеры для клиентов с хоста.
+
+x-env: &env                             # общие переменные всех брокеров (сливаются в каждую службу)
+  KAFKA_PROCESS_ROLES: broker,controller                                       # узел и брокер, и контроллер
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka1:9093,2@kafka2:9093,3@kafka3:9093    # кворум из трёх узлов
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER                                  # отдельный листенер кворума
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL                                   # брокеры говорят по INTERNAL
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT  # без TLS: стенд
+  CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw                                           # id кластера: образ ждёт CLUSTER_ID
+  KAFKA_CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw                                     # тот же id в виде конфига брокера
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3                                    # __consumer_offsets в три реплики
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3                            # __transaction_state тоже
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2                                       # транзакции живы при 2 из 3 реплик
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0                                    # не ждать перед первым rebalance
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"                                     # топики создаём явно, как в главах
+  KAFKA_NUM_PARTITIONS: 3                                                      # значение по умолчанию для новых топиков
+
+x-broker: &broker                       # общие настройки: образ и сеть
+  image: apache/kafka:3.9.1             # тот же образ, что в одноброкерном стенде глав
+  restart: "no"                         # стенд не должен подниматься сам после перезагрузки
+  networks: [kafkacluster]              # общая сеть: имена kafka1..kafka3 резолвятся
+
+services:
+  kafka1:                               # брокер 1 — первый узел кворума
+    <<: *broker                         # образ и сеть
+    container_name: kafka1              # фиксированное имя: удобно для docker exec
+    ports: ["39092:39092"]              # внешний листенер для клиентов с хоста
+    environment:
+      <<: *env                                                      # общие переменные кластера
+      KAFKA_NODE_ID: 1                                              # номер узла в кворуме
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:39092   # что слушаем
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka1:9092,EXTERNAL://localhost:39092                 # что сообщаем клиентам
+
+  kafka2:                               # брокер 2
+    <<: *broker                         # образ и сеть
+    container_name: kafka2              # имя контейнера
+    ports: ["49092:49092"]              # внешний порт второго брокера
+    environment:
+      <<: *env                                                      # общие переменные кластера
+      KAFKA_NODE_ID: 2                                              # второй узел кворума
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:49092   # свой внешний порт
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka2:9092,EXTERNAL://localhost:49092                 # объявляем себя
+
+  kafka3:                               # брокер 3
+    <<: *broker                         # образ и сеть
+    container_name: kafka3              # имя контейнера
+    ports: ["59092:59092"]              # внешний порт третьего брокера
+    environment:
+      <<: *env                                                      # общие переменные кластера
+      KAFKA_NODE_ID: 3                                              # третий узел кворума
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:59092   # свой внешний порт
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka3:9092,EXTERNAL://localhost:59092                 # объявляем себя
+
+networks:
+  kafkacluster:                         # сеть кластера
+    driver: bridge                      # контейнеры видят друг друга по именам служб

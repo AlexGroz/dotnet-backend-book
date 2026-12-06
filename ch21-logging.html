@@ -122,16 +122,60 @@ app.Use(async (ctx, next) =&gt;
     }
 });</code></pre>
     </div>
+    <div class="box note">
+      <span class="t">Что такое <code>X-Request-Id</code>: стандарт, соглашение или технология?</span>
+      <p>Ни то, ни другое, ни третье. Это <strong>просто имя HTTP-заголовка</strong>, которое команда
+        выбрала сама. Никакого реестра, где перечислены разрешённые имена, нет: клиент и сервер
+        договариваются о смысле заголовка между собой. Поэтому <code>X-Request-Id</code> встречается у
+        прокси и хостингов, но это <em>соглашение де-факто</em>, а не требование протокола — в отличие от,
+        скажем, <code>Content-Type</code>, который описан в спецификации HTTP.</p>
+      <ul>
+        <li><strong>Приставка <code>X-</code></strong> исторически означала «нестандартный, экспериментальный
+          параметр». Этот обычай отменён: RFC 6648 (BCP 178) прямо говорит, что создатели новых
+          параметров «SHOULD NOT prefix their parameter names with "X-" or similar constructs» — не
+          следует добавлять <code>X-</code> к именам (раздел 3). Старые имена никто не переименовывает:
+          <code>X-Request-Id</code> живёт именно потому, что так называется у соседей и в готовых
+          библиотеках.</li>
+        <li><strong>Стандарт есть, но для другого.</strong> Сквозная корреляция между сервисами описана
+          в W3C Trace Context (Recommendation, 23 ноября 2021): «This specification defines standard HTTP
+          headers and a value format to propagate context information that enables distributed tracing
+          scenarios». Заголовок называется <code>traceparent</code>, и в нём лежит ровно то, что нужно
+          для поиска логов по всей цепочке: trace-id, parent-id и флаги.</li>
+        <li><strong>ASP.NET Core сам <code>X-Request-Id</code> не ставит.</strong> У запроса есть
+          <code>HttpContext.TraceIdentifier</code> — строка вида <code>0HNQJ07EUFUV7:00000001</code>
+          (соединение и номер запроса в нём), у каждого запроса своя. Но заголовок в ответ платформа не
+          добавляет: это работа вашего middleware.</li>
+      </ul>
+      <p>Практический вывод: имя выбираете вы. Важно только, чтобы <strong>одно и то же имя</strong>
+        использовали все сервисы и клиенты, а значение возвращалось в ответе — иначе поддержке нечего
+        искать. Если нужна именно распределённая трассировка, а не «номер обращения», не изобретайте
+        своё: <code>traceparent</code> уже пробрасывается <code>HttpClient</code> автоматически.</p>
+    </div>
+
     <ul>
       <li><strong>Зачем возвращать <code>X-Request-Id</code>:</strong> клиент/поддержка присылают его в
         обращении, и вы находите все логи этого запроса одной строкой поиска.</li>
-      <li><strong>Сквозная корреляция между сервисами</strong> идёт не через вашу переменную, а через стандарт
-        <strong>W3C Trace Context</strong> (<code>traceparent</code>): его автоматически пробрасывают
-        <code>HttpClient</code>/gRPC и читает OpenTelemetry. Поэтому <code>TraceId</code> одинаков у всех
-        участников цепочки.</li>
+      <li><strong>Сквозная корреляция между сервисами</strong> идёт не через вашу переменную, а через
+        <code>traceparent</code> (W3C Trace Context): его добавляет <code>HttpClient</code> и читает
+        OpenTelemetry. Поэтому <code>TraceId</code> одинаков у всех участников цепочки.</li>
       <li><strong><code>BeginScope</code> не «приклеивает» поля к тексту:</strong> провайдер логирования сам
         добавляет их к каждой записи (у JSON-логов это отдельные свойства).</li>
     </ul>
+
+    <p>Проверено прогоном (<code>scripts/probe/RequestIdProbe</code>): приложение поднимает настоящий Kestrel
+      и ходит в него <code>HttpClient</code>. Пять утверждений главы превратились в восемь строк:</p>
+    <pre><code class="language-text">ok     | TraceIdentifier не пустой | длина: 22
+ok     | у двух запросов разные TraceIdentifier | 0HNQJ07EUFUV7:00000001 и 0HNQJ07EUFUV7:00000002
+ok     | по умолчанию X-Request-Id не возвращается | заголовки ответа: Date, Server, Transfer-Encoding
+ok     | присланный X-Request-Id возвращается тем же | ответ: abc-123
+ok     | без входящего заголовка middleware подставляет свой | ответ: 0HNQJ07EUFUV7:00000005
+ok     | HttpClient сам добавляет заголовок traceparent | пришло: 00-9c05a007c5ec0fee9558e1b919d1bf3e-815f3a9bdf1362c1-00
+ok     | trace-id в traceparent совпадает с Activity.TraceId | TraceId: 9c05a007c5ec0fee9558e1b919d1bf3e
+ok     | traceparent состоит из четырёх полей | полей: 4
+
+Проверок: 8, расхождений: 0</code></pre>
+    <p>Запуск: <code>dotnet run --project scripts/probe/RequestIdProbe</code>. Стенд не зависит от Docker:
+      сервер и клиент живут в одном процессе, порт выдаёт ОС.</p>
 
     <h2>Куда писать: провайдеры</h2>
     <table>

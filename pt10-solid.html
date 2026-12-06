@@ -31,6 +31,25 @@
       другое: где возможно — запустим код и посмотрим, что произойдёт, где нет — честно скажем, что это
       договорённость, а не факт.</p>
 
+    <div class="box note">
+      <span class="t">Четыре слова, без которых глава не читается</span>
+      <ul>
+        <li><strong>Контракт типа</strong> — что класс обещает тем, кто им пользуется: какие методы есть, что
+          они принимают и что возвращают. Обещание записано в базовом классе или интерфейсе, и наследник не
+          должен его нарушать.</li>
+        <li><strong>Ковариантность массивов</strong> — разрешение выдать массив строк за массив объектов:
+          <code>object[] a = new string[2];</code> компилируется. Удобно (можно передать
+          <code>string[]</code> в метод, который ждёт <code>object[]</code>), но опасно: в «массив объектов»
+          можно попытаться положить число.</li>
+        <li><strong>Рефлексия</strong> — чтение описания типов во время работы программы: узнать, какие в
+          классе методы и свойства, и вызвать их по имени. Компилятор здесь не проверяет ничего, поэтому
+          ошибки видны только прогоном — этим рефлексия и полезна стенду.</li>
+        <li><strong>DI-контейнер</strong> — «склад» объектов: вы регистрируете, какой класс реализует
+          интерфейс, а контейнер сам создаёт объект и передаёт его в конструктор. Подробно — глава 16 книги
+          «Backend на .NET».</li>
+      </ul>
+    </div>
+
 
     <h2>Пять принципов в одной таблице</h2>
     <table>
@@ -175,7 +194,8 @@ Area = 20</code></pre>
     <h2>ISP: платформа сама разделяет «читать» и «менять»</h2>
     <p>Принцип разделения интерфейсов говорит: не заставляйте реализацию отвечать на методы, которые ей не
       нужны. В .NET это видно буквально — по составу <code>IList&lt;T&gt;</code> и
-      <code>IReadOnlyList&lt;T&gt;</code>. Стенд считает методы рефлексией:</p>
+      <code>IReadOnlyList&lt;T&gt;</code>. Стенд считает методы рефлексией — то есть спрашивает у самой
+      платформы, какие методы и свойства объявлены в типе, вместо того чтобы верить документации:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// GetMethods() по интерфейсу в базовые интерфейсы НЕ заходит,
 // поэтому цепочку обходим через GetInterfaces()
@@ -187,15 +207,54 @@ static HashSet&lt;string&gt; Members(Type t) =&gt;
 
 var listMembers = Members(typeof(IList&lt;int&gt;));                // состав IList&lt;T&gt; вместе с унаследованными
 var roListMembers = Members(typeof(IReadOnlyList&lt;int&gt;));      // состав IReadOnlyList&lt;T&gt;
-Console.WriteLine("IList: " + listMembers.Count + " имён");    // сколько имён у «полного» интерфейса
-Console.WriteLine("IReadOnlyList: " + roListMembers.Count);    // сколько у «только читать»</code></pre>
+// Check — функция стенда: печатает «ok | что проверяли | подробность» и считает расхождения
+Check("в IList&lt;T&gt; есть Add",                                  // IList&lt;T&gt; наследует ICollection&lt;T&gt;, где объявлен Add
+    listMembers.Contains("Add"),                              // проверяем наличие имени
+    "имён методов: " + listMembers.Count + " (" + string.Join(", ", listMembers.OrderBy(x =&gt; x)) + ")");   // что нашлось
+Check("в IReadOnlyList&lt;T&gt; нет Add",                           // у «только читать» метода записи нет вовсе
+    !roListMembers.Contains("Add"),                           // проверяем отсутствие
+    "имён методов: " + roListMembers.Count + " (" + string.Join(", ", roListMembers.OrderBy(x =&gt; x)) + ")");   // что нашлось</code></pre>
     </div>
-    <p>Реальный вывод программы:</p>
+    <p>Реальный вывод программы — ровно эти два вызова:</p>
     <div class="codewrap">
       <pre><code class="language-text">ok     | в IList&lt;T&gt; есть Add | имён методов: 13 (Add, Clear, Contains, CopyTo, get_Count, get_IsReadOnly, get_Item, GetEnumerator, IndexOf, Insert, Remove, RemoveAt, set_Item)
-ok     | в IReadOnlyList&lt;T&gt; нет Add | имён методов: 3 (get_Count, get_Item, GetEnumerator)
-ok     | рефлексия по интерфейсу не видит базовые интерфейсы | Add найден только через GetInterfaces()</code></pre>
+ok     | в IReadOnlyList&lt;T&gt; нет Add | имён методов: 3 (get_Count, get_Item, GetEnumerator)</code></pre>
     </div>
+    <p>Откуда в списке «методов» взялись <code>get_Count</code>, <code>get_Item</code> и <code>set_Item</code>?
+      Потому что в C# <strong>свойство и индексатор — это не поля, а методы доступа</strong>:
+      <code>Count { get; }</code> компилируется в метод <code>get_Count()</code>, а индексатор
+      <code>this[int i]</code> — в свойство <code>Item</code> с параметром, то есть в
+      <code>get_Item(int)</code> и <code>set_Item(int, T)</code>. <code>Type.GetMethods()</code> возвращает
+      именно методы, поэтому аксессоры видны среди них. Стенд проверяет это отдельно:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var countOnIList = typeof(IList&lt;int&gt;).GetProperty("Count");        // прямой поиск по IList&lt;T&gt; — ничего
+var countBase = typeof(IList&lt;int&gt;).GetInterfaces()                 // обходим базовые интерфейсы
+    .Select(i =&gt; i.GetProperty("Count"))                           // ищем свойство Count в каждом
+    .FirstOrDefault(p =&gt; p is not null);                           // находим в ICollection&lt;T&gt;
+
+Check("свойство Count объявлено в базовом интерфейсе",              // та же ловушка, что и с методами
+    countOnIList is null &amp;&amp; countBase is not null,                 // на IList&lt;T&gt; — null, на базовом — есть
+    "IList: " + (countOnIList?.PropertyType.Name ?? "null") + ", база: " + countBase!.PropertyType.Name);   // null, int
+
+Check("get_Count — метод доступа к свойству",                       // аксессоры помечены как специальные
+    countBase!.GetGetMethod()!.IsSpecialName,                      // IsSpecialName = True
+    "IsSpecialName: " + countBase!.GetGetMethod()!.IsSpecialName); // True
+
+Check("индексатор — свойство Item с одним параметром",              // this[int] компилируется в Item
+    typeof(IList&lt;int&gt;).GetProperty("Item")!.GetIndexParameters().Length == 1,   // у него ровно один параметр
+    "параметров у Item: " + typeof(IList&lt;int&gt;).GetProperty("Item")!.GetIndexParameters().Length);   // 1</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | свойство Count объявлено в базовом интерфейсе | IList: null, база: Int32
+ok     | get_Count — метод доступа к свойству | IsSpecialName: True
+ok     | индексатор — свойство Item с одним параметром | параметров у Item: 1</code></pre>
+    </div>
+    <p>Читается так: <code>GetProperty("Count")</code> на <code>IList&lt;int&gt;</code> возвращает
+      <code>null</code> (свойство объявлено выше по цепочке, в <code>ICollection&lt;T&gt;</code>), а на базовом
+      интерфейсе находится и имеет тип <code>Int32</code>. Аксессор <code>get_Count</code> помечен
+      <code>IsSpecialName = True</code> — признак «сгенерирован компилятором для свойства», а не отдельный
+      метод. У <code>Item</code> ровно один параметр — индекс, поэтому в списке есть
+      <code>get_Item</code> и <code>set_Item</code>.</p>
     <ul>
       <li><strong>13 имён против 3</strong> — <code>IList&lt;T&gt;</code> наследует <code>ICollection&lt;T&gt;</code>
         (там <code>Add</code>, <code>Remove</code>, <code>Clear</code>) и добавляет свои
@@ -204,9 +263,9 @@ ok     | рефлексия по интерфейсу не видит базов
       <li>Это и есть ISP в исполнении платформы: метод, которому нужен только перебор, принимает
         <code>IReadOnlyList&lt;T&gt;</code> или <code>IEnumerable&lt;T&gt;</code> и не получает права на запись
         — не потому что «так красивее», а потому что метода <code>Add</code> в типе нет вовсе.</li>
-      <li>Третья строка — ловушка рефлексии, на которой спотыкается уже сам автор: <code>GetMethods()</code>
-        на интерфейсе возвращает только <em>объявленные в нём</em> методы, базовые интерфейсы нужно обходить
-        через <code>GetInterfaces()</code>. Первый прогон стенда на этом упал: <code>Add</code> «не нашёлся».</li>
+      <li><strong>Приставка <code>ok</code> и текст названия</strong> — из функции <code>Check</code> стенда, а
+        не из кода примера: она печатает «ok / ПРОВАЛ», название проверки и подробность. Поэтому вывод
+        совпадает с кодом построчно: два вызова — две строки.</li>
     </ul>
     <p>Второй пример — <code>Stream</code>, который честно сообщает, что умеет:</p>
     <div class="codewrap">
@@ -347,7 +406,9 @@ ok     | одна и та же строка кода даёт разные су�
         результат, и подставлять её можно в тесте, руками, в DI.</li>
       <li><code>1000 и 800</code> — конкретные числа из прогона: без скидки 1000, с 20 % — 800.</li>
     </ul>
-    <p>Регистрация в DI — там же, где всё остальное (глава 16 книги «Backend на .NET»):</p>
+    <p>Регистрация в DI — там же, где всё остальное (глава 16 книги «Backend на .NET»). Смысл двух строк
+      ниже: «когда кто-то попросит <code>IDiscountPolicy</code>, отдай <code>PercentDiscount</code>» и «когда
+      попросят <code>InvoiceService</code>, собери его сам, подставив зависимость»:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">builder.Services.AddSingleton&lt;IDiscountPolicy, PercentDiscount&gt;();   // одна строка на всю политику скидок
 builder.Services.AddScoped&lt;InvoiceService&gt;();                        // сервис получит политику сам</code></pre>
@@ -367,7 +428,7 @@ builder.Services.AddScoped&lt;InvoiceService&gt;();                        // с
     </div>
 
     <h2>Весь стенд целиком</h2>
-    <p>Один прогон — тринадцать проверок. Вывод сокращён до строк результата:</p>
+    <p>Один прогон — шестнадцать проверок. Вывод сокращён до строк результата:</p>
     <div class="codewrap">
       <pre><code class="language-text">== 1. Ковариантность массивов: string[] выдан за object[] ==
 ok     | запись int в string[] через object[] бросает ArrayTypeMismatchException | ArrayTypeMismatchException
@@ -376,10 +437,13 @@ ok     | запись int в string[] через object[] бросает ArrayTy
 ok     | Add у ReadOnlyCollection бросает NotSupportedException | NotSupportedException
 ok     | чтение через тот же интерфейс работает | readOnly[0] = 1
 == 3. IList&lt;T&gt; против IReadOnlyList&lt;T&gt; ==
-ok     | в IList&lt;T&gt; есть Add | имён методов: 13
-ok     | в IReadOnlyList&lt;T&gt; нет Add | имён методов: 3
+ok     | в IList&lt;T&gt; есть Add | имён методов: 13 (Add, Clear, Contains, CopyTo, get_Count, get_IsReadOnly, get_Item, GetEnumerator, IndexOf, Insert, Remove, RemoveAt, set_Item)
+ok     | в IReadOnlyList&lt;T&gt; нет Add | имён методов: 3 (get_Count, get_Item, GetEnumerator)
 ok     | рефлексия по интерфейсу не видит базовые интерфейсы | Add найден только через GetInterfaces()
 ok     | List&lt;int&gt; реализует оба интерфейса | оба приведения работают
+ok     | свойство Count объявлено в базовом интерфейсе | IList: null, база: Int32
+ok     | get_Count — метод доступа к свойству | IsSpecialName: True
+ok     | индексатор — свойство Item с одним параметром | параметров у Item: 1
 == 4. Stream.CanRead и CanWrite ==
 ok     | MemoryStream: CanRead = true, CanWrite = true | CanRead=True, CanWrite=True
 ok     | Console.OpenStandardOutput(): CanRead = false | CanRead=False, CanWrite=True
@@ -390,7 +454,7 @@ ok     | Rectangle с теми же числами даёт площадь 20 | 
 ok     | InvoiceService принимает интерфейс, а не класс | тип параметра: IDiscountPolicy
 ok     | одна и та же строка кода даёт разные суммы | 1000 и 800
 
-Проверок: 13, расхождений: 0</code></pre>
+Проверок: 16, расхождений: 0</code></pre>
     </div>
     <p>Запуск (из корня книги, .NET 8):</p>
     <p><code>dotnet run --project scripts/probe/SolidProbe</code></p>

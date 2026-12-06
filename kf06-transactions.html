@@ -41,40 +41,40 @@ consumer.Commit(record);                           // 2) сдвинули офф
       либо ничего. Дальше — как это устроено и как проверяется.</p>
     <h2>Стенд: один брокер в KRaft</h2>
     <div class="codewrap">
-      <pre><code class="language-bash"># docker run -d                — запустить контейнер в фоне
-# --name kfk --hostname kfk    — имя контейнера и сетевое имя (нужно для INTERNAL-листенера)
-# -p 19092:9094                — порт 9094 в контейнере опубликован как 19092 на хосте
-# -e KAFKA_NODE_ID=1           — идентификатор узла в KRaft-кластере
-# -e KAFKA_PROCESS_ROLES=broker,controller — узел и брокер, и контроллер (для проверки хватает одного)
-# -e KAFKA_LISTENERS=INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:9094
-#                              — на каких портах слушать: для брокера, контроллера и клиентов с хоста
-# -e KAFKA_ADVERTISED_LISTENERS=INTERNAL://kfk:9092,EXTERNAL://localhost:19092
-#                              — что брокер сообщает клиенту: внутри сети — kfk:9092, снаружи — localhost:19092
-# -e KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL — листенер для связи между брокерами
-# -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER — листенер контроллера
-# -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=... — протокол для каждого листенера (здесь везде PLAINTEXT)
-# -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@kfk:9093 — состав кворума KRaft: узел 1 по адресу kfk:9093
-# -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1  — для одного брокера репликация служебных топиков = 1
-# -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 — то же для топика __transaction_state
-# -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1     — минимум синхронных реплик для __transaction_state
-docker run -d --name kfk --hostname kfk -p 19092:9094 \
-  -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
-  -e KAFKA_LISTENERS=INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:9094 \
-  -e KAFKA_ADVERTISED_LISTENERS=INTERNAL://kfk:9092,EXTERNAL://localhost:19092 \
-  -e KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
-  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT \
-  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@kfk:9093 \
-  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
-  -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
-  apache/kafka:3.9.1
+      <pre><code class="language-bash"># запуск брокера: настройки собраны в массив ENV, каждый элемент — один флаг -e
+# ENV=( … )                 — массив: строки внутри скобок относятся к одной команде
+ENV=(
+  # идентификатор узла в KRaft-кластере
+  -e KAFKA_NODE_ID=1
+  # узел и брокер, и контроллер: для проверки хватает одного
+  -e KAFKA_PROCESS_ROLES=broker,controller
+  # на каких портах слушать: для брокера, контроллера и клиентов с хоста
+  -e KAFKA_LISTENERS=INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:9094
+  # что брокер сообщает клиенту: внутри сети — kfk:9092, снаружи — localhost:19092
+  -e KAFKA_ADVERTISED_LISTENERS=INTERNAL://kfk:9092,EXTERNAL://localhost:19092
+  # листенер для связи между брокерами и листенер контроллера
+  -e KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER
+  # протокол каждого листенера: здесь везде PLAINTEXT, без TLS
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+  # состав кворума KRaft: узел 1 по адресу kfk:9093
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@kfk:9093
+  # репликация служебного топика оффсетов: у одинокого брокера она равна 1
+  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
+  # то же для топика __transaction_state плюс минимум синхронных реплик в нём
+  -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1
+)
+# docker run -d --name kfk --hostname kfk — контейнер в фоне, имя kfk нужно INTERNAL-листенеру
+# -p 19092:9094 — порт 9094 в контейнере опубликован как 19092 на хосте
+# "${ENV[@]}" — развернуть все элементы массива отдельными аргументами
+docker run -d --name kfk --hostname kfk -p 19092:9094 "${ENV[@]}" apache/kafka:3.9.1
 
 # kafka-topics.sh — утилита управления топиками
 # --bootstrap-server kfk:9092 — адрес брокера изнутри контейнера (там работает INTERNAL-листенер)
 # --create --topic tx-in --partitions 1 --replication-factor 1 — один топик, одна партиция, одна реплика
-docker exec kfk /opt/kafka/bin/kafka-topics.sh --bootstrap-server kfk:9092 \
-  --create --topic tx-in --partitions 1 --replication-factor 1      # Created topic tx-in.
-docker exec kfk /opt/kafka/bin/kafka-topics.sh --bootstrap-server kfk:9092 \
-  --create --topic tx-out --partitions 1 --replication-factor 1     # Created topic tx-out.</code></pre>
+docker exec kfk /opt/kafka/bin/kafka-topics.sh --bootstrap-server kfk:9092 --create --topic tx-in --partitions 1 --replication-factor 1
+# Created topic tx-in.   — ответ брокера
+docker exec kfk /opt/kafka/bin/kafka-topics.sh --bootstrap-server kfk:9092 --create --topic tx-out --partitions 1 --replication-factor 1
+# Created topic tx-out.  — второй топик: сценарий C пишет в него результат</code></pre>
     </div>
     <p>Отдельные листенеры — не придирка: клиент с хоста не сможет подключиться к <code>kfk:9092</code>
       (такого имени в DNS хоста нет), а утилиты внутри контейнера — к <code>localhost:19092</code>. Отсюда
@@ -87,8 +87,8 @@ docker exec kfk /opt/kafka/bin/kafka-topics.sh --bootstrap-server kfk:9092 \
 
 const string Bootstrap = "localhost:19092";         // EXTERNAL-листенер: приложение запущено на хосте
 
-static IProducer&lt;string, string&gt; MakeProducer(string txId, bool idempotence = true) =&gt;
-    new ProducerBuilder&lt;string, string&gt;(new ProducerConfig
+static IProducer&lt;string, string&gt; MakeProducer(string txId, bool idempotence = true) =&gt;   // фабрика продюсера
+    new ProducerBuilder&lt;string, string&gt;(new ProducerConfig   // настройки ниже
     {
         BootstrapServers = Bootstrap,               // адрес брокера
         TransactionalId = txId,                     // включает транзакционный продюсер
@@ -117,11 +117,11 @@ using (var p = MakeProducer("tx-1"))                 // transactional.id = "tx-1
 {
     p.InitTransactions(TimeSpan.FromSeconds(10));   // регистрирует transactional.id на брокере
     p.BeginTransaction();                           // BEGIN: дальше записи идут «внутри транзакции»
-    p.Produce("tx-in", new Message&lt;string, string&gt; { Key = "k1", Value = "committed-1" });
-    p.Produce("tx-in", new Message&lt;string, string&gt; { Key = "k2", Value = "committed-2" });
+    p.Produce("tx-in", new Message&lt;string, string&gt; { Key = "k1", Value = "committed-1" });   // первая запись
+    p.Produce("tx-in", new Message&lt;string, string&gt; { Key = "k2", Value = "committed-2" });   // вторая запись
     p.CommitTransaction(TimeSpan.FromSeconds(10));  // COMMIT: записи становятся видимыми
 }
-Console.WriteLine($"A) read_committed={Count("tx-in", IsolationLevel.ReadCommitted, "g-rc-a")}, " +
+Console.WriteLine($"A) read_committed={Count("tx-in", IsolationLevel.ReadCommitted, "g-rc-a")}, " +   // что видит каждая изоляция
                   $"read_uncommitted={Count("tx-in", IsolationLevel.ReadUncommitted, "g-ru-a")}");</code></pre>
     </div>
     <p><strong>Разбор построчно.</strong></p>
@@ -138,11 +138,16 @@ Console.WriteLine($"A) read_committed={Count("tx-in", IsolationLevel.ReadCommitt
         транзакцию, координатор пишет COMMIT-маркер во все затронутые партиции. Только после маркера записи
         видны <code>read_committed</code>-потребителям.</li>
     </ul>
+    <p>Вывод сценария A:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">A) read_committed=2, read_uncommitted=2</code></pre>
+    </div>
+    <p>Две записи видны обоим уровням изоляции: транзакция закоммичена, скрывать нечего.</p>
     <p>Как считаются записи — вспомогательная функция, ею пользуются все сценарии:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">static int Count(string topic, IsolationLevel level, string group)
+      <pre><code class="language-csharp">static int Count(string topic, IsolationLevel level, string group)   // сколько записей видит потребитель
 {
-    using var c = new ConsumerBuilder&lt;string, string&gt;(new ConsumerConfig
+    using var c = new ConsumerBuilder&lt;string, string&gt;(new ConsumerConfig   // настройки ниже
     {
         BootstrapServers = Bootstrap,               // адрес брокера
         GroupId = group,                            // своя группа на каждый замер, чтобы не мешать другим
@@ -152,16 +157,16 @@ Console.WriteLine($"A) read_committed={Count("tx-in", IsolationLevel.ReadCommitt
     }).Build();
 
     c.Assign(new TopicPartitionOffset(topic, 0, Offset.Beginning));  // партиция 0 с начала, без ребаланса
-    var n = 0;
+    var n = 0;                                      // счётчик прочитанных записей
     var deadline = DateTime.UtcNow.AddSeconds(2);   // «тишина» 2 с = данные кончились
-    while (DateTime.UtcNow &lt; deadline)
+    while (DateTime.UtcNow &lt; deadline)              // пока не истекло окно тишины
     {
         var r = c.Consume(300);                     // ждём запись максимум 300 мс
         if (r is null) continue;                    // пока тихо — просто ждём
         n++;                                        // запись пришла — считаем
         deadline = DateTime.UtcNow.AddSeconds(2);   // и продлеваем окно тишины
     }
-    return n;
+    return n;                                       // итог замера
 }</code></pre>
     </div>
     <p><strong>Разбор.</strong> <code>Assign</code> вместо <code>Subscribe</code> — чтобы не ждать ребаланса:
@@ -173,14 +178,14 @@ Console.WriteLine($"A) read_committed={Count("tx-in", IsolationLevel.ReadCommitt
       <pre><code class="language-csharp">// B) отменённая транзакция
 using (var p = MakeProducer("tx-1"))                 // тот же transactional.id, новая инкарнация
 {
-    p.InitTransactions(TimeSpan.FromSeconds(10));
-    p.BeginTransaction();
-    p.Produce("tx-in", new Message&lt;string, string&gt; { Key = "k3", Value = "aborted-1" });
-    p.Produce("tx-in", new Message&lt;string, string&gt; { Key = "k4", Value = "aborted-2" });
+    p.InitTransactions(TimeSpan.FromSeconds(10));   // регистрируем transactional.id
+    p.BeginTransaction();                           // BEGIN
+    p.Produce("tx-in", new Message&lt;string, string&gt; { Key = "k3", Value = "aborted-1" });   // запись 1
+    p.Produce("tx-in", new Message&lt;string, string&gt; { Key = "k4", Value = "aborted-2" });   // запись 2
     p.Flush(TimeSpan.FromSeconds(5));               // отправить записи (иначе abort их выбросит)
     p.AbortTransaction(TimeSpan.FromSeconds(10));   // ROLLBACK: записи останутся в логе, но скрыты
 }
-Console.WriteLine($"B) read_committed={Count("tx-in", IsolationLevel.ReadCommitted, "g-rc-b")}, " +
+Console.WriteLine($"B) read_committed={Count("tx-in", IsolationLevel.ReadCommitted, "g-rc-b")}, " +   // 2 против 4
                   $"read_uncommitted={Count("tx-in", IsolationLevel.ReadUncommitted, "g-ru-b")}");</code></pre>
     </div>
     <p><strong>Разбор.</strong> <code>Flush</code> перед <code>AbortTransaction</code> — не формальность:
@@ -191,13 +196,9 @@ Console.WriteLine($"B) read_committed={Count("tx-in", IsolationLevel.ReadCommitt
     <p><code>AbortTransaction</code> ничего не удаляет: брокер дописывает в партицию управляющий
       ABORT-маркер, а записи транзакции остаются в логе до истечения retention. Фильтрация — работа
       потребителя.</p>
+    <p>Вывод сценария B:</p>
     <div class="codewrap">
-      <pre><code class="language-text">A) read_committed=2, read_uncommitted=2
-B) read_committed=2, read_uncommitted=4
-C) обработано 2, в tx-out=2
-C) закоммиченный offset группы eos-group: 2
-D) без идемпотентности: InvalidOperationException: `transactional.id` requires `enable.idempotence=true`
-E) старый продюсер: KafkaException: Failed to add partitions to transaction: Local: This instance has been fenced by a newer instance</code></pre>
+      <pre><code class="language-text">B) read_committed=2, read_uncommitted=4</code></pre>
     </div>
     <p>Читаем результат: после A видно 2 записи при любом уровне изоляции; после B
       <code>read_committed</code> по-прежнему 2 (отменённые скрыты), а <code>read_uncommitted</code> — 4
@@ -209,14 +210,12 @@ E) старый продюсер: KafkaException: Failed to add partitions to tr
 # --topic tx-in --from-beginning — читать партицию с самого начала
 # --isolation-level read_committed — не показывать записи отменённых и незавершённых транзакций
 # --timeout-ms 5000 — выйти, если 5 секунд нет новых данных (иначе утилита ждёт вечно)
-docker exec kfk /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kfk:9092 \
-  --topic tx-in --from-beginning --isolation-level read_committed --timeout-ms 5000
+docker exec kfk /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kfk:9092 --topic tx-in --from-beginning --isolation-level read_committed --timeout-ms 5000
 # committed-1
 # committed-2                                  ← всего 2 строки
 
 # то же, но --isolation-level read_uncommitted — показывать всё, включая отменённое
-docker exec kfk /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kfk:9092 \
-  --topic tx-in --from-beginning --isolation-level read_uncommitted --timeout-ms 5000
+docker exec kfk /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kfk:9092 --topic tx-in --from-beginning --isolation-level read_uncommitted --timeout-ms 5000
 # committed-1
 # committed-2
 # aborted-1
@@ -238,8 +237,7 @@ docker exec kfk /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kfk:
 # --files …00000000000000000000.log — первый сегмент партиции (начинается с оффсета 0)
 # --print-data-log — дополнительно показать содержимое записей (payload)
 # /tmp/kafka-logs/tx-in-0 — каталог партиции 0 топика tx-in в образе apache/kafka
-docker exec kfk /opt/kafka/bin/kafka-dump-log.sh \
-  --files /tmp/kafka-logs/tx-in-0/00000000000000000000.log --print-data-log</code></pre>
+docker exec kfk /opt/kafka/bin/kafka-dump-log.sh --files /tmp/kafka-logs/tx-in-0/00000000000000000000.log --print-data-log</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-text"># сокращено: оставлены только ключевые поля batch'ей
@@ -285,7 +283,7 @@ baseOffset: 5 lastOffset: 5 count: 1 baseSequence: -1 lastSequence: -1 producerI
     <div class="codewrap">
       <pre><code class="language-csharp">// C) read-process-write: чтение, запись в другой топик и коммит оффсета — одной транзакцией
 using (var p = MakeProducer("tx-eos"))              // свой transactional.id для этого обработчика
-using (var c = new ConsumerBuilder&lt;string, string&gt;(new ConsumerConfig
+using (var c = new ConsumerBuilder&lt;string, string&gt;(new ConsumerConfig   // потребитель: настройки ниже
 {
     BootstrapServers = Bootstrap,
     GroupId = "eos-group",                          // группа, чей оффсет будет коммититься
@@ -297,10 +295,10 @@ using (var c = new ConsumerBuilder&lt;string, string&gt;(new ConsumerConfig
     p.InitTransactions(TimeSpan.FromSeconds(10));   // один раз на жизнь продюсера
     c.Assign(new TopicPartitionOffset("tx-in", 0, Offset.Beginning));  // партиция 0 с начала
     p.BeginTransaction();                           // BEGIN
-    var processed = 0;
+    var processed = 0;                              // сколько записей обработали
     TopicPartitionOffset? last = null;              // последняя обработанная запись
     var idleUntil = DateTime.UtcNow.AddSeconds(3);  // окно ожидания данных
-    while (DateTime.UtcNow &lt; idleUntil)
+    while (DateTime.UtcNow &lt; idleUntil)             // пока не истекло окно ожидания
     {
         var r = c.Consume(300);                     // читаем с таймаутом
         if (r is null) continue;                    // данных нет — ждём дальше
@@ -316,10 +314,10 @@ using (var c = new ConsumerBuilder&lt;string, string&gt;(new ConsumerConfig
         c.ConsumerGroupMetadata,      // поколение группы: защита от коммита «уже не нашим» членом
         TimeSpan.FromSeconds(10));
     p.CommitTransaction(TimeSpan.FromSeconds(10));  // одна точка фиксации на всё
-    Console.WriteLine($"C) обработано {processed}, в tx-out={Count("tx-out", IsolationLevel.ReadCommitted, "g-out-c")}");
+    Console.WriteLine($"C) обработано {processed}, в tx-out={Count("tx-out", IsolationLevel.ReadCommitted, "g-out-c")}");   // результат обработки
 
-    var committed = c.Committed(new[] { new TopicPartition("tx-in", 0) }, TimeSpan.FromSeconds(5));
-    Console.WriteLine($"C) закоммиченный offset группы eos-group: {committed[0].Offset}");
+    var committed = c.Committed(new[] { new TopicPartition("tx-in", 0) }, TimeSpan.FromSeconds(5));   // что группа закоммитила
+    Console.WriteLine($"C) закоммиченный offset группы eos-group: {committed[0].Offset}");   // оффсет в той же транзакции
 }</code></pre>
     </div>
     <p><strong>Разбор построчно.</strong></p>
@@ -344,13 +342,17 @@ using (var c = new ConsumerBuilder&lt;string, string&gt;(new ConsumerConfig
     <p>Результат: <code>обработано 2, в tx-out=2</code>, закоммиченный оффсет группы — <code>2</code>.
       Сбой в любой момент до <code>CommitTransaction</code> означает, что ни результата, ни сдвига оффсета
       не будет; повторная обработка начнётся с прежнего места, и дубля в <code>tx-out</code> не появится.</p>
+    <p>Вывод сценария C — обе строки, которые печатает программа:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">C) обработано 2, в tx-out=2
+C) закоммиченный offset группы eos-group: 2</code></pre>
+    </div>
     <h2>Почему lag EOS-группы не станет нулём</h2>
     <div class="codewrap">
       <pre><code class="language-bash"># kafka-consumer-groups.sh — утилита работы с группами потребителей
 # --describe --group eos-group — показать оффсеты и lag конкретной группы
 # --bootstrap-server kfk:9092 — адрес брокера
-docker exec kfk /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kfk:9092 \
-  --describe --group eos-group
+docker exec kfk /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kfk:9092 --describe --group eos-group
 # GROUP      TOPIC  PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG
 # eos-group  tx-in  0          2               6               4</code></pre>
     </div>
@@ -401,13 +403,13 @@ try
     p2.InitTransactions(TimeSpan.FromSeconds(10));  // брокер увеличивает epoch — p1 больше не владелец
 
     p1.BeginTransaction();                          // p1 пытается работать дальше
-    p1.Produce("tx-in", new Message&lt;string, string&gt; { Key = "k5", Value = "zombie" });
+    p1.Produce("tx-in", new Message&lt;string, string&gt; { Key = "k5", Value = "zombie" });   // попытка «зомби»
     p1.CommitTransaction(TimeSpan.FromSeconds(10)); // здесь и выясняется, кто настоящий
-    Console.WriteLine("E) старый продюсер смог закоммитить (неожидано)");
+    Console.WriteLine("E) старый продюсер смог закоммитить (неожиданно)");   // сюда мы не попадём
 }
-catch (Exception ex)
+catch (Exception ex)                                // вытеснение новым поколением
 {
-    Console.WriteLine($"E) старый продюсер: {ex.GetType().Name}: {ex.Message}");
+    Console.WriteLine($"E) старый продюсер: {ex.GetType().Name}: {ex.Message}");   // текст отказа
 }</code></pre>
     </div>
     <p><strong>Результат:</strong></p>

@@ -61,7 +61,101 @@ docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:90
       </tbody>
     </table>
     <p>Пока брокер один, все роли — <code>1</code>: он и лидер, и реплика, и синхронная реплика. Смысл колонок
-      становится виден в кластере из нескольких брокеров (глава 5).</p>
+      становится виден в кластере из нескольких брокеров — поднимем его прямо сейчас.</p>
+
+    <h2>Три брокера: у каждой партиции свой лидер</h2>
+    <p>Стенд этого раздела — два файла в репозитории: <code>scripts/probe/kafka/docker-compose.yml</code>
+      (три службы <code>kafka1</code>, <code>kafka2</code>, <code>kafka3</code>, каждая одновременно брокер и
+      контроллер; внешние порты 39092, 49092, 59092) и <code>scripts/probe/kafka/run.sh</code>, который
+      поднимает кластер и прогоняет пять опытов подряд. Первый опыт — состав кворума и список живых брокеров:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># поднять три брокера и прогнать все пять опытов; нужен только docker compose
+bash scripts/probe/kafka/run.sh
+# == 1. Кластер: три брокера, один лидер кворума ==
+# (строки docker compose о создании контейнеров опущены)
+# ClusterId:              4L6g3nShT-eMCtK--X86sw      — id кластера, один на всех
+# LeaderId:               3                            — какой узел сейчас ведёт кворум контроллеров
+# CurrentVoters:          [{… kafka1:9093}, {… kafka2:9093}, {… kafka3:9093}]
+# kafka1:9092                                          — все три брокера отвечают клиенту
+# kafka2:9092
+# kafka3:9092</code></pre>
+    </div>
+    <p>Теперь топик на три партиции и три реплики — то же <code>--describe</code>, что и выше, но брокеров
+      трое:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># чистим топик от прошлого прогона: удаление асинхронное, поэтому перед созданием пауза
+docker exec kafka1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka1:9092 --delete --topic orders
+# создаём заново: три партиции, у каждой три копии — по одной на брокера
+docker exec kafka1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka1:9092 --create --topic orders --partitions 3 --replication-factor 3
+# Created topic orders.   — ответ брокера
+# описываем топик: лидер, реплики и синхронный набор по каждой партиции
+docker exec kafka1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka1:9092 --describe --topic orders
+# Topic: orders  TopicId: H6_71bn0RGSGx83gU33iqw  PartitionCount: 3  ReplicationFactor: 3  Configs:
+#   Topic: orders  Partition: 0  Leader: 1  Replicas: 1,2,3  Isr: 1,2,3  Elr:  LastKnownElr:
+#   Topic: orders  Partition: 1  Leader: 2  Replicas: 2,3,1  Isr: 2,3,1  Elr:  LastKnownElr:
+#   Topic: orders  Partition: 2  Leader: 3  Replicas: 3,1,2  Isr: 3,1,2  Elr:  LastKnownElr:</code></pre>
+    </div>
+    <table>
+      <thead><tr><th>Партиция</th><th>Leader</th><th>Replicas</th><th>Isr</th></tr></thead>
+      <tbody>
+        <tr><td>0</td><td><code>1</code></td><td><code>1,2,3</code></td><td><code>1,2,3</code></td></tr>
+        <tr><td>1</td><td><code>2</code></td><td><code>2,3,1</code></td><td><code>2,3,1</code></td></tr>
+        <tr><td>2</td><td><code>3</code></td><td><code>3,1,2</code></td><td><code>3,1,2</code></td></tr>
+      </tbody>
+    </table>
+    <p>Что изменилось по сравнению с одиноким брокером:</p>
+    <ul>
+      <li><strong>Лидеры разные.</strong> Партицию 0 ведёт брокер 1, партицию 1 — брокер 2, партицию 2 —
+        брокер 3. Запись и чтение каждой партиции обслуживает один брокер, но партиций три, поэтому суммарная
+        нагрузка разложена по всем трём узлам.</li>
+      <li><strong>Replicas — полный набор копий.</strong> У каждой партиции <code>3</code> копии: по одной на
+        каждом брокере. Первым в списке идёт «предпочтительный» лидер — тот, кого контроллер назначил
+        изначально (в партиции 1 это брокер 2: <code>2,3,1</code>).</li>
+      <li><strong>Isr пока равен Replicas.</strong> Все копии успевают за лидером, поэтому в синхронном наборе
+        все три. Как только один отстанет или упадёт — из <code>Isr</code> он исчезнет (глава 5).</li>
+      <li><strong>RF не может быть больше числа брокеров.</strong> <code>--replication-factor 4</code> на трёх
+        узлах брокер отклонит: копию некуда положить.</li>
+    </ul>
+    <div class="codewrap">
+      <pre><code class="language-bash"># попробуем взять фактор репликации больше числа узлов
+docker exec kafka1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka1:9092 --create --topic rf4 --partitions 1 --replication-factor 4
+# Error while executing topic command : Unable to replicate the partition 4 time(s):
+#   The target replication factor of 4 cannot be reached because only 3 broker(s) are registered.</code></pre>
+    </div>
+    <p>Разрешения на такие опыты дают настройки кластера — они в общем блоке <code>x-env</code> файла стенда:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># показать переменные окружения, общие для всех трёх брокеров
+# grep -E 'REPLICATION|MIN_ISR|NUM_PARTITIONS|AUTO_CREATE' — оставить пять нужных строк
+grep -E 'REPLICATION|MIN_ISR|NUM_PARTITIONS|AUTO_CREATE' scripts/probe/kafka/docker-compose.yml
+#   KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3              # __consumer_offsets в три реплики
+#   KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3      # __transaction_state тоже
+#   KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2                 # транзакции живы при 2 из 3 реплик
+#   KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"               # топики создаём явно, как в главах
+#   KAFKA_NUM_PARTITIONS: 3                                # значение по умолчанию для новых топиков</code></pre>
+    </div>
+    <p>Ключи, как и раньше, раскладываются по партициям — но теперь видно, на каком брокере каждое сообщение
+      оказалось:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># пишем шесть сообщений k1..k6: ключ и значение разделены двоеточием
+printf 'k1:a\nk2:b\nk3:c\nk4:d\nk5:e\nk6:f\n' | docker exec -i kafka1 /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka1:9092 --topic orders --property parse.key=true --property key.separator=:
+# читаем с начала: печатаем ключ и номер партиции, выходим после 4 с тишины
+docker exec kafka1 /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka1:9092 --topic orders --from-beginning --property print.key=true --property print.partition=true --timeout-ms 4000
+# Partition:2  k1  a      — партицию 2 ведёт брокер 3
+# Partition:0  k2  b
+# Partition:0  k5  e
+# Partition:1  k3  c
+# Partition:1  k4  d
+# Partition:1  k6  f
+# сколько записей в каждой партиции: формат topic:partition:offset
+docker exec kafka1 /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server kafka1:9092 --topic orders
+# orders:0:2              — в партиции 0 две записи (k2, k5)
+# orders:1:3              — в партиции 1 три (k3, k4, k6)
+# orders:2:1              — в партиции 2 одна (k1)</code></pre>
+    </div>
+    <p>Ключи распределились 2 / 3 / 1 — и это уже не «где-то в топике», а «на конкретном брокере-лидере».
+      Отсюда практическое следствие: перекос по ключам перегружает не абстрактную партицию, а конкретный
+      сервер.</p>
+
 
     <h2>Ключ решает, в какую партицию писать</h2>
     <p>В главе 1 ключи <code>k1</code>, <code>k2</code>, <code>k3</code> разошлись по партициям 2, 0 и 1.
@@ -88,24 +182,20 @@ docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:90
 # --partitions 3           — три партиции; отсчёт оффсетов в каждой начнётся с нуля
 # --replication-factor 1   — по одной копии каждой партиции (брокер один)
 # --bootstrap-server localhost:9092 — адрес брокера (все утилиты в контейнере — localhost)
-docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
-  --create --topic keys --partitions 3 --replication-factor 1
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic keys --partitions 3 --replication-factor 1
 
 # printf — формирует строки «ключ:значение»; | — отдаёт их на stdin следующей команды
 # docker exec -i — оставить stdin открытым, иначе утилита не увидит пайп
 # --topic keys             — в какой топик писать
 # --property parse.key=true — первая часть строки считается ключом
 # --property key.separator=: — разделитель ключа и значения (по умолчанию табуляция)
-printf 'k1:x1\nk1:x2\nk1:x3\nk9:z\n' | docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh \
-  --bootstrap-server localhost:9092 --topic keys --property parse.key=true --property key.separator=:
+printf 'k1:x1\nk1:x2\nk1:x3\nk9:z\n' | docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic keys --property parse.key=true --property key.separator=:
 
 # --topic keys             — из какого топика читать
 # --from-beginning         — начать с самого старого доступного оффсета
 # --max-messages 4         — выйти после четырёх сообщений
 # --property print.key / print.partition / print.offset — печатать ключ, партицию и оффсет
-docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
-  --topic keys --from-beginning --max-messages 4 \
-  --property print.key=true --property print.partition=true --property print.offset=true
+docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic keys --from-beginning --max-messages 4 --property print.key=true --property print.partition=true --property print.offset=true
 # Partition:2  Offset:0  k1  x1
 # Partition:2  Offset:1  k1  x2
 # Partition:2  Offset:2  k1  x3
@@ -122,15 +212,12 @@ docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server lo
 # --topic nokeys           — топик на три партиции, создан для этого опыта
 # -i                       — оставить stdin открытым: без него утилита не прочитает пайп
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
-printf 'n1\nn2\nn3\nn4\nn5\nn6\n' | docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh \
-  --bootstrap-server localhost:9092 --topic nokeys
+printf 'n1\nn2\nn3\nn4\nn5\nn6\n' | docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic nokeys
 
 # --topic nokeys           — из какого топика читать
 # --from-beginning         — с самого старого оффсета; --max-messages 6 — выйти после шести
 # --property print.partition / print.offset — печатать партицию и оффсет (ключа нет, print.key не нужен)
-docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
-  --topic nokeys --from-beginning --max-messages 6 \
-  --property print.partition=true --property print.offset=true
+docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic nokeys --from-beginning --max-messages 6 --property print.partition=true --property print.offset=true
 # Partition:0  Offset:0  n1
 # Partition:0  Offset:1  n2
 # Partition:0  Offset:2  n3
@@ -155,25 +242,23 @@ docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server lo
 # --max-messages 2         — выйти после двух сообщений
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
 # --property print.key / print.partition / print.offset — печатать ключ, партицию и оффсет
-docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
-  --topic same --from-beginning --max-messages 2 \
-  --property print.key=true --property print.partition=true --property print.offset=true
+docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic same --from-beginning --max-messages 2 --property print.key=true --property print.partition=true --property print.offset=true
 # Partition:2  Offset:0  k1  from-console
 # Partition:1  Offset:0  k1  from-dotnet
 # Processed a total of 2 messages</code></pre>
     </div>
     <p>Лечится настройкой партиционера — нужно выбрать тот же алгоритм, что у Java-клиента:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var cfg = new ProducerConfig
+      <pre><code class="language-csharp">var cfg = new ProducerConfig                   // настройки продюсера
 {
     BootstrapServers = "localhost:9092",       // адрес брокера
     Acks = Acks.All,                           // ждать подтверждения от всех синхронных реплик
     EnableIdempotence = true,                  // защита от дублей при ретраях (глава 3)
     Partitioner = Partitioner.Murmur2Random,   // murmur2, как у Java-клиента
 };
-using var p = new ProducerBuilder&lt;string, string&gt;(cfg).Build();
-var dr = await p.ProduceAsync("same2", new Message&lt;string, string&gt; { Key = "k1", Value = "from-dotnet" });
-Console.WriteLine($"dotnet murmur2 k1 -&gt; partition {dr.Partition.Value}");
+using var p = new ProducerBuilder&lt;string, string&gt;(cfg).Build();   // создаём продюсера
+var dr = await p.ProduceAsync("same2", new Message&lt;string, string&gt; { Key = "k1", Value = "from-dotnet" });   // тот же ключ k1
+Console.WriteLine($"dotnet murmur2 k1 -&gt; partition {dr.Partition.Value}");   // куда положил .NET
 // dotnet murmur2 k1 -&gt; partition 2   &lt;- совпало с консолью</code></pre>
     </div>
     <table>
@@ -202,8 +287,7 @@ Console.WriteLine($"dotnet murmur2 k1 -&gt; partition {dr.Partition.Value}");
 # --topic keys             — какой топик менять
 # --partitions 6           — новое число партиций: было 3, станет 6
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
-docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
-  --alter --topic keys --partitions 6
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --alter --topic keys --partitions 6
 # (пусто, код возврата 0)  — при успехе утилита ничего не печатает
 
 # --describe --topic keys  — проверить результат: PartitionCount должен стать 6
@@ -214,8 +298,7 @@ docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:90
 
 # уменьшить нельзя
 # --partitions 4           — 4 меньше текущих 6: брокер откажет, число партиций только растёт
-docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
-  --alter --topic keys --partitions 4
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --alter --topic keys --partitions 4
 # Error while executing topic command : The topic keys currently has 6 partition(s); 4 would not be an increase.
 # ... InvalidPartitionsException: The topic keys currently has 6 partition(s); 4 would not be an increase.</code></pre>
     </div>
@@ -238,8 +321,7 @@ docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:90
 #                            без него выводятся только переопределённые вручную (динамические)
 # | grep -E '...'          — оставить в выводе две нужные строки вместо полусотни
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
-docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 \
-  --describe --entity-type brokers --entity-name 1 --all | grep -E 'auto.create.topics.enable|num.partitions'
+docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type brokers --entity-name 1 --all | grep -E 'auto.create.topics.enable|num.partitions'
 # auto.create.topics.enable=true   ... DEFAULT_CONFIG:auto.create.topics.enable=true
 # num.partitions=1                 ... STATIC_BROKER_CONFIG:num.partitions=1, DEFAULT_CONFIG:num.partitions=1</code></pre>
     </div>
@@ -249,7 +331,8 @@ docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9
       репликацией.</p>
 
     <h2>Реплики: что защищает от потери брокера</h2>
-    <p>Сейчас у всех партиций <code>ReplicationFactor: 1</code>: копия одна, и её потеря — потеря данных.
+    <p>В топиках одноброкерного стенда (<code>demo</code>, <code>keys</code>) у всех партиций
+      <code>ReplicationFactor: 1</code>: копия одна, и её потеря — потеря данных.
       <strong>Фактор репликации (RF, replication factor)</strong> — это сколько копий каждой партиции хранится
       в кластере: RF=1 — одна копия, только для локальных опытов; RF=3 — три копии на разных брокерах, и тогда
       потеря одного брокера данные не теряет. Лидер принимает записи, остальные реплики догоняют его.</p>
@@ -264,8 +347,7 @@ docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9
 # --all                    — все настройки, включая унаследованные значения по умолчанию
 # --bootstrap-server localhost:9092 — адрес брокера (утилита в контейнере — localhost)
 # grep -E 'min.insync.replicas|unclean.leader' — оставить только две нужные строки
-docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 \
-  --describe --entity-type topics --entity-name orders --all | grep -E 'min.insync.replicas|unclean.leader'
+docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type topics --entity-name orders --all | grep -E 'min.insync.replicas|unclean.leader'
 # min.insync.replicas=1                  ... DEFAULT_CONFIG:min.insync.replicas=1
 # unclean.leader.election.enable=false   ... DEFAULT_CONFIG:unclean.leader.election.enable=false</code></pre>
     </div>
@@ -298,6 +380,9 @@ docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9
         <li><strong>Автосоздание даёт 1 партицию и 1 реплику;</strong> в проде топики создают явно.</li>
         <li><strong>Надёжность — это RF, ISR и acks:</strong> 3 копии, <code>min.insync.replicas=2</code>,
           <code>acks=all</code>.</li>
+        <li><strong>В кластере у каждой партиции свой лидер:</strong> <code>Leader</code> — кто принимает
+          записи, <code>Replicas</code> — все копии, <code>Isr</code> — синхронные из них. Лидеры разных
+          партиций — разные брокеры.</li>
       </ul>
     </div>
 
