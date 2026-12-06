@@ -25,9 +25,25 @@
     <p><span class="tag core">основная глава</span></p>
 
     <h2>Зачем очередь внутри процесса</h2>
-    <p>Очередь нужна там, где <strong>принимать</strong> и <strong>обрабатывать</strong> выгодно с разной
-      скоростью. Классический пример — эндпоинт, который пишет событие в БД и должен ответить за 20 мс,
-      а обработка (пересчёт, вызов чужого API, отправка письма) занимает секунды. Варианты:</p>
+    <p>Сначала — на пальцах. Представьте кофейню: кассир принимает заказ и <strong>не варит кофе сам</strong> —
+      он ставит стаканчик на стойку выдачи и сразу обслуживает следующего. Бариста берёт стаканчики со стойки
+      и варит по одному. Стойка и есть очередь: она развязывает «приняли заказ» (секунды) и «сделали кофе»
+      (десятки секунд), поэтому кассир не ждёт бариста, а поток гостей не упирается в одного человека.</p>
+    <p>Дальше вся глава — про то, как такая стойка устроена в .NET (<code>Channel&lt;T&gt;</code>) и о чём
+      приходится договариваться:</p>
+    <ul>
+      <li><strong>сколько стаканов влезает на стойку</strong> — ёмкость канала; кончилось место, и кассир либо
+        ждёт (<code>Wait</code>, backpressure), либо ставит новый стаканчик поверх чужого, и кто-то уходит
+        не со своим (<code>DropOldest</code>);</li>
+      <li><strong>кто разбирает стойку</strong> — читатель канала; один бариста это <code>SingleReader</code>;</li>
+      <li><strong>как закрывают смену</strong> — <code>Writer.Complete()</code>: кассир ушёл, бариста доработал
+        оставшееся и ушёл. А если просто выключить свет посреди смены (отменить токен) — часть стаканов так и
+        останется стоять.</li>
+    </ul>
+    <p>Теперь то же самое в терминах сервиса. Очередь нужна там, где <strong>принимать</strong> и
+      <strong>обрабатывать</strong> выгодно с разной скоростью. Классический пример — эндпоинт, который пишет
+      событие в БД и должен ответить за 20 мс, а обработка (пересчёт, вызов чужого API, отправка письма)
+      занимает секунды. Варианты:</p>
     <table>
       <thead><tr><th>Подход</th><th>Что происходит с запросом</th><th>Когда подходит</th></tr></thead>
       <tbody>
@@ -107,8 +123,10 @@ Channel (DropOldest):   до 100, старое вытесняется      ← �
         <code>done</code>), и его ещё надо правильно выставить и увидеть из другого потока. Длину
         ограниченного канала можно посмотреть (<code>Reader.Count</code>) — она же и есть метрика
         загрузки.</li>
-      <li><strong><code>SingleReader</code>/<code>SingleWriter</code>.</strong> Канал знает, сколько у него
-        читателей и писателей, и при одном каждом работает без блокировок.</li>
+      <li><strong><code>SingleReader</code>/<code>SingleWriter</code>.</strong> Это <em>обещание</em> «у канала
+        не больше одного читателя (писателя) одновременно», по которому платформа может выбрать более дешёвую
+        реализацию. Что именно она выбирает и почему это не «выключение блокировок» — в разделе про три
+        решения ниже.</li>
     </ul>
     <p>Итого: <code>ConcurrentQueue</code> — когда нужна <em>просто потокобезопасная коллекция</em> и её
       разбирают в своём темпе (батчи, буферы, счётчики); <code>Channel&lt;T&gt;</code> — когда между
@@ -126,7 +144,7 @@ Channel (DropOldest):   до 100, старое вытесняется      ← �
         <code>Wait</code> (по умолчанию для bounded), <code>DropOldest</code>, <code>DropNewest</code>,
         <code>DropWrite</code>.</li>
       <li><strong>Сколько читателей и писателей</strong> (<code>SingleReader</code>/<code>SingleWriter</code>) —
-        если их правда по одному, канал может работать без блокировок.</li>
+        это обещание, а не переключатель: по нему платформа выбирает реализацию канала (разбор ниже).</li>
     </ol>
     <div class="codewrap">
       <pre><code class="language-csharp">// буфер на 100 событий
@@ -137,7 +155,68 @@ var channel = Channel.CreateBounded&lt;OrderEvent&gt;(new BoundedChannelOptions(
     SingleWriter = false,                      // пишут несколько обработчиков запросов
 });</code></pre>
     </div>
+    <p>Про флаги <code>SingleReader</code>/<code>SingleWriter</code> стоит сказать точнее, потому что их часто
+      ставят «на всякий случай». В документации к <code>ChannelOptions</code> это <strong>гарантия</strong>, а
+      не переключатель: «<code>true</code> if readers from the channel guarantee that there will only ever be
+      at most one read operation at a time», и дальше — «<em>if true, the channel may be able to optimize
+      certain operations</em> based on knowing about the single-reader guarantee». То есть флаг
+      <em>разрешает</em> оптимизацию и ничего не обещает; ставить его «на всякий случай» нельзя — это ложное
+      обещание, на котором держится контракт.</p>
+    <p>Что платформа с этим обещанием делает — проверено прогоном, по типу, который вернул
+      <code>Channel.Create*</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">bounded, без флагов:      BoundedChannel`1
+bounded, оба флага:       BoundedChannel`1                     ← флаги реализацию не меняют
+unbounded, без флагов:    UnboundedChannel`1
+unbounded, SingleReader:  SingleConsumerUnboundedChannel`1      ← уже другой тип</code></pre>
+    </div>
+    <ul>
+      <li><strong>Безграничный канал.</strong> Без флагов это <code>UnboundedChannel&lt;T&gt;</code> с
+        <code>ConcurrentQueue&lt;T&gt;</code> внутри — одна очередь на любое число читателей. С
+        <code>SingleReader = true</code> возвращается другой тип,
+        <code>SingleConsumerUnboundedChannel&lt;T&gt;</code>, и внутри у него
+        <code>SingleProducerSingleConsumerQueue&lt;T&gt;</code>, рассчитанная на одного читателя. В исходнике это
+        описано честно: «The queue itself supports at most one writer and one reader at a time; as a result,
+        since this channel supports multiple writers, all write access to the queue must be synchronized by the
+        channel» — то есть записи канал всё равно синхронизирует сам (писателей может быть много), а выигрыш
+        даёт более простая очередь, которой не нужно обслуживать нескольких читателей.</li>
+      <li><strong>Ограниченный канал.</strong> Здесь флаги на выбор реализации не влияют вовсе:
+        <code>Channel.CreateBounded</code> берёт из опций только ёмкость, режим и
+        <code>AllowSynchronousContinuations</code> — в исходнике это одна строка
+        <code>new BoundedChannel&lt;T&gt;(options.Capacity, options.FullMode, !options.AllowSynchronousContinuations, itemDropped)</code>.
+        Поэтому тип один и тот же, а внутри — <code>Deque</code> под общим <code>lock</code>. «Убрать
+        блокировку флагом» у ограниченного канала не получится: у него одна очередь и общие ожидания читателей
+        и писателей.</li>
+    </ul>
+    <p>Практический вывод: флаги — это одновременно документация вашего кода («как канал используют») и подсказка
+      платформе. <code>SingleReader = true</code> уместен там, где читатель правда один (обычно это
+      <code>BackgroundService</code>); если читателей может стать два, выигрыша в ограниченном канале не будет,
+      зато будет нарушение контракта.</p>
     <h2>Что реально происходит при переполнении</h2>
+    <p>У переполнения есть четыре политики, и различаются они тем, <strong>что именно вылетает</strong>, когда
+      места нет. Проверено прогоном на канале ёмкостью 2: пишем 1, 2, 3 и смотрим, что осталось в канале.</p>
+    <table>
+      <thead><tr><th><code>FullMode</code></th><th>Что делает при полном канале</th><th>В канале после 1, 2, 3</th><th>Когда подходит</th></tr></thead>
+      <tbody>
+        <tr><td><code>Wait</code> (по умолчанию)</td><td>Ждёт свободного места — ничего не теряется</td>
+          <td><code>1, 2</code> — третий не принят</td><td>Терять нельзя: заказы, платежи</td></tr>
+        <tr><td><code>DropOldest</code></td><td>Вытесняет <em>самый старый</em> элемент очереди</td>
+          <td><code>2, 3</code></td><td>Важны свежие данные: телеметрия, «последнее значение»</td></tr>
+        <tr><td><code>DropNewest</code></td><td>Вытесняет <em>последний добавленный</em> элемент очереди</td>
+          <td><code>1, 3</code> — вылетел 2</td><td>Почти никогда: старое остаётся, а порядок ломается</td></tr>
+        <tr><td><code>DropWrite</code></td><td>Выбрасывает сам записываемый элемент, очередь не трогает</td>
+          <td><code>1, 2</code> — вылетел 3</td><td>Новый элемент менее ценен, чем накопленные (сэмплы, счётчики)</td></tr>
+      </tbody>
+    </table>
+    <p>Разница между двумя «Drop»-режимами — ровно одно слово в документации: <code>DropNewest</code> —
+      «remove and ignore the newest item in the channel in order to make room for the item being written»,
+      <code>DropOldest</code> — «remove and ignore the oldest item…». То есть <code>DropOldest</code> держит
+      очередь свежей (вылетает то, что пришло раньше всех), а <code>DropNewest</code> оставляет старое и
+      выбрасывает из накопленного самый последний элемент. Для очереди событий это худший из трёх: устаревшие
+      данные остаются, а новые теряются непредсказуемо.</p>
+    <p>И общее свойство всех трёх <code>Drop*</code>: <code>TryWrite</code> возвращает <code>true</code>, даже
+      когда элемент выброшен (проверено). «Принято» здесь не значит «будет обработано» — понять по результату
+      <code>TryWrite</code>, что элемент не принят, можно только в режиме <code>Wait</code>.</p>
     <p>Первый и самый важный факт: <strong><code>TryWrite</code> не ждёт</strong>. Если места нет, он просто
       возвращает <code>false</code> — и элемент никуда не попал. Проверено на канале ёмкостью 2:</p>
     <div class="codewrap">
@@ -227,9 +306,57 @@ var consumer = Task.Run(async () =&gt;
       <li><strong>Хвост.</strong> После <code>Complete()</code> в буфере может остаться меньше 50 элементов.
         Если не обработать их отдельно, последние события потеряются — в примере это строка после цикла.</li>
       <li><strong>Время.</strong> Пачка может не набраться: поток редкий, а ждать нельзя. Тогда копят «до 50
-        элементов <em>или</em> 100 мс»: рядом с <code>ReadAllAsync</code> держат таймер и обрабатывают
-        накопленное по его срабатыванию. Это стандартный приём в очередях и в Kafka-консьюмерах.</li>
+        элементов <em>или</em> 100 мс» — и вот здесь <code>ReadAllAsync</code> перестаёт подходить: у него нет
+        таймаута, он ждёт следующий элемент сколько угодно. Рабочий цикл строится на
+        <code>WaitToReadAsync</code> + <code>TryRead</code>, а «часы» пачки — это
+        <code>CancellationTokenSource.CancelAfter</code> на остаток времени.</li>
     </ul>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// воркер батчинга: копит до maxBatch элементов, но не дольше maxWait
+async Task BatchAsync(ChannelReader&lt;OrderEvent&gt; reader, int maxBatch, TimeSpan maxWait, CancellationToken ct)
+{
+    var buffer = new List&lt;OrderEvent&gt;(maxBatch);                             // накопитель текущей пачки
+
+    while (await reader.WaitToReadAsync(ct))                                // есть хотя бы один элемент — начинаем пачку
+    {
+        var deadline = DateTime.UtcNow + maxWait;                           // дедлайн пачки: 100 мс от первого элемента
+        while (buffer.Count &lt; maxBatch)                                     // добираем, пока не набрали максимум
+        {
+            while (buffer.Count &lt; maxBatch &amp;&amp; reader.TryRead(out var item))  // забираем всё, что уже готово
+                buffer.Add(item);                                           // складываем в накопитель
+            if (buffer.Count == maxBatch) break;                            // набрали максимум — отправляем
+
+            var left = deadline - DateTime.UtcNow;                          // сколько осталось до дедлайна
+            if (left &lt;= TimeSpan.Zero) break;                              // время вышло — отправляем что есть
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);  // свой токен на ожидание
+            timeout.CancelAfter(left);                                      // отменится ровно по дедлайну пачки
+            try
+            {
+                if (!await reader.WaitToReadAsync(timeout.Token)) break;    // канал закрыт и пуст — добирать нечего
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)   // отменил таймер, а не остановка
+            {
+                break;                                                     // значит, пачка уходит по времени
+            }
+        }
+
+        await FlushAsync(buffer, ct);                                       // один INSERT на всю пачку
+        buffer.Clear();                                                     // накопитель снова пуст
+    }
+
+    if (buffer.Count &gt; 0) await FlushAsync(buffer, ct);                     // хвост после Writer.Complete()
+}</code></pre>
+    </div>
+    <p>Проверено прогоном (пачка «до 50 или 100 мс»; сначала 150 событий подряд, пауза, ещё 3, пауза, ещё 2 и
+      <code>Complete()</code>):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">пачки: 50 (по количеству), 50 (по количеству), 50 (по количеству), 3 (по таймауту), 2 (канал закрыт)
+всего элементов: 155</code></pre>
+    </div>
+    <p>То есть поток из 150 сразу дал три полные пачки, три события после паузы ушли по таймауту (ждать 50
+      бессмысленно), а последние два — хвостом после <code>Complete()</code>. Сумма размеров равна
+      отправленному: при обеих причинах отправки ничего не теряется.</p>
     <h2>Воркер: <code>BackgroundService</code> и остановка</h2>
     <p>Читатель канала живёт в фоновом сервисе. Регистрация — три строки: сам канал (Singleton), его
       <code>Reader</code> и hosted-сервис (глава 17):</p>
@@ -274,8 +401,40 @@ public sealed class OutboxWorker(
                 await HandleAsync(evt, CancellationToken.None);                   // дочитываем без отмены
         }
     }
+
+    private async Task HandleAsync(OrderEvent evt, CancellationToken ct)          // одно событие = один scope
+    {
+        await using var scope = scopes.CreateAsyncScope();                        // свой scope на итерацию
+        var handler = scope.ServiceProvider.GetRequiredService&lt;OrderHandler&gt;();   // Scoped-зависимости из scope
+        try
+        {
+            await handler.HandleAsync(evt, ct);                                   // внутри — свой DbContext
+        }
+        catch (Exception ex)                                                      // падение одного события...
+        {
+            log.LogError(ex, "Не обработали событие {Id}", evt.Id);               // ...логируем и живём дальше
+        }
+    }
 }</code></pre>
     </div>
+    <p>Теперь про <code>catch (OperationCanceledException)</code> — без него цикл не работает так, как ждёшь.
+      Завершений бывает два, и они разные:</p>
+    <ul>
+      <li><strong>Канал закрыли</strong> — писатель вызвал <code>Writer.Complete()</code>.
+        <code>ReadAllAsync</code> дочитывает остаток и завершает <code>await foreach</code>
+        <em>без исключения</em>: «данных больше не будет» — это нормальный конец последовательности (раздел
+        «Чтение» выше).</li>
+      <li><strong>Отменили токен</strong> — <code>stoppingToken</code> сработал при остановке хоста. Канал при
+        этом никто не закрывал, поэтому <code>ReadAllAsync</code> продолжает ждать следующий элемент — и его
+        ожидание прерывается отменой. Отмена в .NET выражается исключением
+        <code>OperationCanceledException</code> (в <code>await foreach</code> оно приходит из
+        <code>MoveNextAsync</code>), а не «тихим» выходом из цикла.</li>
+    </ul>
+    <p>Поэтому <code>try/catch</code> здесь не для красоты: <code>finally</code> с дренажом выполнится в любом
+      случае, но без <code>catch</code> исключение уйдёт из <code>ExecuteAsync</code> наружу, и штатная
+      остановка будет выглядеть как падение фонового сервиса (правило платформы — в боксе ниже). Гасят её
+      точечно, только для <code>OperationCanceledException</code>: настоящие ошибки обработки пусть остаются
+      ошибками.</p>
     <p>Что происходит при остановке, если дренажа нет, — видно в замере: писали через
       <code>WriteAsync</code> (все 100 приняты), потребитель работал по 10 мс на элемент, через 60 мс
       приложение начало останавливаться:</p>
