@@ -192,12 +192,96 @@ Area = 20</code></pre>
     </div>
     <div class="box note">
       <span class="t">Тот же симптом в реальном коде</span>
-      <p>Нарушение LSP узнаётся по запаху: <code>NotSupportedException</code> в наследнике, проверки
-        <code>if (x is SomeType)</code> вместо виртуального вызова, пустые переопределения. В стенде
-        <code>ReadOnlyCollection&lt;int&gt;</code> при попытке <code>Add</code> через <code>IList&lt;T&gt;</code>
-        бросает <code>NotSupportedException</code> — интерфейс обещает больше, чем реализация умеет. Платформа
-        пошла на это сознательно (нужен был неизменяемый вид списка), но именно поэтому в .NET есть отдельный
-        <code>IReadOnlyList&lt;T&gt;</code> — о нём следующий раздел.</p>
+      <p>Нарушение LSP узнаётся по трём запахам, и каждый виден в коде за минуту: наследник бросает
+        <code>NotSupportedException</code> на метод, который обещал базовый тип; переопределение пустое, то
+        есть метод вызывается, а ничего не делает; вызывающий код проверяет <code>if (x is SomeType)</code>
+        вместо обычного вызова виртуального метода. Ниже по короткому примеру на каждый — и вариант починки.</p>
+
+      <p><strong>1. Наследник не умеет то, что обещал базовый тип.</strong></p>
+      <div class="codewrap">
+        <pre><code class="language-csharp">public class FileStore                                    // контракт базового типа включает запись
+{
+    public virtual void Save(string data) { /* запись */ }   // вызывающий вправе ожидать, что запись будет
+}
+
+public sealed class ReadOnlyFileStore : FileStore         // наследник половину контракта не выполняет
+{
+    public override void Save(string data) =&gt;            // метод в типе есть, поведения нет
+        throw new NotSupportedException("только чтение");  // узнаётся только в рантайме
+}</code></pre>
+      </div>
+      <p>Чинится разделением контракта: тот же класс, но реализует он только то, что умеет, — записи в его
+        типе нет вовсе, и про <code>NotSupportedException</code> вызывающему знать не нужно.</p>
+      <div class="codewrap">
+        <pre><code class="language-csharp">public interface IStoreReader { string Load(); }           // контракт «читать»
+public interface IStoreWriter { void Save(string data); }   // контракт «писать»
+
+public sealed class ReadOnlyFileStore : IStoreReader { /* ... */ }        // реализует ровно то, что умеет
+public sealed class FileStore : IStoreReader, IStoreWriter { /* ... */ }  // умеет и то, и другое</code></pre>
+      </div>
+
+      <p><strong>2. Пустое переопределение.</strong> Хуже исключения: метод вызывается, ошибки нет, а работа
+        не сделана — и узнают об этом через месяц по недостающим данным.</p>
+      <div class="codewrap">
+        <pre><code class="language-csharp">public class OrderService                                 // базовый сервис обещает два действия
+{
+    public virtual void Save(Order order) { /* запись в БД */ }     // обещание: заказ сохранён
+    public virtual void SendReceipt(Order order) { /* письмо */ }   // обещание: чек отправлен
+}
+
+public sealed class DraftOrderService : OrderService      // черновик молча заглушил оба метода
+{
+    public override void Save(Order order) { }              // заказ не сохранён — никто не узнал
+    public override void SendReceipt(Order order) { }       // чек не отправлен — тоже молча
+}</code></pre>
+      </div>
+      <p>Компилятор доволен, исключения нет, тест на <code>void</code>-метод зелёный. Проверено: после
+        <code>Save</code> счётчик сохранений остался нулевым — работа не сделана, и ни одного сигнала об этом
+        нет.</p>
+      <p>Чинится отказом от наследования: черновик — не «сервис без половины методов», а отдельный тип со своим
+        единственным обязательством.</p>
+      <div class="codewrap">
+        <pre><code class="language-csharp">public sealed class DraftOrder                            // черновик: свой тип, своя ответственность
+{
+    public void Save() { /* сохранение черновика */ }      // одно обязательство, и оно выполняется
+}
+
+public sealed class OrderService                           // рабочий сервис: наследников нет
+{
+    public void Save(Order order) { /* запись в БД */ }     // обязательство выполняется...
+    public void SendReceipt(Order order) { /* письмо */ }   // ...и это тоже: заглушек не осталось
+}</code></pre>
+      </div>
+
+      <p><strong>3. Проверка типа вместо виртуального вызова.</strong> Базовый метод знает наследников
+        поименно — значит, каждый новый наследник заставляет править базовый код.</p>
+      <div class="codewrap">
+        <pre><code class="language-csharp">public decimal Price(Product product)                     // метод сам перечисляет виды товара
+{
+    if (product is DiscountedProduct discounted)            // про скидочный товар знает вызывающий
+        return discounted.BasePrice * 0.9m;                 // 10 % приклеены к этому if
+    return product.BasePrice;                               // любой новый вид товара молча попадёт сюда
+}</code></pre>
+      </div>
+      <p>Проверено: сезонный товар со своей ценой в такой схеме считается по обычной, и сообщения об ошибке нет.
+        Чинится переносом решения в наследника:</p>
+      <div class="codewrap">
+        <pre><code class="language-csharp">public class Product                                       // обычный товар
+{
+    public decimal BasePrice = 100m;                        // базовая цена
+    public virtual decimal Price() =&gt; BasePrice;            // поведение по умолчанию
+}
+
+public sealed class DiscountedProduct : Product             // скидочный товар
+{
+    public override decimal Price() =&gt; BasePrice * 0.9m;     // скидка — только здесь
+}</code></pre>
+      </div>
+      <p>Вызывающему достаточно <code>product.Price()</code>: про наследников он ничего не знает, и новый вид
+        товара не требует правок в чужом коде.</p>
+      <p>Платформа делает так же в <code>ReadOnlyCollection&lt;T&gt;</code>: запись через
+        <code>IList&lt;T&gt;</code> там бросает <code>NotSupportedException</code> — и именно поэтому в .NET
+        появился отдельный <code>IReadOnlyList&lt;T&gt;</code>, о нём следующий раздел.</p>
     </div>
 
 
