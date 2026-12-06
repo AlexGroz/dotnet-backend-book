@@ -30,6 +30,43 @@
       должны быть в коде и не должны обходиться снаружи</strong>. Если заказ нельзя оплатить дважды, это
       правило должно жить в типе <code>Order</code>, а не в голове разработчика и не в контроллере.</p>
 
+    <p>Проще говоря: правило нужно зашить внутрь самого объекта — в его методы, — а прямой доступ к полям
+      закрыть (<code>private set</code>), чтобы никто в программе не мог случайно поменять данные в обход
+      проверки. Пока <code>IsPaid</code> можно присвоить снаружи, «оплатить дважды» — вопрос дисциплины
+      разработчика. Когда сеттер закрыт, сделать это из кода уже невозможно.</p>
+    <p>Было: класс-мешок с данными, а правило — в контроллере.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public class Order                                             // «до»: данных больше, чем поведения
+{
+    public Guid Id { get; set; }                               // номер заказа можно переписать снаружи
+    public bool IsPaid { get; set; }                           // состояние оплаты открыто всем
+    public List&lt;OrderLine&gt; Lines { get; set; } = new();       // позиции меняются мимо любых проверок
+}
+
+// правило «оплатить можно один раз» живёт в контроллере...
+if (!order.IsPaid)                                             // ...и действует только там
+    order.IsPaid = true;                                       // то же самое может сделать любой другой код</code></pre>
+    </div>
+    <p>Стало: правило внутри типа, снаружи — только вызов метода.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class Order                                      // «после»: объект сам хранит свои правила
+{
+    public Guid Id { get; } = Guid.NewGuid();                  // номер задаётся один раз, внутри
+    public bool IsPaid { get; private set; }                   // читать можно всем, менять — только здесь
+    private readonly List&lt;OrderLine&gt; _lines = new();           // позиции спрятаны в приватное поле
+    public IReadOnlyCollection&lt;OrderLine&gt; Lines =&gt; _lines;     // наружу — только чтение
+
+    public void Pay()                                          // единственный способ оплатить заказ
+    {
+        if (IsPaid) throw new InvalidOperationException("Заказ уже оплачен");   // правило внутри объекта
+        IsPaid = true;                                         // состояние меняет только сам объект
+    }
+}</code></pre>
+    </div>
+    <p>Разницу видит компилятор, а не ревьюер: строка <code>order.IsPaid = true</code> рядом с этим классом
+      уже не собирается — <code>error CS0272</code>, «set accessor is inaccessible». Нарушить правило можно
+      только одним способом: вызвать <code>Pay</code>, а он проверяет.</p>
+
     <div class="box note">
       <span class="t">Семь слов, без которых глава не читается</span>
       <ul>
@@ -47,15 +84,15 @@
         <li><strong>Анемичная модель</strong> (безжизненная) — классы из одних <code>{ get; set; }</code>
           без логики, а правила размазаны по сервисам. Так пишут чаще всего, и это не DDD.</li>
         <li><strong>Outbox</strong> и <strong>сага</strong> — способы не потерять событие и не оставить
-          систему в полусостоянии; о них по одной фразе в конце главы и ссылки на главу 33 книги «Backend
-          на .NET».</li>
+          систему в полусостоянии; про Outbox — в разделе про доменные события, про сагу — в главе 33 книги
+          «Backend на .NET».</li>
       </ul>
     </div>
 
 
     <h2>Что из DDD — код, а что — договорённость</h2>
     <table>
-      <thead><tr><th>Понятие</th><th>Артефакт в коде</th><th>Проверяется прогоном?</th></tr></thead>
+      <thead><tr><th>Понятие</th><th>Как выглядит в коде</th><th>Проверяется прогоном?</th></tr></thead>
       <tbody>
         <tr><td>value object</td><td><code>record</code> с проверками в конструкторе</td>
           <td>да: равенство по значениям, отказ на некорректных данных</td></tr>
@@ -145,11 +182,18 @@ ok     | у класса с теми же полями равенства нет
     </ul>
     <div class="box tip">
       <span class="t">Проверки в конструкторе — и почему <code>with</code> их обходит</span>
-      <p>Валидация в конструкторе закрывает создание через <code>new</code>, но <code>with</code>-выражение
-        копирует объект, минуя конструктор: <code>money with { Amount = -5m }</code> даст невалидный объект,
-        если свойства объявлены с <code>init</code>. Лечится двумя способами: свойства только <code>get</code>
-        (как в примере — тогда <code>with</code> нечего менять) или <code>init</code>-аксессоры с проверкой
-        внутри <code>init</code>. Первый вариант проще и в примере использован он.</p>
+      <p>У <code>record</code> есть встроенный способ получить копию объекта с другим значением поля —
+        выражение <code>with</code>. Запись <code>money with { Amount = 200m }</code> читается как «возьми
+        <code>money</code>, сделай копию и поставь в копии <code>Amount</code> равным 200»; исходный объект
+        при этом не меняется. Работает это только для свойств с аксессором <code>init</code> — то есть
+        «задаётся при создании и в такой копии, больше никак».</p>
+      <p>Отсюда неожиданное следствие. Валидация в конструкторе закрывает создание через <code>new</code>, но
+        <code>with</code>-выражение копирует объект, минуя конструктор: <code>money with { Amount = -5m }</code>
+        даст невалидный объект, если свойства объявлены с <code>init</code> — проверено, копия получается
+        с <code>Amount = -5</code>. Лечится двумя способами: свойства только <code>get</code> (как в примере —
+        тогда <code>with</code> нечего менять, компилятор отвечает <code>error CS0200</code>) или
+        <code>init</code>-аксессоры с проверкой внутри <code>init</code>. Первый вариант проще, и в примере
+        использован он.</p>
     </div>
 
 
@@ -176,7 +220,7 @@ ok     | у класса с теми же полями равенства нет
 
     public IReadOnlyCollection&lt;OrderLine&gt; Lines =&gt; _lines;              // наружу — только чтение
 
-    public void AddLine(string sku, int quantity, Money price)          // добавление позиции
+    public void AddLine(string sku, int quantity, Money price)          // добавление позиции; sku — артикул товара
     {
         if (quantity &lt;= 0) throw new ArgumentOutOfRangeException(nameof(quantity));   // количество положительное
         if (_lines.Count &gt;= 10) throw new InvalidOperationException("Больше 10 позиций нельзя");   // лимит агрегата
@@ -282,6 +326,22 @@ ok     | внутри агрегата позиции всё-таки List | Lis
         всех проверок — в выводе «позиций: 2». Полная защита — вернуть <code>_lines.AsReadOnly()</code> (обёртка
         бросает <code>NotSupportedException</code> на запись) или копию через <code>_lines.ToArray()</code>.</li>
     </ul>
+    <p>Как это выглядит в коде — сначала обход, потом защита:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var bypass = (IList&lt;OrderLine&gt;)order.Lines;                          // приведение проходит: за интерфейсом лежит List
+bypass.Add(new OrderLine("SKU-99", 1, new Money(10m, "EUR")));      // позиция добавлена в обход всех проверок
+Console.WriteLine("после обхода: " + order.Lines.Count);            // 2 — инвариант обойдён
+
+public IReadOnlyCollection&lt;OrderLine&gt; Lines =&gt; _lines.AsReadOnly();   // защита: наружу уходит обёртка, а не сам список
+
+var safe = (IList&lt;OrderLine&gt;)order.Lines;                           // приведение по-прежнему проходит
+safe.Add(new OrderLine("SKU-100", 1, new Money(10m, "EUR")));       // но запись бросает NotSupportedException</code></pre>
+    </div>
+    <p><code>AsReadOnly()</code> ничего не копирует: обёртка показывает те же данные, но каждый метод записи в ней
+      бросает <code>NotSupportedException</code> — поэтому приведение к <code>IList&lt;T&gt;</code> перестаёт быть
+      дырой. Привести тип всё ещё можно, а изменить коллекцию — уже нельзя. Вариант с копией
+      (<code>_lines.ToArray()</code>) работает иначе: снаружи можно делать что угодно, но правки не долетят до
+      агрегата.</p>
     <div class="box warn">
       <span class="t">Проверено: <code>IReadOnlyCollection</code> — это тип, а не гарантия</span>
       <p>Стенд дважды показывает границу: свойство объявлено как <code>IReadOnlyCollection&lt;OrderLine&gt;</code>
@@ -305,17 +365,22 @@ ok     | внутри агрегата позиции всё-таки List | Lis
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed record OrderPaid(Guid OrderId, decimal Amount) : IDomainEvent;   // факт: заказ оплачен
 
-public IReadOnlyList&lt;IDomainEvent&gt; PullEvents()                      // забрать события и очистить список
+public sealed class Order                                    // тот же агрегат, что выше (остальные методы опущены)
 {
-    var copy = _events.ToArray();                                   // наружу отдаём копию, а не сам список
-    _events.Clear();                                                // очищаем: второй раз не вернутся
-    return copy;                                                    // вызывающий публикует их после сохранения
+    private readonly List&lt;IDomainEvent&gt; _events = new();      // список событий — приватное поле внутри агрегата
+
+    public IReadOnlyList&lt;IDomainEvent&gt; PullEvents()          // забрать события и очистить список
+    {
+        var copy = _events.ToArray();                        // наружу отдаём копию, а не сам список
+        _events.Clear();                                     // очищаем: второй раз не вернутся
+        return copy;                                         // вызывающий публикует их после сохранения
+    }
 }
 
-var firstPull = order.PullEvents();                                 // первый забор: одно событие
-Console.WriteLine("событий: " + firstPull.Count);                   // 1, тип OrderPaid
-var secondPull = order.PullEvents();                                // второй забор сразу после первого
-Console.WriteLine("событий: " + secondPull.Count);                  // 0</code></pre>
+var firstPull = order.PullEvents();                          // order — заказ, оплаченный в предыдущем разделе
+Console.WriteLine("событий: " + firstPull.Count);            // 1, тип OrderPaid
+var secondPull = order.PullEvents();                         // второй забор сразу после первого
+Console.WriteLine("событий: " + secondPull.Count);           // 0</code></pre>
     </div>
     <div class="codewrap">
       <pre><code class="language-text">ok     | событие оплаты накопилось | событий: 1, тип: OrderPaid
@@ -329,7 +394,10 @@ ok     | повторный забор событий пуст | событий:
         события публиковались бы при каждом чтении.</li>
       <li>Порядок «сначала <code>SaveChanges</code>, потом публикация» и его ненадёжность разобраны в главе 33
         книги «Backend на .NET» — там же Transactional Outbox, который закрывает окно между сохранением и
-        отправкой.</li>
+        отправкой. Простыми словами: Outbox — это таблица в той же базе, куда событие пишется одной транзакцией
+        вместе с заказом, а отдельный фоновый процесс читает её и отправляет в брокер. Если сеть моргнула,
+        событие остаётся в таблице и уйдёт со следующей попытки, а при откате транзакции не останется ни
+        заказа, ни события.</li>
     </ul>
 
 
