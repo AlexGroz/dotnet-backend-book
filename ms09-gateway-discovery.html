@@ -3,8 +3,11 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Глава 9 · Вход и обнаружение: API gateway, BFF, service discovery</title>
+<title>Глава 9 · Вход и обнаружение: шлюз, BFF и реестр сервисов</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -15,130 +18,418 @@
 <div class="container">
   <div class="chapter">
     <div class="part">Микросервисы · Часть IV. Вход и эксплуатация</div>
-    <h1>Глава 9. Вход и обнаружение: API gateway, BFF, service discovery</h1>
-    <p class="sublead">Клиент не должен знать, что сервисов пять и что их реплик восемь. Между внешним миром
-      и сервисами стоит шлюз, а внутри — механизм обнаружения экземпляров. Глава про две вещи, которых в
-      остальной книге нет совсем.</p>
+    <h1>Глава 9. Вход и обнаружение: шлюз, BFF и реестр сервисов</h1>
+    <p class="sublead">Сервисов пять, реплик у каждого восемь, адреса меняются при каждом деплое. Клиент не
+      должен об этом знать. Эта глава — про два механизма, которые это обеспечивают: <strong>шлюз</strong>
+      (единственная точка входа снаружи) и <strong>обнаружение</strong> (как один сервис находит другой
+      внутри). Всё с кодом и прогоном: шлюз на YARP, два сервиса, ответы 200 / 404 / 502.</p>
     <p><span class="tag core">основная глава</span></p>
 
-    <h2>Шлюз — это точка входа, а не «ещё один сервис»</h2>
-    <p>В описании паттерна сказано прямо: «An API gateway is typically the application’s entry point». В
-      каталоге у него есть отдельное определение:</p>
+    <h2>Проблема: у клиента не должно быть пяти адресов</h2>
+    <p>Представьте, что микро­сервисы выкатили «как есть», без единой точки входа. Мобильное приложение
+      вынуждено знать:</p>
+    <ul>
+      <li>адрес каждого сервиса — и менять его, когда сервис переехал;</li>
+      <li>какую версию API вызывать (у заказов v2, у платежей v1);</li>
+      <li>как аутентифицироваться в каждом из пяти сервисов — пять разных способов;</li>
+      <li>что делать, если один из пяти недоступен: показывать ошибку, повторять, деградировать.</li>
+    </ul>
+    <p>Каждый пункт — это код в клиенте, который придётся обновлять при каждом изменении внутри системы.
+      Через полгода клиент знает про внутреннее устройство больше, чем архитектор, — и любая правка требует
+      нового релиза мобильного приложения в сторе. Шлюз убирает эту зависимость: у клиента один адрес и один
+      контракт, а «сколько там сервисов» — внутреннее дело системы.</p>
+
+    <h2>Что такое шлюз</h2>
+    <p>В каталоге микро­сервисных паттернов определение короткое и точное:</p>
     <div class="box tip">
       <span class="t">API gateway (цитата)</span>
-      <p>«API gateway — a service that provides each client with unified interface to services».</p>
+      <p>«API gateway — a service that provides each client with unified interface to services». И там же:
+        «An API gateway is typically the application’s entry point».</p>
     </div>
-    <p>Практический смысл: у клиента один адрес и один контракт. Всё остальное — внутреннее дело системы:
-      сколько сервисов, на каких портах, какая версия, куда переехала реплика.</p>
+    <p>Два слова в этом определении важны. <strong>«Unified interface»</strong> — клиент видит не пять
+      сервисов, а один API: свои пути, свои коды, свои ошибки. <strong>«Entry point»</strong> — шлюз стоит на
+      границе, и всё, что приходит снаружи, проходит через него.</p>
+    <div class="codewrap">
+      <pre><code class="language-text">Без шлюза:                        С шлюзом:
+клиент ──► orders:5301             клиент ──► gateway:5300 ──┬──► orders:5301
+       ──► payments:5302                                     └──► payments:5302
+       ──► catalog:5303               один адрес, один контракт
+       ──► auth:5304                  внутренние адреса клиента не касаются
+       ──► notify:5305</code></pre>
+    </div>
 
     <h2>Что на самом деле делает шлюз</h2>
-    <p>Список обязанностей удобно брать не из головы, а из документации: у YARP (обратного прокси от
-      Microsoft, на котором обычно и строят шлюз в .NET) они перечислены явно. Цитаты из обзора YARP:</p>
+    <p>Список обязанностей удобно брать не из головы, а из документации инструмента. В .NET шлюз обычно
+      строят на YARP; в его обзоре сказано: «YARP (Yet Another Reverse Proxy) is a highly customizable reverse
+      proxy library for .NET» и «YARP is actively maintained and developed by Microsoft». Обязанности
+      перечислены там же — цитаты:</p>
     <table>
-      <thead><tr><th>Обязанность</th><th>Формулировка</th><th>Где механика в книге</th></tr></thead>
+      <thead><tr><th>Обязанность</th><th>Формулировка документации</th><th>Что это значит для клиента</th></tr></thead>
       <tbody>
-        <tr><td>Маршрутизация</td><td>«Directs requests to different backend servers based on predefined
-          rules, such as URL patterns or request headers»</td>
-          <td>Middleware и маршруты — глава 20 раздела .NET</td></tr>
-        <tr><td>Балансировка</td><td>«Distributes incoming traffic across multiple backend servers»</td>
-          <td>Реплики и пробы — глава 29</td></tr>
-        <tr><td>Снятие TLS</td><td>«SSL/TLS Termination — offloads the TLS encryption and decryption
-          processes from backend servers»</td>
-          <td>Kestrel и HTTPS — глава 19</td></tr>
+        <tr><td>Маршрутизация</td><td>«Directs requests to different backend servers based on predefined rules,
+          such as URL patterns or request headers»</td><td><code>/orders/42</code> и <code>/payments/7</code>
+          идут в разные сервисы, клиент этого не замечает</td></tr>
+        <tr><td>Балансировка</td><td>«Distributes incoming traffic across multiple backend servers to prevent
+          overloading a specific server»</td><td>Реплик может быть восемь — клиент видит один адрес</td></tr>
+        <tr><td>Снятие TLS</td><td>«SSL/TLS Termination: Offloads the TLS encryption and decryption processes
+          from backend servers, reducing their workload»</td><td>Сертификат живёт в одном месте, а не в каждом
+          сервисе</td></tr>
         <tr><td>Скрытие внутренней сети</td><td>«Internal service endpoints can be hidden from external
-          exposure»</td>
-          <td>Публичные пути и пробы — глава 29</td></tr>
+          exposure, protecting against some types of cyber attacks such as DDoS attacks»</td>
+          <td>Наружу торчит только шлюз</td></tr>
         <tr><td>Версии API</td><td>«Different versions of an API can be supported using different URL
-          mappings»</td>
-          <td>Версионирование — глава 32</td></tr>
+          mappings»</td><td><code>/v1/…</code> и <code>/v2/…</code> можно вести на разные кластеры</td></tr>
+        <tr><td>Кэш и защита</td><td>«Frequently requested resources can be cached to reduce the load on
+          backend servers»</td><td>Часть запросов до сервиса вообще не доходит</td></tr>
       </tbody>
     </table>
-    <p>Сюда же обычно добавляют то, что дешевле делать один раз на входе, чем в каждом сервисе: проверка
-      токена (глава 40), лимиты по клиенту (глава 29), корреляционный идентификатор в заголовке (глава 21).</p>
-    <p>Про сам YARP в обзоре сказано: «YARP (Yet Another Reverse Proxy) is a highly customizable reverse proxy
-      library for .NET» и «YARP is actively maintained and developed by Microsoft». Это и есть ответ на
-      вопрос «что взять вместо nginx, если хочется свою логику на C#».</p>
+    <p>Отдельно стоит то, чего в этом списке нет, но что почти всегда делают именно на шлюзе: проверка токена,
+      лимиты по клиенту и добавление идентификатора запроса для трассировки. Логика простая — это дешевле
+      сделать один раз на входе, чем пять раз внутри и потом ещё поддерживать в согласованном виде.</p>
 
-    <h2>BFF: у каждого клиента свой шлюз</h2>
+    <h2>Стенд: шлюз на YARP за сорок строк</h2>
+    <p>Чтобы не рассуждать абстрактно, поднимем настоящий шлюз. В стенде три хоста в одном процессе: сервис
+      заказов на 5301, сервис платежей на 5302 и шлюз на 5300. Каждый «сервис» отвечает тем, что видит: имя
+      сервиса, путь, который до него дошёл, и заголовки, которые добавил шлюз.</p>
+    <div class="codewrap">
+      <p class="cap">GatewayProbe.csproj — один пакет</p>
+      <pre><code class="language-xml">&lt;Project Sdk="Microsoft.NET.Sdk.Web"&gt;
+  &lt;PropertyGroup&gt;
+    &lt;TargetFramework&gt;net8.0&lt;/TargetFramework&gt;      &lt;!-- платформа стенда --&gt;
+    &lt;Nullable&gt;enable&lt;/Nullable&gt;                     &lt;!-- nullability включён --&gt;
+    &lt;ImplicitUsings&gt;enable&lt;/ImplicitUsings&gt;         &lt;!-- общие using --&gt;
+  &lt;/PropertyGroup&gt;
+  &lt;ItemGroup&gt;
+    &lt;PackageReference Include="Yarp.ReverseProxy" Version="2.2.0" /&gt;   &lt;!-- сам обратный прокси --&gt;
+  &lt;/ItemGroup&gt;
+&lt;/Project&gt;</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Program.cs, часть 1: два «сервиса» — один обработчик на любой путь</p>
+      <pre><code class="language-csharp">using Yarp.ReverseProxy.Configuration;   // RouteConfig, ClusterConfig, DestinationConfig
+
+// Фабрика «сервиса»: свой порт, ответ на любой путь.
+static WebApplication Backend(string name, string url)
+{
+    var b = WebApplication.CreateBuilder();                    // билдер бэкенда
+    b.WebHost.UseUrls(url);                                    // порт бэкенда
+    var app = b.Build();                                       // собираем хост сервиса
+    // ловим любой путь: сервис отвечает тем, что видит
+    app.MapGet("/{**path}", (HttpContext ctx, string? path) =&gt; Results.Json(new
+    {
+        service = name,                                        // кто ответил
+        path = "/" + (path ?? ""),                             // какой путь дошёл до сервиса
+        xfh = ctx.Request.Headers["X-Forwarded-Host"].ToString(),   // добавил ли шлюз заголовки
+        xfp = ctx.Request.Headers["X-Forwarded-Proto"].ToString(),  // схема исходного запроса
+    }));
+    return app;                                                // отдаём готовый хост
+}
+
+var orders = Backend("orders", "http://127.0.0.1:5301");        // сервис заказов
+var payments = Backend("payments", "http://127.0.0.1:5302");    // сервис платежей</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Program.cs, часть 2: маршруты, кластеры и включение прокси</p>
+      <pre><code class="language-csharp">var gb = WebApplication.CreateBuilder();                        // билдер шлюза
+gb.WebHost.UseUrls("http://127.0.0.1:5300");                    // единственный публичный порт
+gb.Services.AddReverseProxy().LoadFromMemory(                   // конфигурация прямо в коде
+    new[]
+    {
+        // /orders/** → сервис заказов, префикс /orders убираем
+        new RouteConfig
+        {
+            RouteId = "orders",                                 // имя маршрута
+            ClusterId = "orders",                               // куда ведём
+            Match = new RouteMatch { Path = "/orders/{**catch-all}" },   // что ловим
+            Transforms = new[] { new Dictionary&lt;string, string&gt; { ["PathRemovePrefix"] = "/orders" } },  // снять префикс
+        },
+        // /payments/** → сервис платежей, префикс тоже убираем
+        new RouteConfig
+        {
+            RouteId = "payments",                               // имя маршрута
+            ClusterId = "payments",                             // куда ведём
+            Match = new RouteMatch { Path = "/payments/{**catch-all}" },  // что ловим
+            Transforms = new[] { new Dictionary&lt;string, string&gt; { ["PathRemovePrefix"] = "/payments" } }, // снять префикс
+        },
+        // маршрут в никуда: что получит клиент, когда экземпляр мёртв
+        new RouteConfig
+        {
+            RouteId = "broken",                                 // имя маршрута
+            ClusterId = "broken",                               // кластер без живых экземпляров
+            Match = new RouteMatch { Path = "/broken/{**catch-all}" },   // что ловим
+        },
+    },
+    new[]
+    {
+        // кластер заказов: один адрес (в проде их несколько)
+        new ClusterConfig
+        {
+            ClusterId = "orders",                               // имя кластера
+            Destinations = new Dictionary&lt;string, DestinationConfig&gt;
+            {
+                ["d1"] = new DestinationConfig { Address = "http://127.0.0.1:5301/" },   // адрес экземпляра
+            },
+        },
+        // кластер платежей
+        new ClusterConfig
+        {
+            ClusterId = "payments",                             // имя кластера
+            Destinations = new Dictionary&lt;string, DestinationConfig&gt;
+            {
+                ["d1"] = new DestinationConfig { Address = "http://127.0.0.1:5302/" },   // адрес экземпляра
+            },
+        },
+        // кластер, у которого нет живого экземпляра: порт никто не слушает
+        new ClusterConfig
+        {
+            ClusterId = "broken",                               // имя кластера
+            Destinations = new Dictionary&lt;string, DestinationConfig&gt;
+            {
+                ["d1"] = new DestinationConfig { Address = "http://127.0.0.1:5399/" },   // мёртвый порт
+            },
+        },
+    });
+
+var gateway = gb.Build();                                       // собираем хост шлюза
+gateway.MapReverseProxy();                                      // включаем проксирование
+
+// запускаем все три хоста и ждём
+await Task.WhenAll(orders.RunAsync(), payments.RunAsync(), gateway.RunAsync());</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Прогон: <code>scripts/probe/GatewayProbe/run.sh</code> — пять проверок</p>
+      <pre><code class="language-bash"># через шлюз: маршрут orders, префикс /orders снят — до сервиса дошло /42
+$ curl -s http://127.0.0.1:5300/orders/42
+{"service":"orders","path":"/42","xfh":"127.0.0.1:5300","xfp":"http"}
+# и маршрут payments — тот же шлюз, другой сервис
+$ curl -s http://127.0.0.1:5300/payments/7
+{"service":"payments","path":"/7","xfh":"127.0.0.1:5300","xfp":"http"}
+# путь, которого нет в маршрутах: 404 от шлюза, до сервисов запрос не дошёл
+$ curl -s -o /dev/null -w 'code=%{http_code}\n' http://127.0.0.1:5300/
+code=404
+# напрямую в сервис, мимо шлюза: работает, и заголовков X-Forwarded-* нет
+$ curl -s http://127.0.0.1:5301/direct
+{"service":"orders","path":"/direct","xfh":"","xfp":""}
+# маршрут в мёртвый кластер: 502 Bad Gateway
+$ curl -s -o /dev/null -w 'code=%{http_code}\n' http://127.0.0.1:5300/broken/x
+code=502</code></pre>
+    </div>
+    <p>Четыре вывода из этого прогона, каждый — конкретное решение в архитектуре.</p>
+    <ul>
+      <li><strong>Префикс пути снимается трансформацией.</strong> Клиент зовёт <code>/orders/42</code>, а
+        сервис видит <code>/42</code>: значит сервису не нужно знать, что он «второй» за шлюзом. Если
+        сервис должен видеть полный путь, трансформацию убирают — это настройка, а не архитектура.</li>
+      <li><strong>Шлюз знает только свои маршруты.</strong> Всё остальное — <code>404</code>. Это
+        одновременно и плюс (нет «случайных» путей наружу), и ловушка: новый сервис не появится снаружи,
+        пока не добавлен маршрут.</li>
+      <li><strong>Коды ошибок различаются по источнику.</strong> <code>404</code> — «такого маршрута нет»
+        (ошибка конфигурации шлюза), <code>502</code> — «маршрут есть, а экземпляр не ответил» (проблема
+        сервиса). Клиенту это полезно различать, а вам — в метриках.</li>
+      <li><strong>Шлюз добавляет <code>X-Forwarded-Host</code> и <code>X-Forwarded-Proto</code>.</strong>
+        Сервис по ним узнаёт, как его звали снаружи. Без этого он генерирует ссылки вида
+        <code>http://127.0.0.1:5301/...</code> — и они не работают у клиента.</li>
+    </ul>
+
+    <h2>Шлюз — не защита</h2>
+    <p>В прогоне выше есть строка, которую легко пропустить: <code>curl http://127.0.0.1:5301/direct</code>
+      вернул <code>200</code> и <code>{"service":"orders","path":"/direct","xfh":"","xfp":""}</code>. Прямой
+      доступ к сервису работает, и шлюза в этой цепочке нет вообще.</p>
+    <p>Отсюда правило: <strong>шлюз убирает проблемы клиента, а не доступ к сервисам</strong>. Если сервисы
+      торчат в сеть, любой, кто знает адрес, обойдёт и проверку токена, и лимиты, и маршрутизацию. Закрывают
+      это не шлюзом, а сетью:</p>
+    <ul>
+      <li>сервисы слушают только внутренний интерфейс или приватную сеть, а наружу опубликован один порт;</li>
+      <li>в Kubernetes это NetworkPolicy и Service типа ClusterIP — снаружи виден только Ingress;</li>
+      <li>в Docker Compose сервисы вообще не публикуют порты на хост, если к ним не нужен доступ с ноутбука.</li>
+    </ul>
+    <p>Второе следствие того же факта: <strong>проверка токена на шлюзе не отменяет проверку в сервисе</strong>.
+      Внутренний вызов приходит не через шлюз (в стенде это видно по пустым <code>X-Forwarded-*</code>), и
+      сервис должен уметь отличить «свой» вызов от «чужого» сам. Иначе получается классическая дыра:
+      снаружи защищено, изнутри — открыто для любого, кто уже внутри.</p>
+
+    <h2>BFF: у каждого клиента свой фасад</h2>
+    <p>Один шлюз на всех работает, пока клиенты похожи. Веб хочет cookie и HTML-поля, мобильное приложение —
+      меньше данных и обновление токена, партнёрский API — только токен и версионированные поля. Через месяц
+      в шлюзе появляется <code>if (client == "mobile")</code>, через два — ветка на партнёра, а через три
+      никто не решается что-то там поменять. В каталоге для этого есть отдельный паттерн:</p>
     <div class="box tip">
       <span class="t">Backend for front-end (цитата)</span>
       <p>«Backend for front-end — a separate API gateway for each kind of client».</p>
     </div>
-    <p>Зачем: вебу нужны одни поля и cookie, мобильному — другие поля и меньше данных, партнёрскому API —
-      третьи и по токену. Если держать один шлюз на всех, он обрастает ветками «если клиент мобильный».
-      Отдельный BFF на каждый тип клиента — это отдельный сервис, который знает про свой клиент всё, а про
-      остальной мир — только контракты сервисов.</p>
-    <p>В книге BFF уже встречается в практическом контексте: в главе 40 именно BFF позволяет держать токен в
-      <code>httpOnly</code>-cookie, а не в <code>localStorage</code> — браузер токена не видит вовсе.</p>
+    <div class="codewrap">
+      <pre><code class="language-text">веб       ──► bff-web:5310     ─┐
+мобильное ──► bff-mobile:5311  ─┼──► orders, payments, catalog …
+партнёры  ──► bff-partner:5312 ─┘    каждый BFF знает только свой клиент</code></pre>
+    </div>
+    <p>BFF — это отдельный сервис, а не «настройка шлюза». У него свой контракт и своя команда-владелец;
+      внутри — вызовы сервисов, склейка ответов, обрезка полей под экран. Цена: три BFF вместо одного шлюза
+      (больше кода и деплоев). Выгода: изменения под мобильное приложение не задевают веб и партнёров.</p>
+    <p>Когда BFF не нужен: если клиент один (только веб) или контракты клиентов совпадают — хватает одного
+      шлюза. Начинать с BFF «на будущее» — это три сервиса, которые надо поддерживать без выгоды.</p>
 
-    <h2>Обнаружение: как клиент находит экземпляр</h2>
-    <p>Вторая половина вопроса — не «куда идти по пути», а «на каком адресе сейчас живёт сервис». Реплики
-      появляются и исчезают, IP меняются. В каталоге на это четыре паттерна (цитаты):</p>
+    <h2>Обнаружение: как сервис узнаёт адрес соседа</h2>
+    <p>Вторая половина главы — не про внешний вход, а про внутренний. Клиент видит один адрес, а
+      <code>orders</code> должен позвать <code>payments</code>: куда? Адрес зависит от среды (dev, staging,
+      prod), от реплики (их восемь) и от времени (после деплоя адреса другие). Каталог называет четыре
+      паттерна — цитаты:</p>
     <table>
       <thead><tr><th>Паттерн</th><th>Формулировка</th><th>Кто платит сложностью</th></tr></thead>
       <tbody>
         <tr><td><strong>Client-side discovery</strong></td><td>«client queries a service registry to discover
-          the locations of service instances»</td><td>Клиент: он спрашивает реестр и сам выбирает
-          экземпляр</td></tr>
+          the locations of service instances»</td><td>Клиент: он спрашивает реестр и сам выбирает экземпляр
+          (нужен балансировщик внутри клиента)</td></tr>
         <tr><td><strong>Server-side discovery</strong></td><td>«router queries a service registry to discover
           the locations of service instances»</td><td>Маршрутизатор: клиент знает только его</td></tr>
         <tr><td><strong>Service registry</strong></td><td>«a database of service instance locations»</td>
           <td>Инфраструктура: реестр надо поднять и держать живым</td></tr>
-        <tr><td><strong>Self registration</strong> / <strong>3rd party registration</strong></td>
-          <td>«service instance registers itself with the service registry» / «a 3rd party registers a
-            service instance»</td><td>Сервис (или платформа) должен сообщать о себе</td></tr>
+        <tr><td><strong>Self registration / 3rd party registration</strong></td>
+          <td>«service instance registers itself with the service registry» / «a 3rd party registers a service
+            instance»</td><td>Сервис (или платформа) должен сообщать о себе и убирать себя при остановке</td></tr>
       </tbody>
     </table>
-    <p>В контейнерной платформе обычно работает server-side вариант: реестр и балансировку берёт на себя
-      платформа. В Kubernetes про вход снаружи в документации сказано так: «An Ingress may be configured to
-      give Services externally-reachable URLs» — то есть роль «внешнего шлюза» играет Ingress, а роль
-      «внутреннего маршрутизатора» — Service (глава 15 раздела Docker).</p>
+    <p>Общий смысл: где-то должен быть список «кто сейчас жив», и кто-то должен его обновлять. Дальше вопрос
+      только в том, кто это делает — сам сервис, платформа или отдельный агент.</p>
 
-    <h2>Шлюз против балансировщика: не путать</h2>
+    <h2>Обнаружение в контейнерах: обычно его уже дали</h2>
+    <p>Если сервисы живут в Docker Compose или Kubernetes, отдельный реестр чаще всего не нужен — платформа
+      играет его роль. В Docker Compose это DNS по именам сервисов; документация говорит дословно:
+      «Each container can now look up the service name <code>web</code> or <code>db</code> and get back the
+      appropriate container's IP address» и «discover each other by name».</p>
+    <div class="codewrap">
+      <p class="cap">compose.yaml: адрес соседа — имя сервиса, а не IP</p>
+      <pre><code class="language-yaml">services:
+  orders:                                  # сервис заказов
+    build: ./orders                        # из своей папки
+    environment:
+      Payments__Url: http://payments:8080  # имя сервиса вместо адреса: разрешает DNS Compose
+  payments:                                # сервис платежей
+    build: ./payments                      # ни один порт наружу не публикуем
+</code></pre>
+    </div>
+    <p>В Kubernetes роли разделены: <em>внутреннее</em> обнаружение — это Service и DNS кластера, а
+      <em>внешний</em> вход — Ingress. Про DNS в документации отдельная тема «Kubernetes DNS-Based Service
+      Discovery», и там пример: «a Pod in the <code>test</code> namespace can successfully resolve either
+      <code>data.prod</code> or <code>data.prod.svc.cluster.local</code>». Про Ingress формулировка такая:
+      «An Ingress may be configured to give Services externally-reachable URLs».</p>
     <table>
-      <thead><tr><th></th><th>Балансировщик (LB)</th><th>API gateway</th></tr></thead>
+      <thead><tr><th>Вопрос</th><th>Кто отвечает в Compose</th><th>Кто отвечает в Kubernetes</th></tr></thead>
       <tbody>
-        <tr><td>Вопрос, на который отвечает</td><td>«В какую из N одинаковых копий отдать запрос»</td>
-          <td>«Какой сервис обслуживает этот путь и что сделать до вызова»</td></tr>
-        <tr><td>Знает про</td><td>Экземпляры одного сервиса</td><td>Все сервисы, пути, версии, клиентов</td></tr>
-        <tr><td>Обычно живёт</td><td>Перед группой реплик</td><td>На границе системы, перед всеми сервисами</td></tr>
+        <tr><td>Внешний вход</td><td>опубликованный порт шлюза</td><td>Ingress (+ контроллер)</td></tr>
+        <tr><td>Как найти соседа внутри</td><td>DNS по имени сервиса</td><td>Service + DNS кластера</td></tr>
+        <tr><td>Кто выбирает экземпляр</td><td>DNS + балансировщик платформы</td><td>kube-proxy/Service</td></tr>
+        <tr><td>Нужен ли отдельный реестр</td><td>нет</td><td>нет</td></tr>
       </tbody>
     </table>
-    <p>На практике они стоят друг за другом: облачный LB → Ingress или шлюз → Service → реплики пода. Каждый
-      уровень отвечает только за свой вопрос.</p>
+    <p>Отдельный реестр (Consul, Eureka и подобные) появляется там, где платформы нет: виртуальные машины,
+      legacy-инфраструктура, несколько кластеров с разными средами. Тогда работает один из четырёх паттернов
+      выше — и это уже отдельная инфраструктурная задача, а не «настройка сервиса».</p>
 
-    <h2>Три ошибки шлюза</h2>
-    <ul>
-      <li><strong>Бизнес-логика в шлюзе.</strong> Как только в шлюзе появляется «собери заказ из трёх
-        сервисов и посчитай скидку», он становится общей точкой изменений — ровно та «тесная
-        design-time-связность», от которой мы уходили (глава 1). Шлюз маршрутизирует, а не думает.</li>
-      <li><strong>Шлюз как единственный экземпляр.</strong> Он встал — встала вся система, хотя сервисы
-        живы. Шлюз — тоже реплицируемый сервис со своими пробами и лимитами (глава 29).</li>
-      <li><strong>Два входа одновременно.</strong> Часть клиентов ходит через шлюз, часть — напрямую в
-        сервисы. Тогда лимиты, аутентификация и версии действуют «наполовину», и никто не знает, кто на
-        самом деле пользуется контрактом.</li>
-    </ul>
+    <h2>Шлюз и балансировщик — разные вопросы</h2>
+    <table>
+      <thead><tr><th></th><th>Балансировщик</th><th>API gateway</th></tr></thead>
+      <tbody>
+        <tr><td>Вопрос</td><td>«В какую из N одинаковых копий отдать запрос»</td>
+          <td>«Какой сервис обслуживает этот путь и что сделать до вызова»</td></tr>
+        <tr><td>Что знает</td><td>экземпляры одного сервиса</td><td>все сервисы, пути, версии, клиентов</td></tr>
+        <tr><td>Где стоит</td><td>перед группой реплик</td><td>на границе системы, перед всеми сервисами</td></tr>
+        <tr><td>Что ломается</td><td>перекос трафика между репликами</td><td>неверный маршрут, потеря заголовков,
+          двойная авторизация</td></tr>
+      </tbody>
+    </table>
+    <p>На практике они стоят друг за другом: облачный балансировщик → Ingress или шлюз → Service → реплики.
+      Каждый уровень отвечает только за свой вопрос, и путать их не надо.</p>
 
-    <h2>Три вопроса на интервью</h2>
+    <h2>Пять ошибок, которые видно в проде</h2>
     <ol>
-      <li><strong>«Зачем нужен API gateway, если есть балансировщик?»</strong> — разные вопросы: LB
-        распределяет по копиям одного сервиса, шлюз маршрутизирует по сервисам и берёт на себя вход:
-        TLS, токен, лимиты, версии. Обычно они работают вместе.</li>
-      <li><strong>«Что такое BFF и почему не один шлюз на всех?»</strong> — у разных клиентов разные
-        требования к данным и способу аутентификации; один шлюз превращается в набор условий. BFF —
-        отдельный шлюз на тип клиента.</li>
-      <li><strong>«Как сервис узнаёт адрес соседа?»</strong> — через реестр: либо клиент спрашивает реестр
-        (client-side discovery), либо маршрутизатор делает это за него (server-side discovery); в
-        Kubernetes это берёт на себя платформа.</li>
+      <li><strong>Бизнес-логика в шлюзе.</strong> Как только шлюз начинает «собирать заказ из трёх сервисов
+        и считать скидку», он становится общей точкой изменений: любая правка бизнес-правила — релиз
+        инфраструктуры. Шлюз маршрутизирует и снимает общие заботы, а не думает за домен.</li>
+      <li><strong>Один экземпляр шлюза.</strong> Он упал — встала вся система, хотя сервисы живы. Шлюз — такой
+        же реплицируемый сервис со своими пробами и лимитами.</li>
+      <li><strong>Два входа одновременно.</strong> Часть клиентов ходит через шлюз, часть — напрямую в
+        сервисы (это и есть наш прогон с прямым <code>200</code>). Тогда лимиты и аутентификация действуют
+        «наполовину», и никто не знает, кто реально пользуется контрактом.</li>
+      <li><strong>Шлюз без лимитов.</strong> Единственная точка входа — идеальное место, чтобы отбить
+        перегрузку: один клиент с 10 000 rps кладёт и шлюз, и все сервисы за ним.</li>
+      <li><strong>Авторизация только на шлюзе.</strong> Внутренний вызов приходит без шлюза — и сервис верит
+        любому. Проверка прав должна жить в сервисе, который владеет данными.</li>
+    </ol>
+
+    <div class="box gold">
+      <span class="t">★ Чек-лист: вход и обнаружение готовы</span>
+      <ul>
+        <li>У клиента один адрес; список внутренних сервисов наружу не утекает.</li>
+        <li>Шлюз реплицирован, у него есть пробы и лимиты по клиенту.</li>
+        <li>Маршруты описаны декларативно и лежат в репозитории; новый сервис подключается правкой
+          конфигурации, а не релизом шлюза.</li>
+        <li>Сервисы недоступны снаружи напрямую (приватная сеть, ClusterIP, NetworkPolicy).</li>
+        <li>Шлюз пробрасывает <code>X-Forwarded-*</code> и идентификатор запроса; сервис учитывает
+          <code>X-Forwarded-Proto</code> при генерации ссылок.</li>
+        <li>Различаются <code>404</code> (нет маршрута) и <code>502</code>/<code>503</code> (маршрут есть,
+          экземпляр не ответил) — в логах и метриках.</li>
+        <li>Адрес соседа берётся из конфигурации или DNS платформы, а не вписан в код.</li>
+      </ul>
+    </div>
+
+    <h2>Что спросят</h2>
+    <ol>
+      <li><strong>«Зачем API gateway, если есть балансировщик?»</strong> — разные вопросы: балансировщик
+        раздаёт трафик по копиям одного сервиса, шлюз маршрутизирует по сервисам и берёт на себя вход.
+        Обычно они работают вместе.</li>
+      <li><strong>«Что такое BFF и почему не один шлюз на всех?»</strong> — у разных клиентов разные данные
+        и способы аутентификации; один шлюз превращается в набор условий. BFF — отдельный шлюз на тип
+        клиента.</li>
+      <li><strong>«Как сервис находит соседа?»</strong> — из DNS платформы (Compose, Kubernetes) или через
+        реестр: client-side discovery (спрашивает клиент) или server-side (спрашивает маршрутизатор).</li>
+      <li><strong>«Шлюз защищает внутренние сервисы?»</strong> — нет, он убирает сложность клиента. Доступ
+        закрывают сетью, а проверку прав делают в сервисе-владельце данных.</li>
     </ol>
 
     <div class="box note">
-      <span class="t">Честно о проверяемости</span>
-      <p>Определения API gateway, BFF, service discovery, service registry и регистрации — дословные цитаты
-        из оглавления паттернов microservices.io. Список обязанностей прокси — дословные цитаты из обзора
-        YARP (learn.microsoft.com, раздел Overview of YARP). Про Ingress — цитата из документации
-        Kubernetes. Своего прогона у этой главы нет: стенд со шлюзом в книге пока не поднят, поэтому
-        ничего про «сколько добавляет мс» здесь не утверждается.</p>
+      <span class="t">Что здесь проверено, а что нет</span>
+      <p>Прогон: три хоста в одном процессе (Kestrel), YARP 2.2.0, .NET 8 — маршрутизация с двумя префиксами,
+        снятие префикса, <code>404</code> на путь вне маршрутов, <code>502</code> на мёртвый кластер, прямой
+        доступ к сервису мимо шлюза и добавление <code>X-Forwarded-Host</code>/<code>X-Forwarded-Proto</code>.
+        Воспроизводится: <code>bash scripts/probe/GatewayProbe/run.sh</code>.</p>
+      <p>Цитаты: определения API gateway, BFF и четырёх паттернов обнаружения — из каталога
+        микро­сервисных паттернов; обязанности прокси — из обзора YARP; про DNS Compose, DNS Kubernetes и
+        Ingress — из документации Docker и Kubernetes. Стенда с настоящим Kubernetes в книге нет: раздел про
+        Ingress и NetworkPolicy — описание поведения платформы, а не измерение.</p>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Для закрепления в основной книге</span>
+      <p>Глава самодостаточна, но механику удобнее добирать по разделам. Что читать и что именно важно:</p>
+      <table>
+        <thead><tr><th>Тема из этой главы</th><th>Где в основной книге</th><th>Что важно</th></tr></thead>
+        <tbody>
+          <tr><td>Конвейер запроса, порядок middleware, маршрутизация</td>
+            <td>«Backend на .NET», глава 20 «Middleware»</td><td>важна вся глава</td></tr>
+          <tr><td>Идентификатор запроса и корреляция через шлюз</td>
+            <td>«Backend на .NET», глава 21 «Логирование»</td>
+            <td>разделы «Scope и корреляция» и «Трейсы: один запрос через все сервисы»</td></tr>
+          <tr><td>Лимиты по клиенту, пробы, корректная остановка шлюза</td>
+            <td>«Backend на .NET», глава 29 «Масштабирование»</td>
+            <td>важна вся глава</td></tr>
+          <tr><td>Таймауты и повторы на исходящих вызовах шлюза</td>
+            <td>«Backend на .NET», глава 28 «Устойчивость внешних вызовов»</td>
+            <td>разделы про таймаут, retry и предохранитель</td></tr>
+          <tr><td>Проверка токена на входе</td>
+            <td>«Backend на .NET», глава 40 «Аутентификация»</td>
+            <td>разделы про подпись, claims и срок жизни токена</td></tr>
+          <tr><td>Права на операцию и 403 против 404</td>
+            <td>«Backend на .NET», глава 41 «Авторизация»</td>
+            <td>политики и resource-handler</td></tr>
+          <tr><td>Версии API в маршрутах шлюза</td>
+            <td>«Backend на .NET», глава 32 «Контракты REST»</td>
+            <td>раздел про версионирование (URL против заголовка)</td></tr>
+          <tr><td>Сети Docker: как сервисы видят друг друга</td>
+            <td>«Docker», главы 8 «Сеть» и 11 «Compose»</td><td>важны обе главы</td></tr>
+          <tr><td>Ingress, Service, пробы в кластере</td>
+            <td>«Docker», глава 15 «Поставка: CI/CD и Kubernetes»</td><td>важна вся глава</td></tr>
+        </tbody>
+      </table>
+      <p>Больше про сам паттерн входа и обнаружения в основной книге ничего нет: этот материал живёт здесь.</p>
     </div>
 
     <div class="pager">
@@ -147,5 +438,6 @@
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>
