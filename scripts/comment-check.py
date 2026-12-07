@@ -167,7 +167,7 @@ def main():
     explicit = bool(targets)
     if not explicit:
         targets = sorted(glob.glob('ch*.html') + glob.glob('cs*.html') + glob.glob('pt*.html')
-                         + glob.glob('sql*.html'))
+                         + glob.glob('sql*.html') + glob.glob('ms*.html'))
     total_blocks = total_bad = 0
     for path in targets:
         blocks, bad = check_file(path)

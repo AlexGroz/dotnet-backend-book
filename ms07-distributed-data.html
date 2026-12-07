@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 7 · Данные в микросервисах: саги, outbox, CQRS и сборка ответа</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="ms06-contracts.html">← Контракты</a>
+  <span class="booktitle">Микросервисы</span>
+  <a href="ms08-event-sourcing.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Микросервисы · Часть III. Данные</div>
+    <h1>Глава 7. Данные в микросервисах: саги, outbox, CQRS и сборка ответа</h1>
+    <p class="sublead">У каждого сервиса своя база — значит, транзакции на два сервиса больше нет. Всё
+      остальное в этой главе — четыре способа жить без неё: сага, command-side replica, сборка ответа и
+      CQRS. Плюс тот, без которого они не работают: outbox.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Четыре паттерна, дословно из каталога</h2>
+    <p>Каталог называет их <em>service collaboration patterns</em> и в описании паттерна пишет прямо:
+      «The solution is to use the service collaboration patterns, which implement distributed operations as a
+      series of local transactions». Вот определения (цитаты):</p>
+    <table>
+      <thead><tr><th>Паттерн</th><th>Формулировка каталога</th><th>Какую задачу решает</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Saga</strong></td>
+          <td>«use sagas, which a sequences of local transactions, to maintain data consistency across
+            services»</td>
+          <td>Команда, меняющая данные в нескольких сервисах (создать заказ, списать деньги,
+            зарезервировать товар)</td></tr>
+        <tr><td><strong>API composition</strong></td>
+          <td>«implement queries by invoking the services that own the data and performing an in-memory
+            join»</td>
+          <td>Запрос, которому нужны данные нескольких сервисов</td></tr>
+        <tr><td><strong>CQRS</strong></td>
+          <td>«implement queries by maintaining one or more materialized views that can be efficiently
+            queried»</td>
+          <td>Тот же запрос, но когда собирать его на каждый вызов слишком дорого</td></tr>
+        <tr><td><strong>Command-side replica</strong></td>
+          <td>«maintain a queryable replica of data in a service that implements a command API»</td>
+          <td>Команде для решения нужны данные соседа — держим копию у себя</td></tr>
+      </tbody>
+    </table>
+    <p>И два факта оттуда же, которые часто путают местами: «The Saga, Command-side replica and CQRS patterns
+      use asynchronous messaging» — то есть три из четырёх работают через события, а не через синхронные
+      вызовы. И: «Services typically need to use the Transaction Outbox pattern to atomically update
+      persistent business entities and send a message» — события надо отправлять через outbox, иначе сага
+      начинается с потерянного сообщения.</p>
+
+    <h2>Сага: последовательность локальных транзакций</h2>
+    <p>Пример: оформление заказа. Одна «бизнес-транзакция» распадается на четыре локальные, и у каждой есть
+      <strong>компенсация</strong> — действие, отменяющее её результат:</p>
+    <table>
+      <thead><tr><th>Шаг</th><th>Что делает</th><th>Компенсация при сбое дальше по цепочке</th></tr></thead>
+      <tbody>
+        <tr><td>1. Заказ</td><td>Создаёт заказ со статусом «новый»</td><td>Отменить заказ</td></tr>
+        <tr><td>2. Платёж</td><td>Списывает деньги</td><td>Вернуть деньги</td></tr>
+        <tr><td>3. Резерв</td><td>Резервирует товар на складе</td><td>Снять резерв</td></tr>
+        <tr><td>4. Отгрузка</td><td>Оформляет отгрузку</td><td>Отменить отгрузку</td></tr>
+      </tbody>
+    </table>
+    <p>Компенсация — не «откат транзакции»: деньги уже списаны, письмо уже отправлено, товар уже
+      зарезервирован. Компенсация — это <em>новая</em> операция, которая приводит мир в согласованное
+      состояние.</p>
+
+    <p>Оркестратор саги целиком помещается в двадцать строк. Он не знает, что внутри шага — HTTP, SQL или
+      публикация события:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Шаг саги: что сделать и чем это отменить.
+sealed record Step(string Name, Func&lt;Task&gt; Do, Func&lt;Task&gt; Undo);
+
+// Оркестратор: выполняет шаги по порядку, при сбое откатывает выполненные.
+async Task RunAsync(Step[] steps)
+{
+    var done = new List&lt;Step&gt;();                            // что выполнено и подлежит компенсации
+    foreach (var step in steps)                             // идём вперёд по цепочке
+    {
+        try
+        {
+            await step.Do();                                // локальная транзакция шага
+            done.Add(step);                                 // запоминаем: этот шаг можно откатить
+        }
+        catch (Exception)                                   // шаг упал
+        {
+            for (var i = done.Count - 1; i &gt;= 0; i--)       // от последнего выполненного назад
+                await done[i].Undo();                       // компенсация шага
+            throw;                                          // ошибку отдаём наружу
+        }
+    }
+}</code></pre>
+    </div>
+    <p>Стенд <code>scripts/probe/SagaProbe</code> прогоняет два сценария: сбой на третьем шаге и успешный
+      проход. Вот его настоящий вывод:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | сбой на третьем шаге поймали | InvalidOperationException
+ok     | компенсации идут в обратном порядке | do:order, do:charge, do:reserve, undo:charge, undo:order
+ok     | упавший шаг не компенсируется | undo:reserve в журнале: False
+ok     | шаг после сбоя не выполнялся | do:ship в журнале: False
+ok     | успешная сага не делает откатов | do:order, do:charge, do:reserve, do:ship
+
+Проверок: 5, расхождений: 0</code></pre>
+    </div>
+    <ul>
+      <li><strong>Откат идёт назад по цепочке</strong>: сперва <code>undo:charge</code>, потом
+        <code>undo:order</code>. Если откатывать вперёд, можно вернуть деньги за заказ, который уже
+        отменён.</li>
+      <li><strong>Упавший шаг не компенсируется</strong>: <code>undo:reserve</code> в журнале нет. Его
+        локальная транзакция и так не прошла, отменять нечего.</li>
+      <li><strong>Шаг после сбоя не выполняется</strong>: <code>do:ship</code> отсутствует — дальше по
+        цепочке сага не идёт.</li>
+      <li><strong>Успешная сага не делает ни одного отката</strong> — иначе «компенсации» превратились бы в
+        обязательные действия.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Что этот прогон не проверяет</span>
+      <p>В настоящей саге каждый шаг — отдельная транзакция в своей базе, компенсация может не сработать или
+        сработать дважды. Поэтому:</p>
+      <ul>
+        <li>компенсации обязаны быть <strong>идемпотентными</strong> (глава 5): повторный
+          <code>Refund</code> не должен вернуть деньги дважды;</li>
+        <li>шаги и компенсации надо <strong>записывать</strong> (таблица состояния саги), иначе после
+          падения оркестратора неизвестно, что уже сделано;</li>
+        <li>если компенсация не сработала — нужен <strong>ручной разбор</strong> и алерт, это бизнес-дыра,
+          а не техническая ошибка;</li>
+        <li>«отменить письмо» нельзя: успели отправить — компенсацией будет второе письмо «заказ
+          отменён».</li>
+      </ul>
+    </div>
+
+    <h2>Оркестрация или хореография</h2>
+    <table>
+      <thead><tr><th></th><th>Оркестрация</th><th>Хореография</th></tr></thead>
+      <tbody>
+        <tr><td>Кто ведёт процесс</td><td>Отдельный координатор (оркестратор) знает шаги и вызывает
+          их</td><td>Сервисы слушают события друг друга и сами решают, что делать</td></tr>
+        <tr><td>Плюсы</td><td>Процесс видно целиком в одном месте, проще отладка и ручной разбор</td>
+          <td>Нет центральной точки, меньше связности, каждый сервис знает только свои события</td></tr>
+        <tr><td>Минусы</td><td>Оркестратор надо писать, тестировать и держать в HA; он знает про всех</td>
+          <td>Логику процесса «размазало» по сервисам, увидеть её целиком можно только по трассировке</td></tr>
+        <tr><td>Когда выбирают</td><td>Длинный процесс с ветвлениями и компенсациями (заказ, оплата,
+          доставка)</td><td>Короткие реакции «на это событие сделай то» (обновить копию, отправить
+          письмо)</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Сборка ответа: API composition, CQRS и копия у команды</h2>
+    <p>Три паттерна отличаются не техникой, а вопросом «сколько это стоит на каждый запрос».</p>
+    <ul>
+      <li><strong>API composition</strong> — «сходить в три сервиса и склеить в памяти» (цитата каталога:
+        «performing an in-memory join»). Годится для редких запросов и небольших объёмов. Плохо, когда
+        результат надо <em>отсортировать и постранично отдать</em>: собрать в памяти можно, а вот «дай 20
+        последних заказов по всем клиентам» требует выгрузить всё.</li>
+      <li><strong>CQRS</strong> — отдельная модель чтения (проекция), которую наполняют события. Цитата:
+        «implement queries by maintaining one or more materialized views that can be efficiently queried».
+        Стоимость — в задержке: проекция отстаёт, и это надо показать пользователю честно.</li>
+      <li><strong>Command-side replica</strong> — обратный случай: команде (записи) нужны данные соседа,
+        чтобы принять решение. Держим у себя копию нужных полей, обновляем событиями.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Eventual consistency — это не «данные правильные, просто позже»</span>
+      <p>Итоговая согласованность означает, что <strong>в каждый момент времени система может быть
+        несогласованной</strong>. Из этого следуют конкретные решения в коде:</p>
+      <ul>
+        <li>ответ «заказ создан» может прийти раньше, чем проекция «мои заказы» его покажет — интерфейс не
+          должен врать, что заказа нет;</li>
+        <li>проверять инвариант между сервисами «прочитать и потом записать» нельзя — между чтением и
+          записью сосед изменит данные;</li>
+        <li>лаг проекции — метрика (раздел .NET, глава 21), а не «мелочь»: его надо мерить и алертить.</li>
+      </ul>
+    </div>
+
+    <h2>Где механика</h2>
+    <p>Всё, что делает эти паттерны надёжными, уже разобрано в разделе .NET:</p>
+    <ul>
+      <li><a href="ch33-outbox-idempotency.html">глава 33 «Outbox и идемпотентность»</a> — почему нет общей
+        транзакции «база + брокер», как устроена таблица outbox, как отправляет воркер, как сделать
+        обработчик идемпотентным;</li>
+      <li><a href="ch27-channels.html">глава 27 «Очереди и фоновая обработка»</a> — очередь внутри
+        процесса, каналы, батчинг, аккуратная остановка воркера;</li>
+      <li><a href="kf06-transactions.html">глава 6 Kafka «Транзакции»</a> и
+        <a href="mq02-publishing-confirms.html">глава 2 RabbitMQ «Подтверждения»</a> — какие гарантии даёт
+        транспорт;</li>
+      <li><a href="sql22-transactions-isolation.html">глава 22 SQL «Транзакции и изоляция»</a> — границы
+        локальной транзакции, из которых сага и складывается.</li>
+    </ul>
+
+    <h2>Три вопроса на интервью</h2>
+    <ol>
+      <li><strong>«Как обеспечить согласованность между сервисами?»</strong> — своя база у каждого →
+        ACID-транзакции нет → сага из локальных транзакций с компенсациями; события через outbox; шаги
+        идемпотентны; итоговая согласованность с измеряемым лагом.</li>
+      <li><strong>«Сага против распределённой транзакции (2PC)?»</strong> — 2PC блокирует ресурсы и требует
+        поддержки XA координатором, в контейнерах и облаке его обычно нет; сага не блокирует, но платит
+        компенсациями и невозможностью «отменить» внешний эффект.</li>
+      <li><strong>«Клиент не видит свой заказ сразу — это баг?»</strong> — при CQRS это ожидаемо: проекция
+        отстаёт. Лечится «читай свою запись» (сначала отдать данные из сервиса записи) или ожиданием
+        нужного оффсета, а не «покрути страницу».</li>
+    </ol>
+
+    <div class="box note">
+      <span class="t">Честно о проверяемости</span>
+      <p>Определения паттернов — дословные цитаты из каталога microservices.io (разделы Service
+        collaboration и Transactional messaging). Прогон <code>scripts/probe/SagaProbe</code> проверяет
+        только порядок компенсаций в оркестраторе: 5 проверок, расхождений 0, код возврата 1 при
+        расхождении. Всё, что касается реальных сетевых вызовов, повторов и падений между шагами, этим
+        прогоном не покрыто — так и написано в боксе выше.</p>
+    </div>
+
+    <div class="pager">
+      <a href="ms06-contracts.html">← <span class="sp">Глава 6. Контракты между сервисами: версии и потребительские тесты</span></a>
+      <a href="ms08-event-sourcing.html"><span class="sp">Глава 8. Event sourcing и когда он не нужен</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>

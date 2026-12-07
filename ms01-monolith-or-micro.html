@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 1 · Монолит или микросервисы: силы и цена</title>
+<link rel="stylesheet" href="book.css">
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="microservices.html">← Оглавление</a>
+  <span class="booktitle">Микросервисы</span>
+  <a href="ms02-decompose.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Микросервисы · Часть I. Выбор стиля и границы</div>
+    <h1>Глава 1. Монолит или микросервисы: силы и цена</h1>
+    <p class="sublead">Единственная глава книги, где нет ни строчки кода и ни одного прогона: здесь выбирают
+      архитектурный стиль. Зато все утверждения — дословные цитаты из описания паттерна
+      <em>Microservice Architecture</em> (microservices.io, Крис Ричардсон), а не пересказ по памяти.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Два стиля, один вопрос</h2>
+    <p>Микросервисы продают как «модно» и ругают как «распределённый монолит». Ни то, ни другое не аргумент.
+      В описании паттерна вопрос поставлен узко и потому полезно:</p>
+    <div class="box note">
+      <span class="t">Problem (цитата)</span>
+      <p>«How to organize the subdomains into one or more deployable/executable components?» — как разложить
+        поддомены приложения по одному или нескольким разворачиваемым компонентам.</p>
+    </div>
+    <p>Ответов ровно два, и оба названы паттернами в том же каталоге:</p>
+    <ul>
+      <li><strong>Monolithic architecture</strong> — «architect an application as a single deployable unit»
+        (приложение как один разворачиваемый модуль);</li>
+      <li><strong>Microservice architecture</strong> — «architect an application as a collection of
+        independently deployable, loosely coupled services» (набор независимо разворачиваемых, слабо
+        связанных сервисов).</li>
+    </ul>
+    <div class="codewrap">
+      <pre><code class="language-text">Монолит:       клиент → [ API + заказы + склад + платежи ] → одна база
+Микросервисы:  клиент → API gateway → [ заказы ] [ склад ] [ платежи ]
+                                            ↓         ↓          ↓
+                                         своя БД   своя БД    своя БД
+                                           ↕ события и вызовы между сервисами</code></pre>
+    </div>
+    <p>Разница не в количестве папок в решении и не в Docker: разница в том, <strong>сколько единиц
+      разворачивается независимо</strong> и <strong>сколько баз данных</strong> появляется.</p>
+
+    <h2>Пять сил за разделение и пять против</h2>
+    <p>Самое ценное в описании паттерна — список сил. Ричардсон делит их на «тёмную энергию» (тянет к
+      разделению) и «тёмную материю» (тянет обратно, к одному процессу). Вот они дословно, с переводом:</p>
+    <table>
+      <thead><tr><th>Dark energy — за разделение</th><th>Что это значит на практике</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Simple components</strong> — «simple components consisting of few subdomains are
+          easier to understand and maintain than complex components»</td>
+          <td>Маленький сервис проще держать в голове, чем систему из сорока модулей</td></tr>
+        <tr><td><strong>Team autonomy</strong> — «a team needs to be able to develop, test and deploy their
+          software independently of other teams»</td>
+          <td>Команда не ждёт соседей, чтобы выложить свою правку</td></tr>
+        <tr><td><strong>Fast deployment pipeline</strong> — «fast feedback and high deployment frequency
+          are essential and are enabled by a fast deployment pipeline»</td>
+          <td>Собирать и тестировать пять сервисов по отдельности быстрее, чем один большой</td></tr>
+        <tr><td><strong>Support multiple technology stacks</strong> — «subdomains are sometimes implemented
+          using a variety of technologies»</td>
+          <td>Можно обновлять платформу по частям, а не прыжком всего приложения</td></tr>
+        <tr><td><strong>Segregate by characteristics</strong> — «e.g. resource requirements to improve
+          scalability, their availability requirements to improve availability»</td>
+          <td>Тяжёлое и лёгкое масштабируются раздельно; критичное получает больше реплик</td></tr>
+      </tbody>
+    </table>
+    <table>
+      <thead><tr><th>Dark matter — против разделения</th><th>Что это значит на практике</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Simple interactions</strong> — «an operation that’s local to a component … is easier
+          to understand and troubleshoot than a distributed operation»</td>
+          <td>Отладка запроса внутри процесса и запроса через три сервиса — разные профессии</td></tr>
+        <tr><td><strong>Efficient interactions</strong> — «a distributed operation that involves lots of
+          network round trips and large data transfers can be too inefficient»</td>
+          <td>Сто вызовов по сети вместо ста строк SQL — это секунды вместо миллисекунд</td></tr>
+        <tr><td><strong>Prefer ACID over BASE</strong> — «it’s easier to implement an operation as an ACID
+          transaction rather than, for example, eventually consistent sagas»</td>
+          <td>Одна транзакция проще, чем сага с компенсациями (глава 7)</td></tr>
+        <tr><td><strong>Minimize runtime coupling</strong> — «to maximize the availability and reduce the
+          latency of an operation»</td>
+          <td>Если сервис ждёт ответа соседа, доступность соседа становится и его доступностью</td></tr>
+        <tr><td><strong>Minimize design time coupling</strong> — «reduce the likelihood of changing services
+          in lockstep»</td>
+          <td>Один контракт на двоих — это «меняем одновременно», то есть теряем автономность</td></tr>
+      </tbody>
+    </table>
+    <p>Отсюда рабочее правило: <strong>микросервисы — это не «лучше», а «дороже в эксплуатации и дешевле в
+      организации»</strong>. Если организация не страдает от монолита (одна команда, один релизный цикл), то
+      пять «тёмных энергий» не работают, а пять «тёмных материй» — работают все.</p>
+
+    <h2>Что именно предлагает паттерн</h2>
+    <p>Решение в каталоге сформулировано так (цитата):</p>
+    <div class="box tip">
+      <span class="t">Solution (цитата)</span>
+      <p>«Design an architecture that structures the application as a set of two or more independently
+        deployable, loosely coupled, components, a.k.a. services. Each service consists of one or more
+        subdomains. … A service is owned by the team (or teams) that owns the (non-library) subdomains.
+        An API gateway is typically the application’s entry point. … In order to be independently deployable
+        each service typically has its own source code repository and its own deployment pipeline, which
+        builds, tests and deploys the service.»</p>
+    </div>
+    <p>Обратите внимание на три вещи, которые на интервью называют чаще всего:</p>
+    <ol>
+      <li><strong>Граница сервиса — это граница владения</strong>, а не граница кода: сервисом владеет
+        команда, которой принадлежат его поддомены. Отсюда глава 2 про декомпозицию.</li>
+      <li><strong>У каждого сервиса свой репозиторий и свой пайплайн</strong> — иначе «независимо
+        разворачиваемый» остаётся словом.</li>
+      <li><strong>Точка входа — API gateway</strong>, а не «клиент ходит в сервисы напрямую» (глава 9).</li>
+    </ol>
+
+    <h2>Чем платим: пять издержек дословно</h2>
+    <ul>
+      <li>«Some distributed operations might be complex, and difficult to understand and troubleshoot» —
+        сложнее понять и отладить;</li>
+      <li>«Some distributed operations might be potentially inefficient» — сеть и сериализация вместо
+        вызова метода;</li>
+      <li>«Some operations might need to be implemented using complex, eventually consistent (non-ACID)
+        transaction management since loose coupling requires each service to have its own database» — вместо
+        транзакции появляется сага;</li>
+      <li>«Some distributed operations might involve tight runtime coupling between services, which reduces
+        their availability» — цепочка вызовов падает целиком;</li>
+      <li>«Risk of tight design-time coupling between services, which requires time consuming lockstep
+        changes» — контракты тянут сервисы обратно в «менять вместе».</li>
+    </ul>
+    <p>Пять издержек — зеркало пяти «тёмных материй». Это и есть честный ответ на вопрос «стоит ли»:
+      не «микросервисы лучше», а «вот что мы теряем и что приобретаем».</p>
+
+    <h2>Главная проблема — не размер сервиса, а его база</h2>
+    <p>Дальше в описании паттерна идёт фраза, из которой вырастает половина этой книги (цитата):</p>
+    <div class="box warn">
+      <span class="t">Issues (цитата)</span>
+      <p>«Another key design challenge when using microservices, is implementing distributed operations,
+        which span multiple services. This is especially challenging since each service has its own
+        database. The solution is to use the service collaboration patterns, which implement distributed
+        operations as a series of local transactions».</p>
+    </div>
+    <p>То есть как только у каждого сервиса своя база (а «слабая связанность» означает именно это), любая
+      операция «создать заказ и списать деньги» перестаёт быть транзакцией и становится
+      <em>последовательностью локальных транзакций</em>. Четыре паттерна, которыми это решают (сага,
+      command-side replica, API composition, CQRS), разобраны в главе 7; механика outbox — в главе 33
+      раздела .NET.</p>
+
+    <h2>Кто так делает</h2>
+    <p>В каталоге есть раздел «Known uses» с числами — полезно, чтобы отвечать не лозунгами:</p>
+    <ul>
+      <li><strong>Netflix</strong>: «handle over a billion calls per day to their video streaming API from
+        over 800 different kinds of devices. Each API call fans out to an average of six calls to backend
+        services» — миллиард вызовов в день, 800 типов устройств, шесть внутренних вызовов на один
+        внешний;</li>
+      <li><strong>Amazon</strong>: «The Amazon.com website application calls 100-150 services to get the
+        data that used to build a web page» — от 100 до 150 сервисов на одну страницу;</li>
+      <li><strong>eBay</strong>: несколько независимых приложений по функциональным областям (покупка,
+        продажа) и комбинация X-, Y- и Z-масштабирования базы.</li>
+    </ul>
+    <p>И общая фраза оттуда же: «Most large scale web sites including Netflix, Amazon and eBay have
+      <strong>evolved from</strong> a monolithic architecture to a microservice architecture» — эволюция,
+      а не старт с нуля. Отсюда глава 11 про разрезание монолита.</p>
+
+    <h2>Когда ответ «монолит»</h2>
+    <p>В каталоге есть отдельная страница «Monolithic architecture» и прямая фраза: «The Monolithic
+      architecture is an alternative to the microservice architecture». На практике выбор монолита
+      оправдан, когда:</p>
+    <ul>
+      <li>продукт ещё ищет себя, границы поддоменов меняются каждую неделю — резать нечего;</li>
+      <li>одна команда на 5–10 человек и один релизный цикл: автономность команд не покупается;</li>
+      <li>нет эксплуатационной базы: один деплой проще, чем пять пайплайнов, реестр, трассировка,
+        контрактные тесты и распределённые транзакции;</li>
+      <li>операции по природе транзакционные и «размазать» их дорого (учёт, бухгалтерия).</li>
+    </ul>
+    <p>Промежуточный вариант, который в каталоге прямо не выделен, но который выбирают чаще всего, —
+      <strong>модульный монолит</strong>: один процесс и одна база, но модули с явными границами и
+      запретом ходить друг к другу в таблицы. Резать такой монолит позже легче: границы уже проведены.</p>
+
+    <h2>Каркас ответа на интервью</h2>
+    <ol>
+      <li><strong>Определение.</strong> Микросервисная архитектура — набор независимо разворачиваемых
+        слабо связанных сервисов; это стиль, а не технология (Docker — лишь способ доставки).</li>
+      <li><strong>Что покупаем.</strong> Пять сил «за»: простые компоненты, автономность команд, быстрый
+        пайплайн, разные стеки, раздельное масштабирование.</li>
+      <li><strong>Чем платим.</strong> Пять сил «против»: распределённые операции, сеть, отсутствие ACID,
+        runtime- и design-time-связанность.</li>
+      <li><strong>Что становится сложным.</strong> Свои данные у каждого сервиса → сага/outbox/CQRS
+        (глава 7), gateway (глава 9), наблюдаемость (глава 10).</li>
+      <li><strong>Когда не надо.</strong> Неясные границы, маленькая команда, нет эксплуатации. Модульный
+        монолит — нормальный, а не стыдный выбор.</li>
+    </ol>
+    <div class="box note">
+      <span class="t">Честно о проверяемости</span>
+      <p>В этой главе нет ни одного «прогнали и увидели»: архитектурный стиль не измеряется тестом. Всё,
+        что здесь утверждается, — дословные цитаты со страницы паттерна <em>Microservice Architecture</em>
+        каталога microservices.io; числа Netflix и Amazon — оттуда же, из раздела «Known uses». Проверить
+        их можно только на своей системе.</p>
+    </div>
+
+    <div class="pager">
+      <a href="microservices.html">← <span class="sp">Оглавление</span></a>
+      <a href="ms02-decompose.html"><span class="sp">Глава 2. Декомпозиция: границы сервисов и свои данные</span> →</a>
+    </div>
+  </div>
+</div>
+</body>
+</html>

@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 9 · Вход и обнаружение: API gateway, BFF, service discovery</title>
+<link rel="stylesheet" href="book.css">
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="ms08-event-sourcing.html">← Event sourcing</a>
+  <span class="booktitle">Микросервисы</span>
+  <a href="ms10-observability.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Микросервисы · Часть IV. Вход и эксплуатация</div>
+    <h1>Глава 9. Вход и обнаружение: API gateway, BFF, service discovery</h1>
+    <p class="sublead">Клиент не должен знать, что сервисов пять и что их реплик восемь. Между внешним миром
+      и сервисами стоит шлюз, а внутри — механизм обнаружения экземпляров. Глава про две вещи, которых в
+      остальной книге нет совсем.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Шлюз — это точка входа, а не «ещё один сервис»</h2>
+    <p>В описании паттерна сказано прямо: «An API gateway is typically the application’s entry point». В
+      каталоге у него есть отдельное определение:</p>
+    <div class="box tip">
+      <span class="t">API gateway (цитата)</span>
+      <p>«API gateway — a service that provides each client with unified interface to services».</p>
+    </div>
+    <p>Практический смысл: у клиента один адрес и один контракт. Всё остальное — внутреннее дело системы:
+      сколько сервисов, на каких портах, какая версия, куда переехала реплика.</p>
+
+    <h2>Что на самом деле делает шлюз</h2>
+    <p>Список обязанностей удобно брать не из головы, а из документации: у YARP (обратного прокси от
+      Microsoft, на котором обычно и строят шлюз в .NET) они перечислены явно. Цитаты из обзора YARP:</p>
+    <table>
+      <thead><tr><th>Обязанность</th><th>Формулировка</th><th>Где механика в книге</th></tr></thead>
+      <tbody>
+        <tr><td>Маршрутизация</td><td>«Directs requests to different backend servers based on predefined
+          rules, such as URL patterns or request headers»</td>
+          <td>Middleware и маршруты — глава 20 раздела .NET</td></tr>
+        <tr><td>Балансировка</td><td>«Distributes incoming traffic across multiple backend servers»</td>
+          <td>Реплики и пробы — глава 29</td></tr>
+        <tr><td>Снятие TLS</td><td>«SSL/TLS Termination — offloads the TLS encryption and decryption
+          processes from backend servers»</td>
+          <td>Kestrel и HTTPS — глава 19</td></tr>
+        <tr><td>Скрытие внутренней сети</td><td>«Internal service endpoints can be hidden from external
+          exposure»</td>
+          <td>Публичные пути и пробы — глава 29</td></tr>
+        <tr><td>Версии API</td><td>«Different versions of an API can be supported using different URL
+          mappings»</td>
+          <td>Версионирование — глава 30</td></tr>
+      </tbody>
+    </table>
+    <p>Сюда же обычно добавляют то, что дешевле делать один раз на входе, чем в каждом сервисе: проверка
+      токена (глава 36), лимиты по клиенту (глава 29), корреляционный идентификатор в заголовке (глава 21).</p>
+    <p>Про сам YARP в обзоре сказано: «YARP (Yet Another Reverse Proxy) is a highly customizable reverse proxy
+      library for .NET» и «YARP is actively maintained and developed by Microsoft». Это и есть ответ на
+      вопрос «что взять вместо nginx, если хочется свою логику на C#».</p>
+
+    <h2>BFF: у каждого клиента свой шлюз</h2>
+    <div class="box tip">
+      <span class="t">Backend for front-end (цитата)</span>
+      <p>«Backend for front-end — a separate API gateway for each kind of client».</p>
+    </div>
+    <p>Зачем: вебу нужны одни поля и cookie, мобильному — другие поля и меньше данных, партнёрскому API —
+      третьи и по токену. Если держать один шлюз на всех, он обрастает ветками «если клиент мобильный».
+      Отдельный BFF на каждый тип клиента — это отдельный сервис, который знает про свой клиент всё, а про
+      остальной мир — только контракты сервисов.</p>
+    <p>В книге BFF уже встречается в практическом контексте: в главе 36 именно BFF позволяет держать токен в
+      <code>httpOnly</code>-cookie, а не в <code>localStorage</code> — браузер токена не видит вовсе.</p>
+
+    <h2>Обнаружение: как клиент находит экземпляр</h2>
+    <p>Вторая половина вопроса — не «куда идти по пути», а «на каком адресе сейчас живёт сервис». Реплики
+      появляются и исчезают, IP меняются. В каталоге на это четыре паттерна (цитаты):</p>
+    <table>
+      <thead><tr><th>Паттерн</th><th>Формулировка</th><th>Кто платит сложностью</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Client-side discovery</strong></td><td>«client queries a service registry to discover
+          the locations of service instances»</td><td>Клиент: он спрашивает реестр и сам выбирает
+          экземпляр</td></tr>
+        <tr><td><strong>Server-side discovery</strong></td><td>«router queries a service registry to discover
+          the locations of service instances»</td><td>Маршрутизатор: клиент знает только его</td></tr>
+        <tr><td><strong>Service registry</strong></td><td>«a database of service instance locations»</td>
+          <td>Инфраструктура: реестр надо поднять и держать живым</td></tr>
+        <tr><td><strong>Self registration</strong> / <strong>3rd party registration</strong></td>
+          <td>«service instance registers itself with the service registry» / «a 3rd party registers a
+            service instance»</td><td>Сервис (или платформа) должен сообщать о себе</td></tr>
+      </tbody>
+    </table>
+    <p>В контейнерной платформе обычно работает server-side вариант: реестр и балансировку берёт на себя
+      платформа. В Kubernetes про вход снаружи в документации сказано так: «An Ingress may be configured to
+      give Services externally-reachable URLs» — то есть роль «внешнего шлюза» играет Ingress, а роль
+      «внутреннего маршрутизатора» — Service (глава 15 раздела Docker).</p>
+
+    <h2>Шлюз против балансировщика: не путать</h2>
+    <table>
+      <thead><tr><th></th><th>Балансировщик (LB)</th><th>API gateway</th></tr></thead>
+      <tbody>
+        <tr><td>Вопрос, на который отвечает</td><td>«В какую из N одинаковых копий отдать запрос»</td>
+          <td>«Какой сервис обслуживает этот путь и что сделать до вызова»</td></tr>
+        <tr><td>Знает про</td><td>Экземпляры одного сервиса</td><td>Все сервисы, пути, версии, клиентов</td></tr>
+        <tr><td>Обычно живёт</td><td>Перед группой реплик</td><td>На границе системы, перед всеми сервисами</td></tr>
+      </tbody>
+    </table>
+    <p>На практике они стоят друг за другом: облачный LB → Ingress или шлюз → Service → реплики пода. Каждый
+      уровень отвечает только за свой вопрос.</p>
+
+    <h2>Три ошибки шлюза</h2>
+    <ul>
+      <li><strong>Бизнес-логика в шлюзе.</strong> Как только в шлюзе появляется «собери заказ из трёх
+        сервисов и посчитай скидку», он становится общей точкой изменений — ровно та «тесная
+        design-time-связность», от которой мы уходили (глава 1). Шлюз маршрутизирует, а не думает.</li>
+      <li><strong>Шлюз как единственный экземпляр.</strong> Он встал — встала вся система, хотя сервисы
+        живы. Шлюз — тоже реплицируемый сервис со своими пробами и лимитами (глава 29).</li>
+      <li><strong>Два входа одновременно.</strong> Часть клиентов ходит через шлюз, часть — напрямую в
+        сервисы. Тогда лимиты, аутентификация и версии действуют «наполовину», и никто не знает, кто на
+        самом деле пользуется контрактом.</li>
+    </ul>
+
+    <h2>Три вопроса на интервью</h2>
+    <ol>
+      <li><strong>«Зачем нужен API gateway, если есть балансировщик?»</strong> — разные вопросы: LB
+        распределяет по копиям одного сервиса, шлюз маршрутизирует по сервисам и берёт на себя вход:
+        TLS, токен, лимиты, версии. Обычно они работают вместе.</li>
+      <li><strong>«Что такое BFF и почему не один шлюз на всех?»</strong> — у разных клиентов разные
+        требования к данным и способу аутентификации; один шлюз превращается в набор условий. BFF —
+        отдельный шлюз на тип клиента.</li>
+      <li><strong>«Как сервис узнаёт адрес соседа?»</strong> — через реестр: либо клиент спрашивает реестр
+        (client-side discovery), либо маршрутизатор делает это за него (server-side discovery); в
+        Kubernetes это берёт на себя платформа.</li>
+    </ol>
+
+    <div class="box note">
+      <span class="t">Честно о проверяемости</span>
+      <p>Определения API gateway, BFF, service discovery, service registry и регистрации — дословные цитаты
+        из оглавления паттернов microservices.io. Список обязанностей прокси — дословные цитаты из обзора
+        YARP (learn.microsoft.com, раздел Overview of YARP). Про Ingress — цитата из документации
+        Kubernetes. Своего прогона у этой главы нет: стенд со шлюзом в книге пока не поднят, поэтому
+        ничего про «сколько добавляет мс» здесь не утверждается.</p>
+    </div>
+
+    <div class="pager">
+      <a href="ms08-event-sourcing.html">← <span class="sp">Глава 8. Event sourcing и когда он не нужен</span></a>
+      <a href="ms10-observability.html"><span class="sp">Глава 10. Наблюдаемость распределённой системы</span> →</a>
+    </div>
+  </div>
+</div>
+</body>
+</html>
