@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 35 · Клиент, CI и ревью контракта</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="net.html">← Оглавление</a>
+  <span class="booktitle">Backend на .NET</span>
+  <a href="ch36-validation.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">.NET · Часть VIII · Интеграция и API</div>
+    <h1>Глава 35. Клиент, CI и ревью контракта</h1>
+    <p class="sublead">Документ, который генерируется из кода, лежит в репозитории и валит сборку клиента при
+      несовместимом изменении. Здесь — третья роль контракта: как получить документ без запуска сервера,
+      как превратить его в C#-клиент и как поставить проверку совместимости в CI.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Документ как артефакт сборки: без запуска сервера</h2>
+    <p>Самый очевидный способ получить документ в CI — поднять приложение и попросить JSON:</p>
+    <div class="codewrap">
+      <p class="cap">Так делать не надо: сервер, curl и sleep в пайплайне</p>
+      <pre><code class="language-yaml">- name: OpenAPI contract check
+  run: |
+    # 1. поднимаем сервис: документ всегда генерируется из текущего кода
+    ASPNETCORE_URLS=http://127.0.0.1:5086 dotnet run --project src/OrdersApi &amp;
+    # 2. ждём готовности и забираем документ (не дольше 30 секунд)
+    for i in $(seq 1 30); do
+      curl -sf http://127.0.0.1:5086/swagger/v1/swagger.json -o /tmp/new.json &amp;&amp; break
+      sleep 1
+    done</code></pre>
+    </div>
+    <p>Проблем у этого шага три: он <em>медленный</em> (сборка + старт + до 30 секунд ожидания), <em>не
+      детерминированный</em> (порт занят, старт не уложился, health не дождались) и <em>требует всего
+      окружения</em> — строк подключения, секретов, иногда живой базы, потому что приложение при старте их
+      читает. В CI это лишние флаки.</p>
+    <p>Правильный способ — генерировать документ <strong>при сборке</strong>, без Kestrel. Добавляем пакет
+      <code>Microsoft.Extensions.ApiDescription.Server</code> и два свойства в проект:</p>
+    <div class="codewrap">
+      <p class="cap">OrdersApi.csproj — статическая генерация при сборке</p>
+      <pre><code class="language-xml">&lt;PropertyGroup&gt;
+  &lt;!-- фича включается только этим свойством: без него таргет вообще не устанавливается --&gt;
+  &lt;OpenApiGenerateDocuments&gt;true&lt;/OpenApiGenerateDocuments&gt;
+  &lt;!-- иначе документ создаётся лишь явным вызовом таргета, а не при dotnet build --&gt;
+  &lt;OpenApiGenerateDocumentsOnBuild&gt;true&lt;/OpenApiGenerateDocumentsOnBuild&gt;
+  &lt;!-- куда положить результат; по умолчанию — в obj/ --&gt;
+  &lt;OpenApiDocumentsDirectory&gt;$(MSBuildProjectDirectory)/openapi&lt;/OpenApiDocumentsDirectory&gt;
+&lt;/PropertyGroup&gt;
+&lt;ItemGroup&gt;
+  &lt;!-- версия пакета должна совпадать с мажором ASP.NET Core, иначе документ выходит пустым --&gt;
+  &lt;PackageReference Include="Microsoft.Extensions.ApiDescription.Server" Version="8.0.11" PrivateAssets="all" /&gt;
+&lt;/ItemGroup&gt;</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Прогон: dotnet build — и документы на месте, сервер не запускался</p>
+      <pre><code class="language-bash"># обычная сборка, без dotnet run и без портов
+$ dotnet build
+# что появилось в папке, куда мы направили вывод
+$ ls openapi/
+OrdersApi_admin.json  OrdersApi_public.json</code></pre>
+    </div>
+    <p>Проверено на стенде (SDK 8.0.132). Три вещи, которые выяснились по ходу и которые легко не заметить:</p>
+    <ul>
+      <li><strong>Одного <code>OpenApiGenerateDocuments</code> мало.</strong> С только этим свойством
+        <code>dotnet build</code> документ <em>не</em> создаёт — таргет нужно вызывать явно
+        (<code>dotnet msbuild -t:GenerateOpenApiDocuments</code>). При сборке работает пара:
+        <code>OpenApiGenerateDocuments</code> + <code>OpenApiGenerateDocumentsOnBuild</code>.</li>
+      <li><strong>Версия пакета — под мажор платформы.</strong> С <code>ApiDescription.Server</code>
+        <strong>6.0.5</strong> на net8.0 файл создаётся, но внутри пустой документ:
+        <code>"paths": { }, "components": { }</code> (125 байт). С <strong>8.0.11</strong> — рабочий документ
+        на 3 815 байт с путями и схемами. Ошибки при этом нет: сборка «успешна», документ «есть». Прогон
+        воспроизводится: <code>scripts/probe/OpenApiProbe/run.sh</code>.</li>
+      <li><strong>Имя файла — <code>{проект}_{документ}.json</code>.</strong> При двух документах
+        (<code>public</code> и <code>admin</code>, глава 33) появляются оба файла, и в CI их можно проверять
+        раздельно.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Kestrel не поднимается, но точка входа выполняется</span>
+      <p>В логе сборки нет ни <code>Now listening</code>, ни <code>Application started</code> — сервер
+        действительно не слушает порт (проверено). Но код приложения при генерации <em>запускается</em>:
+        документация говорит об этом прямо — «Build-time OpenAPI document generation functions by launching
+        the apps entrypoint with a mock server implementation. A mock server is required to produce accurate
+        OpenAPI documents because all information in the OpenAPI document can't be statically analyzed.
+        Because the apps entrypoint is invoked, any logic in the apps startup is invoked».</p>
+      <p>Практический вывод: если в старте приложения есть тяжёлое (подключение к базе, миграции, обращения к
+        секретам), генерация в CI будет их повторять. Лечится тем, что такие ветки скрывают за проверкой
+        хоста генерации (в документации предлагают сравнение имени entry assembly с
+        <code>GetDocument.Insider</code>) либо выносят в отдельный проект.</p>
+    </div>
+
+    <h2>Клиент из документа</h2>
+    <p>Вторая роль документа — вход для генерации. Берём NSwag (он же умеет генерировать и серверный код) и
+      одну команду:</p>
+    <div class="codewrap">
+      <p class="cap">Генерация C#-клиента по скачанному документу</p>
+      <pre><code class="language-bash"># openapi2csclient: документ → классы и методы
+$ nswag openapi2csclient /input:swagger.json /classname:OrdersClient /namespace:OrdersApi \
+    /output:gen1/OrdersClient.cs                                                              # куда положить сгенерированный клиент
+$ wc -l gen1/OrdersClient.cs                                                                  # сколько строк в клиенте
+727 gen1/OrdersClient.cs</code></pre>
+    </div>
+    <p>727 строк на четыре операции. Что внутри:</p>
+    <ul>
+      <li><strong>один класс на схему</strong> — <code>Order</code>, <code>OrderCreate</code>,
+        <code>OrderPage</code>; атрибуты <code>[JsonProperty("currency")]</code> жёстко привязывают свойство к
+        имени в JSON, так что переименование в C# ничего не сломает, а переименование в контракте — сломает;</li>
+      <li><strong>по два метода на операцию</strong> — без токена отмены и с <code>CancellationToken</code>:
+        <code>CreateOrderAsync(OrderCreate body)</code>, <code>ListOrdersAsync(int? page, int? size)</code>,
+        <code>OrdersAsync(int id)</code>, <code>DeleteOrderAsync(int id)</code>;</li>
+      <li><strong>правила из документа в виде атрибутов</strong> — <code>minimum</code>/<code>maximum</code>
+        из схемы стали <code>[Range]</code>, то есть клиент может проверить данные до отправки.</li>
+    </ul>
+    <div class="codewrap">
+      <p class="cap">Фрагмент сгенерированного класса <code>Order</code></p>
+      <pre><code class="language-csharp">public partial class Order                                                                             // клиентская модель из документа
+{
+    // ID обязателен и не null
+    [Newtonsoft.Json.JsonProperty("id", Required = Newtonsoft.Json.Required.DisallowNull,
+        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]                                 // null в запрос не попадает
+    public int Id { get; set; }                                                                        // int в клиенте
+
+    // сумма тоже обязательна
+    [Newtonsoft.Json.JsonProperty("total", Required = Newtonsoft.Json.Required.DisallowNull,
+        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]                                 // null в запрос не попадает
+    public decimal Total { get; set; }            // "format": "decimal" → decimal, а не double
+
+    // валюта необязательна
+    [Newtonsoft.Json.JsonProperty("currency", Required = Newtonsoft.Json.Required.Default,
+        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]                                 // null в запрос не попадает
+    public string Currency { get; set; }          // "nullable": true → string без NRT-аннотаций
+
+    // дата создания обязательна
+    [Newtonsoft.Json.JsonProperty("createdAt", Required = Newtonsoft.Json.Required.DisallowNull,
+        NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]                                 // null в запрос не попадает
+    public System.DateTimeOffset CreatedAt { get; set; }   // "format": "date-time" → DateTimeOffset
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Тело запроса: границы из контракта превратились в <code>[Range]</code></p>
+      <pre><code class="language-csharp">// в request-модели total с ограничением
+[Newtonsoft.Json.JsonProperty("total", Required = Newtonsoft.Json.Required.DisallowNull,
+    NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]                         // null в запрос не попадает
+[System.ComponentModel.DataAnnotations.Range(typeof(decimal), "0.01", "1000000")]          // ограничение пришло из документа
+public decimal Total { get; set; }                                                         // decimal, потому что format = decimal</code></pre>
+    </div>
+    <p>Теперь код, который этим клиентом пользуется. Ни одного URL, ни одного имени поля:</p>
+    <div class="codewrap">
+      <p class="cap">Потребитель клиента (Program.cs консольного приложения)</p>
+      <pre><code class="language-csharp">using OrdersApi;                                                                                 // пространство имён сгенерированного клиента
+
+// клиент, сгенерированный из документа: ни одного URL и JSON-поля руками
+var http = new HttpClient();
+var client = new OrdersClient("http://127.0.0.1:5086", http);                                    // базовый адрес и HttpClient
+
+// создаём заказ: тело — сгенерированный класс OrderCreate из схемы документа
+var order = await client.CreateOrderAsync(new OrderCreate { CustomerId = 7, Total = 99.90m });
+// читаем поле ответа: в документе v1 оно называлось currency
+Console.WriteLine($"created id={order.Id} total={order.Total} currency={order.Currency}");
+// удаляем заказ: метод появился в клиенте из операции DELETE
+await client.DeleteOrderAsync(order.Id);
+Console.WriteLine($"deleted id={order.Id}");                                                     // удалили — печатаем id</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Запуск против живого стенда</p>
+      <pre><code class="language-text">created id=2 total=99.90 currency=RUB
+deleted id=2</code></pre>
+    </div>
+    <p>Обратите внимание на <code>total=99.90</code>: деньги прошли через JSON без потерь именно потому, что в
+      документе стоит <code>format: decimal</code>. Без <code>MapType&lt;decimal&gt;</code> в клиенте было бы
+      <code>double</code> — со всеми последствиями двоичной плавающей точки для сумм и их сравнения
+      (разбор — расхождение 2 в главе 34).</p>
+
+    <h2>Тот же генератор по документу v2</h2>
+    <p>Прогоняем ту же команду по новому документу:</p>
+    <div class="codewrap">
+      <p class="cap">Клиент по контракту v2 — заметно короче</p>
+      <pre><code class="language-bash">$ nswag openapi2csclient /input:swagger-v2.json /classname:OrdersClient /namespace:OrdersApi \   # генерация клиента из документа v2
+    /output:gen2/OrdersClient.cs                                                                 # файл результата
+$ wc -l gen1/OrdersClient.cs gen2/OrdersClient.cs                                                # сравниваем размеры двух клиентов
+ 727 gen1/OrdersClient.cs
+ 641 gen2/OrdersClient.cs</code></pre>
+    </div>
+    <p>Вот <em>весь</em> diff, который относится к делу: 86 строк метода исчезли вместе с операцией, и одна
+      пара строк изменилась вместе с переименованием поля.</p>
+    <div class="codewrap">
+      <p class="cap">diff gen1/OrdersClient.cs gen2/OrdersClient.cs (сокращённо: первый блок — 86 строк)</p>
+      <pre><code class="language-text">296,381d295
+&lt;         /// &lt;returns&gt;No Content&lt;/returns&gt;
+&lt;         /// &lt;exception cref="ApiException"&gt;A server side error occurred.&lt;/exception&gt;
+&lt;         public virtual System.Threading.Tasks.Task DeleteOrderAsync(int id)
+&lt;         ...
+&lt;         public virtual async System.Threading.Tasks.Task DeleteOrderAsync(int id,
+&lt;             System.Threading.CancellationToken cancellationToken)
+606,607c520,521
+&lt;         [Newtonsoft.Json.JsonProperty("currency", Required = Newtonsoft.Json.Required.Default,
+&lt;             NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+&lt;         public string Currency { get; set; }
+---
+&gt;         [Newtonsoft.Json.JsonProperty("currencyCode", Required = Newtonsoft.Json.Required.Default,
+&gt;             NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+&gt;         public string CurrencyCode { get; set; }</code></pre>
+    </div>
+    <p>Переименование затронуло <strong>две</strong> строки, а не одну: и имя JSON-свойства в атрибуте, и имя
+      C#-свойства. Генератор делает это сам — человеку тут делать нечего, а значит, и ошибиться негде.</p>
+    <p>Теперь пересоберём потребителя с новым клиентом:</p>
+    <div class="codewrap">
+      <p class="cap">Сборка потребителя с клиентом v2</p>
+      <pre><code class="language-bash">$ dotnet build -p:GenerateFullPaths=false        # ключ печатает короткие пути к файлам
+Program.cs(10,79): error CS1061: 'Order' does not contain a definition for 'Currency' and no accessible
+extension method 'Currency' accepting a first argument of type 'Order' could be found (are you missing a
+using directive or an assembly reference?)
+Program.cs(12,14): error CS1061: 'OrdersClient' does not contain a definition for 'DeleteOrderAsync' and no
+accessible extension method 'DeleteOrderAsync' accepting a first argument of type 'OrdersClient' could be
+found (are you missing a using directive or an assembly reference?)</code></pre>
+    </div>
+    <p>Обе ошибки — про контракт, а не про сеть и не про JSON: свойства <code>Currency</code> больше нет (оно
+      теперь <code>CurrencyCode</code>), метода <code>DeleteOrderAsync</code> больше нет. <strong>Несовместимое
+      изменение контракта превратилось в ошибку компиляции</strong> — это лучший вид поломки, который бывает:
+      он случается на сборке, а не у пользователя.</p>
+    <div class="box gold">
+      <span class="t">Зачем генерировать клиента в CI потребителя</span>
+      <p>Пока клиент обновляют «когда что-то сломалось в рантайме», ошибка всплывает в проде. Если
+        генерация и сборка клиента стоят в CI, тот же <code>CS1061</code> появляется в pull request сразу
+        после того, как сервис выпустил новый контракт. Побочный эффект приятный: клиент сжимается с 727 до
+        641 строки — поддерживать меньше кода.</p>
+    </div>
+
+    <h2>Проверка совместимости в CI</h2>
+    <p>Какие изменения ломают клиентов, а какие нет, мы разобрали в главе 32. Задача этой главы —
+      <strong>передать проверку роботу</strong>, чтобы она не зависела от внимательности ревьюера.</p>
+    <p>Сценарий: выходит версия 2. Поле <code>currency</code> переименовали в <code>currencyCode</code> (так
+      честнее — там код ISO 4217, а не название), а операцию <code>DELETE</code> убрали. Документ новой версии
+      занимает <strong>5 684 байта</strong> вместо 6 419 — он «меньше», и это первый признак, что что-то
+      потеряли.</p>
+    <div class="codewrap">
+      <p class="cap">Сравниваем два документа утилитой oasdiff 1.41.0</p>
+      <pre><code class="language-bash"># «старый» документ — тот, что закоммичен; «новый» — только что сгенерированный из кода
+$ ./oasdiff breaking old/swagger.json new/swagger.json --fail-on ERR
+1 changes: 1 error, 0 warning, 0 info
+error   [api-removed-without-deprecation] at old/swagger.json
+        in API DELETE /api/v1/orders/{id}
+                API removed without deprecation
+
+$ echo $?                                                              # 1 — есть ломающее изменение
+1</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Без <code>--fail-on</code> шаг CI останется зелёным</span>
+      <p>Проверено на той же паре документов: <code>oasdiff breaking</code> без флага печатает ошибку и
+        возвращает <strong><code>0</code></strong>; с <code>--fail-on ERR</code> — <strong><code>1</code></strong>;
+        на одинаковых документах — <code>0</code>. Это классическая ловушка: шаг «выполнился успешно», а
+        сообщение об ошибке никто не читает. В пайплайне нужен именно <code>--fail-on ERR</code> (или
+        <code>WARN</code>, если хотите падать и на предупреждениях).</p>
+    </div>
+    <p>Полный список изменений показывает <code>changelog</code> — здесь 7 позиций, из них одна ошибка и шесть
+      информационных:</p>
+    <div class="codewrap">
+      <p class="cap">oasdiff changelog: что именно изменилось</p>
+      <pre><code class="language-text">7 changes: 1 error, 0 warning, 6 info
+error   [api-removed-without-deprecation] at old/swagger.json
+        in API DELETE /api/v1/orders/{id}
+                API removed without deprecation
+
+info    [response-optional-property-removed] at old/swagger.json
+        in API GET /api/v1/orders
+                removed the optional property `items/items/currency` from the response with the `200` status
+info    [response-optional-property-added] at new/swagger.json
+        in API GET /api/v1/orders
+                added the optional property `items/items/currencyCode` to the response with the `200` status</code></pre>
+    </div>
+    <p>Обратите внимание на вторую пару строк: <strong>переименование необязательного поля инструмент считает
+      совместимым</strong> — формально он прав, для JSON-клиента «лишнее поле в ответе» и «отсутствующее
+      необязательное поле» допустимы. Но для строго типизированного клиента это удаление свойства, и мы это
+      увидели в предыдущем разделе: <code>CS1061</code>. Вывод: гейт ловит грубые поломки, а тонкие — только
+      ревью документа.</p>
+    <p>Теперь тот же <code>DELETE</code>, но помеченный <code>deprecated</code> (как в главе 34):</p>
+    <div class="codewrap">
+      <p class="cap">Удаление устаревшей операции гейт пропускает</p>
+      <pre><code class="language-bash">$ ./oasdiff breaking old-deprecated/swagger.json new/swagger.json --fail-on ERR   # проверка на ломающие изменения
+No breaking changes to report, but the specs are different.
+Run 'oasdiff diff' to see structural differences.
+$ echo $?                                                                         # 0 — ломающих изменений нет
+0</code></pre>
+    </div>
+    <p>В <code>changelog</code> для этой пары уже <code>7 changes: 0 error, 0 warning, 7 info</code>. Смысл
+      метки <code>deprecated</code> именно в этом: клиенты получили релиз с предупреждением, успели
+      переехать — и удаление перестало быть ломающим.</p>
+    <table>
+      <thead><tr><th>Изменение в документе</th><th>Вердикт <code>oasdiff</code></th><th>Что чувствует клиент</th></tr></thead>
+      <tbody>
+        <tr><td>Операция удалена</td><td><code>error</code></td><td>Метод исчез — код не компилируется</td></tr>
+        <tr><td>То же, но операция была <code>deprecated</code></td><td>ничего (<code>info</code>)</td>
+          <td>Ничего, если клиент успел переехать</td></tr>
+        <tr><td>Необязательное поле ответа переименовано</td><td><code>info</code> (совместимо)</td>
+          <td>Свойство исчезло — код не компилируется</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Шаг CI, который не поднимает сервер</h2>
+    <p>Возвращаемся к началу главы: документ генерируется при сборке, значит пайплайну не нужен ни запуск
+      приложения, ни <code>curl</code>, ни <code>sleep</code>. Минимальный шаг выглядит так:</p>
+    <div class="codewrap">
+      <p class="cap">.github/workflows/ci.yml — генерация при сборке и сравнение с закоммиченным контрактом</p>
+      <pre><code class="language-yaml">- name: OpenAPI contract check
+  run: |
+    # 1. сборка: документы появляются в openapi/ без запуска сервера и без секретов
+    dotnet build src/OrdersApi/OrdersApi.csproj -c Release
+    # 2. сравнение с тем контрактом, который лежит в репозитории (--fail-on обязателен!)
+    ./tools/oasdiff breaking docs/openapi/OrdersApi_public.json \
+        src/OrdersApi/openapi/OrdersApi_public.json --fail-on ERR
+    # 3. проверить, что документ в репозитории не устарел: упасть, если diff не пустой
+    diff -u docs/openapi/OrdersApi_public.json src/OrdersApi/openapi/OrdersApi_public.json</code></pre>
+    </div>
+    <p>Что это даёт по сравнению с запуском сервера:</p>
+    <table>
+      <thead><tr><th></th><th>Сервер + curl</th><th>Генерация при сборке</th></tr></thead>
+      <tbody>
+        <tr><td>Что запускается</td><td>Kestrel, порт, ожидание готовности</td><td>Только MSBuild-таргет</td></tr>
+        <tr><td>Нужны ли секреты и база</td><td>Обычно да (приложение читает конфигурацию при старте)</td>
+          <td>Нет (проверено на проекте без БД)</td></tr>
+        <tr><td>Флаки</td><td>Порт занят, не дождались, старт упал</td><td>Нет: результат детерминирован</td></tr>
+        <tr><td>Скорость</td><td>сборка + старт + до 30 с ожидания</td><td>Только сборка</td></tr>
+        <tr><td>Подводный камень</td><td>документ может отличаться от сборки (другое окружение)</td>
+          <td>код старта всё равно выполняется (см. бокс выше) — тяжёлые ветки надо изолировать</td></tr>
+      </tbody>
+    </table>
+    <div class="box tip">
+      <span class="t">Документ живёт в репозитории</span>
+      <p>Файл <code>docs/openapi/OrdersApi_public.json</code> коммитится вместе с кодом. Тогда любое
+        изменение API видно в diff pull request как изменение контракта — и ревьюер обсуждает не «кажется, тут
+        поменялся ответ», а конкретные строки. Этот же файл отдают партнёрам и из него генерируют клиентов.
+        Шаг <code>diff -u</code> в пайплайне нужен именно для этого: он ловит случай, когда код изменился, а
+        закоммиченный документ забыли обновить.</p>
+    </div>
+
+    <h2>Ревью контракта: что смотреть в диффе</h2>
+    <p>Дифф документа в pull request — это место, где ловятся вещи, которых не видит ни компилятор, ни
+      <code>oasdiff</code>. Ниже список, с которого стоит начинать ревью любого изменения API.</p>
+    <ul>
+      <li><strong>Коды ответов.</strong> У каждой ветки «нельзя» — свой код и тело ошибки. Если обработчик
+        может вернуть <code>404</code>, <code>409</code> или <code>422</code>, это должно быть в
+        <code>responses</code>.</li>
+      <li><strong>Имена полей.</strong> <code>currency</code> — это что, код или название? <code>currencyCode</code>
+        отвечает на вопрос без чтения кода. Время — в UTC с суффиксом <code>Z</code>, деньги — число с
+        <code>format: decimal</code>, а не строка.</li>
+      <li><strong>Обязательность.</strong> Новое поле в ответе — только необязательное. Расширять
+        <code>required</code> в запросе можно лишь в мажорной версии, иначе старый клиент начнёт получать
+        <code>400</code>.</li>
+      <li><strong>Единицы измерения.</strong> <code>total</code> в рублях, копейках или центах? Если это не
+        очевидно из имени, клиент ошибётся на множителе 100.</li>
+      <li><strong>Пагинация и фильтры.</strong> Формат страницы (<code>items</code>/<code>total</code> или
+        курсор) — часть контракта: поменять его значит сломать всех.</li>
+      <li><strong>Идемпотентность.</strong> Если <code>POST</code> можно повторить, заголовок
+        <code>Idempotency-Key</code> — тоже контракт (глава 37).</li>
+      <li><strong>Устаревание.</strong> Сначала <code>deprecated</code> и предупреждение в описании, через
+        релиз — удаление. Порядок проверяется тем же <code>oasdiff</code>.</li>
+      <li><strong>Безопасность контракта.</strong> Не пришло ли в тело поле вроде <code>customerId</code>,
+        которое должно браться из токена (врезка в главе 33), и нет ли операции без блока
+        <code>security</code>, хотя она требует токена.</li>
+    </ul>
+    <div class="box gold">
+      <span class="t">★ Чек-лист: контракт готов к публикации</span>
+      <ul>
+        <li>Документ генерируется из кода, а не пишется руками; файл лежит в репозитории.</li>
+        <li>У каждой операции есть <code>operationId</code>, <code>summary</code> и все возможные коды ответов.</li>
+        <li>Тела ошибок — <code>application/problem+json</code>, а не строка и не HTML.</li>
+        <li>Деньги — <code>decimal</code>, даты — <code>date-time</code> в UTC, идентификаторы не «превращаются»
+          в числа там, где могут быть строками.</li>
+        <li>Правила валидации из DTO попали в схему и <em>реально проверяются</em> в коде.</li>
+        <li>В CI есть шаг сравнения с закоммиченным документом (<code>--fail-on ERR</code>) и <code>diff</code>,
+          а у клиентов — генерация и сборка.</li>
+        <li>Устаревшие операции помечены <code>deprecated</code> до удаления.</li>
+        <li>Документ генерируется при сборке, а не поднятием сервера; версия пакета
+          <code>ApiDescription.Server</code> совпадает с мажором платформы.</li>
+        <li>Документ и UI закрыты в проде, если API не публичный; внутренние операции — в отдельном документе.</li>
+        <li>В тело запроса не приходят поля, которые должны браться из токена (IDOR).</li>
+      </ul>
+    </div>
+
+    <div class="box note">
+      <span class="t">Что сказать на интервью</span>
+      <p>«Документ OpenAPI у меня генерируется из кода — Swashbuckle, а в .NET 9 встроенный генератор,
+        <code>AddOpenApi</code>/<code>MapOpenApi</code>; сам я аннотирую эндпоинты: <code>WithName</code> даёт
+        <code>operationId</code>, <code>Produces</code>/<code>ProducesProblem</code> — коды ответов и
+        <code>problem+json</code>, <code>Accepts</code> — тело запроса; <code>decimal</code> прокидываю через
+        <code>MapType</code>, иначе в контракте окажется <code>double</code>. Документ коммитится в
+        репозиторий, и в CI его <em>собирают при сборке</em> через
+        <code>Microsoft.Extensions.ApiDescription.Server</code> — без запуска сервера, портов и секретов, —
+        а потом сравнивают <code>oasdiff breaking --fail-on ERR</code>: несовместимое изменение ломает
+        сборку, а не клиента. Клиентов генерирую из того же документа (NSwag), так что переименование поля
+        превращается в ошибку компиляции у потребителя. Устаревшие операции помечаю <code>deprecated</code>
+        и удаляю через релиз. При этом помню: документ описывает форму, но не проверяет вход; переименование
+        необязательного поля авто-дифф считает совместимым, хотя клиент ломается; генерация при сборке
+        выполняет код старта; и <code>TypedResults</code> не избавляет от перечисления кодов ошибок —
+        поэтому ревью диффа контракта обязательно».</p>
+    </div>
+
+        <div class="pager">
+      <a href="ch34-openapi-code-vs-contract.html">← <span class="sp">Глава 34. Документ и реальность: где контракт врёт</span></a>
+      <a href="ch36-validation.html"><span class="sp">Глава 36. Валидация входных данных в ASP.NET Core</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>

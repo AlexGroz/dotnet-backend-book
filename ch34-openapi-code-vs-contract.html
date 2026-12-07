@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 34 · Документ и реальность: где контракт врёт</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="net.html">← Оглавление</a>
+  <span class="booktitle">Backend на .NET</span>
+  <a href="ch35-openapi-client-ci.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">.NET · Часть VIII · Интеграция и API</div>
+    <h1>Глава 34. Документ и реальность: где контракт врёт</h1>
+    <p class="sublead">Документ собирается из того, что вы <em>объявили</em>, а не из того, что код
+      <em>делает</em>. Эта глава — про три расхождения, которые воспроизведены на стенде, про описание
+      авторизации и про честное устаревание операции. Вторая из трёх глав про контракт.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <p>Первая глава (33) объяснила, откуда берётся документ и как им управлять; третья (35) — как превратить
+      его в клиента и в гейт CI. Здесь — то, что видно только при сравнении документа с поведением.</p>
+
+    <h2>Расхождение 1: код ответа и тело</h2>
+    <p>Документ утверждает: «<code>200</code> + <code>Order</code>». Реальность для несуществующего заказа:</p>
+    <div class="codewrap">
+      <p class="cap">Запрос заказа, которого нет</p>
+      <pre><code class="language-bash"># документ обещает 200 + объект Order
+$ curl -s -w ' [%{http_code}]\n' http://127.0.0.1:5086/api/v1/orders/99
+null [200]
+# а вот существующий заказ
+$ curl -s -w ' [%{http_code}]\n' http://127.0.0.1:5086/api/v1/orders/1
+{"id":1,"total":1500,"currency":"RUB","customerId":42,"createdAt":"2026-01-15T00:00:00Z"} [200]</code></pre>
+    </div>
+    <p>Причина в одной строке обработчика: <code>orders.FirstOrDefault(o =&gt; o.Id == id)</code> возвращает
+      <code>null</code> для отсутствующего заказа, minimal API сериализует это как <code>null</code> с кодом
+      <code>200</code>. Ни <code>404</code>, ни <code>nullable</code> в документе нет — значит, клиент,
+      сгенерированный по такому документу, к пустому ответу не готов. Лечится двумя штрихами:</p>
+    <div class="codewrap">
+      <p class="cap">Тот же эндпоинт, но с описанным поведением</p>
+      <pre><code class="language-csharp">app.MapGet("/api/v1/orders/{id:int}", (int id) =&gt;                                           // тот же маршрут, но с типизированным результатом
+        orders.FirstOrDefault(o =&gt; o.Id == id) is { } order                                 // нашли — значит order не null
+            ? Results.Ok(order)              // 200 + Order
+            : Results.NotFound())             // 404: заказа нет
+    .WithName("GetOrder")                                                                      // operationId для генератора клиента
+    .WithSummary("Заказ по идентификатору")                                                    // summary в документе
+    .Produces&lt;Order&gt;(200)                                                                // 200 и схема Order
+    .ProducesProblem(404);                    // ← без этой строки 404 не попадёт в документ</code></pre>
+    </div>
+    <p>Проверено на стенде: с этим кодом в документе появляются <code>operationId: GetOrder</code> и
+      <code>responses</code> из <code>200</code> и <code>404</code>, а запрос несуществующего заказа отвечает
+      <code>404</code> — <strong>но с пустым телом</strong>: <code>Results.NotFound()</code> без аргументов не
+      генерирует <code>ProblemDetails</code> (в отличие от <code>Results.Problem</code>, который отдал тело для
+      <code>409</code> ниже). Если клиент ждёт <code>problem+json</code> и на <code>404</code>, нужен
+      <code>Results.Problem(statusCode: 404, title: "Заказа нет")</code>.</p>
+    <p>Правило простое: <strong>каждый код, который обработчик может вернуть, должен быть объявлен</strong>.
+      Документ не выводит коды из тела метода — <code>Results.NotFound()</code> сам по себе в
+      <code>responses</code> не появится. Это же касается <code>TypedResults</code>: проверено, что
+      <code>Results&lt;Ok&lt;Order&gt;, ProblemHttpResult&gt;</code> в сигнатуре <strong>не</strong> добавляет
+      <code>404</code> в документ — только явный <code>.ProducesProblem(404)</code>.</p>
+
+    <h2>Расхождение 2: <code>decimal</code> превращается в <code>double</code></h2>
+    <p>Это то самое место, где одна строка настройки решает судьбу денег в клиенте. Убираем из регистрации
+      генератора строку <code>MapType&lt;decimal&gt;</code> — и пересобираем документ:</p>
+    <div class="codewrap">
+      <p class="cap">Фрагмент документа без <code>MapType&lt;decimal&gt;</code> (размер вырос до 6 445 байт)</p>
+      <pre><code class="language-json">{
+  "total": {
+    "maximum": 1000000,
+    "minimum": 0.01,
+    "type": "number",
+    "format": "double"
+  }
+}</code></pre>
+    </div>
+    <p>Сервер по-прежнему работает с <code>decimal</code>, но контракт говорит <code>double</code> — и клиент,
+      сгенерированный по этому контракту, получает поле типа <code>double</code>:</p>
+    <div class="codewrap">
+      <p class="cap">Фрагмент сгенерированного клиента: деньги как <code>double</code></p>
+      <pre><code class="language-csharp">// так выглядит свойство в клиенте, собранном по документу с "format": "double"
+public double Total { get; set; }</code></pre>
+    </div>
+    <p>Для сумм это прямая потеря точности на стороне клиента: <code>0.1 + 0.2</code> перестаёт быть
+      <code>0.3</code>, а сравнение «оплачено ровно столько» ломается на округлении. Со строкой
+      <code>MapType&lt;decimal&gt;</code> в документе <code>"format": "decimal"</code>, а в клиенте
+      <code>public decimal Total</code>. Проверено дважды: клиент, собранный по такому документу, печатает
+      <code>total=99.90</code> (это в главе 35), а документ, сгенерированный при сборке уже с
+      <code>MapType</code>, содержит <code>{"type": "number", "format": "decimal"}</code>.</p>
+    <div class="box warn">
+      <span class="t">Почему это не «мелочь»</span>
+      <p>Ошибка видна только на клиенте и только на суммах: сервер отдаёт корректные <code>decimal</code>,
+        JSON содержит их как есть, а клиент разбирает их в <code>double</code>. Найти такое в проде — это
+        искать расхождение в копейках между отчётом и оплатой. Дешевле объявить формат один раз, в
+        регистрации генератора (глава 33).</p>
+    </div>
+
+    <h2>Расхождение 3: документ обещает проверки, которых нет</h2>
+    <p>В схеме <code>OrderCreate</code> написано: <code>required: [customerId]</code>,
+      <code>minimum: 0.01</code>, <code>maximum: 1000000</code>. Минимальный API эти правила
+      <strong>не проверяет</strong> — атрибуты данных попали в документ как метаданные, но обработчик их не
+      валидирует:</p>
+    <div class="codewrap">
+      <p class="cap">Два заведомо некорректных запроса приняты</p>
+      <pre><code class="language-bash"># total ниже минимума из документа (0.01) — всё равно 201
+$ curl -s -w ' [%{http_code}]\n' -X POST -H 'Content-Type: application/json' \
+    -d '{"customerId":7,"total":0.005}' http://127.0.0.1:5086/api/v1/orders                               # сумма 0.005 — потеряется, если decimal описан как double
+{"id":2,"total":0.005,"currency":"RUB","customerId":7,"createdAt":"2026-11-30T19:26:54.6070649Z"} [201]
+# обязательного customerId нет вовсе — и снова 201, поле стало нулём
+$ curl -s -w ' [%{http_code}]\n' -X POST -H 'Content-Type: application/json' \
+    -d '{"total":10}' http://127.0.0.1:5086/api/v1/orders                                                 # customerId не передан — молча 0
+{"id":3,"total":10,"currency":"RUB","customerId":0,"createdAt":"2026-11-30T19:26:54.6225107Z"} [201]</code></pre>
+    </div>
+    <p>Зато объявленный <code>409</code> работает как обещано — потому что это <em>логика</em> обработчика, а не
+      атрибут:</p>
+    <div class="codewrap">
+      <p class="cap">Конфликт: то, что действительно реализовано</p>
+      <pre><code class="language-bash"># POST с заголовком Content-Type и выводом кода ответа
+$ curl -s -w ' [%{http_code}]\n' -X POST -H 'Content-Type: application/json' \
+    -d '{"customerId":7,"total":0.005}' http://127.0.0.1:5086/api/v1/orders                                  # тело запроса и адрес
+{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.10","title":"Заказ уже есть","status":409} [409]</code></pre>
+    </div>
+    <div class="box danger">
+      <span class="t">Документ — не проверка входа</span>
+      <p>Отсутствие <code>404</code>, <code>double</code> вместо <code>decimal</code> и неработающие
+        <code>minimum</code>/<code>required</code> — три разных вида «контракт врёт». Первые два лечатся
+        аннотациями, третий — кодом: в минимальном API атрибуты данных <strong>не валидируются
+        автоматически</strong> (в контроллерах с <code>[ApiController]</code> — валидируются). Что и как
+        проверять — глава 36.</p>
+    </div>
+
+    <h2>Схема авторизации: <code>SecurityScheme</code> и блок <code>security</code></h2>
+    <p>Описание авторизации в документе — две разные вещи, которые часто путают. <code>AddSecurityDefinition</code>
+      кладёт в <code>components.securitySchemes</code> <em>описание способа</em>: «бывает bearer-токен». Но оно
+      не говорит, что операции без токена недоступны, — для этого нужен блок <code>security</code> у операции.
+      Сначала про первое:</p>
+    <div class="codewrap">
+      <p class="cap">Регистрация схемы авторизации</p>
+      <pre><code class="language-csharp">// схема авторизации: попадёт в components.securitySchemes
+c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+{
+    Type = SecuritySchemeType.Http,                                                             // схема авторизации — HTTP
+    Scheme = "bearer",                                                                          // именно bearer-токен
+    BearerFormat = "JWT"                                                                        // подсказка клиенту: это JWT
+});</code></pre>
+    </div>
+    <p>Три её поля отвечают на разные вопросы, и ни одно из них не про транспорт:</p>
+    <table>
+      <thead><tr><th>Поле</th><th>Что задаёт</th><th>Допустимые значения</th></tr></thead>
+      <tbody>
+        <tr><td><code>Type = SecuritySchemeType.Http</code></td><td>тип схемы по OpenAPI: аутентификация
+          HTTP-заголовком <code>Authorization</code> (RFC 7235)</td><td>в спецификации — <code>apiKey</code>,
+          <code>http</code>, <code>oauth2</code>, <code>openIdConnect</code>; в enum
+          <code>SecuritySchemeType</code> ровно эти четыре члена</td></tr>
+        <tr><td><code>Scheme = "bearer"</code></td><td>какая именно HTTP-схема: «The name of the HTTP
+          Authorization scheme to be used in the Authorization header»</td><td><code>bearer</code>, а также
+          <code>basic</code>, <code>digest</code> и другие из реестра IANA</td></tr>
+        <tr><td><code>BearerFormat = "JWT"</code></td><td>подсказка потребителю, какого вида токен —
+          «primarily for documentation purposes»</td><td>любая строка; на проверку не влияет</td></tr>
+      </tbody>
+    </table>
+    <p>Отсюда ответ на вопрос «а может быть <code>Https</code>?»: нет, такого варианта не существует.
+      <code>Http</code> здесь — не про шифрование канала, а про <em>способ</em> аутентификации (заголовок
+      <code>Authorization</code>); <code>https</code> — это схема в адресе сервиса (<code>servers[].url</code>),
+      и к описанию авторизации она отношения не имеет. Выбор <code>Type</code> зависит от того, как API реально
+      проверяет клиента: токен в заголовке <code>Authorization</code> → <code>Http</code>; ключ в
+      заголовке/query/cookie → <code>ApiKey</code>; потоки OAuth 2.0 → <code>OAuth2</code>; discovery по
+      <code>openIdConnectUrl</code> → <code>OpenIdConnect</code>.</p>
+    <div class="codewrap">
+      <p class="cap">components.securitySchemes — реальный фрагмент документа</p>
+      <pre><code class="language-json">{
+  "Bearer": {
+    "type": "http",
+    "scheme": "bearer",
+    "bearerFormat": "JWT"
+  }
+}</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Схема описана — но не требуется</span>
+      <p>Проверено в том же документе: <code>securitySchemes</code> содержит <code>Bearer</code>, при этом ни у
+        одной операции нет блока <code>security</code>, а на верхнем уровне его нет вообще. То есть документ
+        говорит «такой способ авторизации бывает», но не говорит «эти операции без него недоступны». Чтобы
+        операции помечались как защищённые, нужен <code>AddSecurityRequirement(...)</code> (или
+        <code>OperationFilter</code>): иначе сгенерированный клиент не будет знать, что токен надо
+        прикладывать. Сама проверка токена — это <code>JwtBearer</code> и <code>RequireAuthorization</code>,
+        глава 40; роли и политики — глава 41.</p>
+    </div>
+
+    <h2>Устаревание операции: <code>deprecated</code> руками</h2>
+    <p>Прежде чем убирать операцию из API, её положено помечать устаревшей. Логичное на вид решение —
+      положить в метаданные эндпоинта <code>ObsoleteAttribute</code> — <strong>не работает</strong>:</p>
+    <div class="codewrap">
+      <p class="cap">Проверка: пометили DELETE как устаревший через метаданные</p>
+      <pre><code class="language-csharp">app.MapDelete("/api/v1/orders/{id:int}", (int id) =&gt;                                           // удаление: 204 или 404
+        orders.RemoveAll(o =&gt; o.Id == id) &gt; 0 ? Results.NoContent() : Results.NotFound())   // удалили хоть один — 204
+    .WithMetadata(new ObsoleteAttribute("удалим в v2"))   // ← в документ это не попадёт
+    .WithName("DeleteOrder")                                                                      // operationId
+    .Produces(204)                                                                                // 204 в документ
+    .ProducesProblem(404);                                                                        // и 404</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">В документе операции <code>DELETE</code> поля <code>deprecated</code> нет</p>
+      <pre><code class="language-json">{
+  "tags": ["Api"],
+  "operationId": "DeleteOrder",
+  "parameters": [
+    { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int32" } }
+  ],
+  "responses": {
+    "204": { "description": "No Content" },
+    "404": {
+      "description": "Not Found",
+      "content": {
+        "application/problem+json": { "schema": { "$ref": "#/components/schemas/ProblemDetails" } }
+      }
+    }
+  }
+}</code></pre>
+    </div>
+    <p>Поля не появилось: Swashbuckle не читает <code>ObsoleteAttribute</code> из метаданных минимального API.
+      Работающий способ — свой маркер и свой фильтр:</p>
+    <div class="codewrap">
+      <p class="cap">Свой маркер и <code>IOperationFilter</code>, который выставляет <code>deprecated</code></p>
+      <pre><code class="language-csharp">// маркер: сам по себе ничего не делает, его читает фильтр ниже
+public sealed class DeprecatedAttribute(string reason) : Attribute
+{
+    public string Reason { get; } = reason;                                                         // причина устаревания
+}
+
+// фильтр вызывается для каждой операции при построении документа
+public sealed class DeprecatedFilter : IOperationFilter
+{
+    public void Apply(OpenApiOperation operation, OperationFilterContext context)                   // вызывается для каждой операции
+    {
+        // ищем маркер в метаданных конкретного эндпоинта
+        operation.Deprecated = context.ApiDescription.ActionDescriptor.EndpointMetadata
+            .OfType&lt;DeprecatedAttribute&gt;().Any();                                             // маркер есть — операция deprecated
+    }
+}
+
+// регистрация фильтра — там же, где остальные настройки генератора
+builder.Services.AddSwaggerGen(c =&gt;
+{
+    c.SwaggerDoc("v1", new OpenApiInfo { Title = "Orders API", Version = "v1" });                   // тот же документ v1
+    c.MapType&lt;decimal&gt;(() =&gt; new OpenApiSchema { Type = "number", Format = "decimal" });   // decimal — не double
+    // свой фильтр: помечает операцию deprecated по маркеру в метаданных эндпоинта
+    c.OperationFilter&lt;DeprecatedFilter&gt;();
+});</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">После этого в операции появляется метка, а документ вырастает</p>
+      <pre><code class="language-text">"deprecated": true                       ← поле появилось у DELETE /api/v1/orders/{id}
+документ: 6 419 байт → 6 447 байт        ← 28 байт на одну метку</code></pre>
+    </div>
+    <p>Зачем это нужно — видно в главе 35: метка «устарело» меняет вердикт проверки совместимости.
+      <code>oasdiff</code> считает удаление операции ломающим изменением, а удаление <em>помеченной</em>
+      операции — совместимым. Порядок «сначала <code>deprecated</code>, через релиз удаление» — это и есть
+      управление контрактом, а не бюрократия.</p>
+
+    <h2>Чего документ не делает</h2>
+    <p>Короткий список разочарований, чтобы не было ложных ожиданий — каждый пункт мы видели своими глазами
+      на этом же стенде:</p>
+    <ul>
+      <li><strong>Не проверяет вход.</strong> Запрос без обязательного <code>customerId</code> и с
+        <code>total = 0.005</code> вернул <code>201</code>: <code>minimum</code> и <code>required</code> в
+        документе — обещание, а не проверка (расхождение 3). Валидация — глава 36.</li>
+      <li><strong>Не гарантирует поведение.</strong> Документ обещал «200 + <code>Order</code>», сервер отдал
+        <code>null</code> с кодом <code>200</code> (расхождение 1). Контракт описывает форму, а не смысл.</li>
+      <li><strong>Не заменяет тесты.</strong> Совместимые по схеме ответы могут быть семантически другими:
+        <code>total</code> теперь в копейках — типы те же, клиент сломан.</li>
+      <li><strong>Не описывает побочные эффекты.</strong> Что уходит в брокер, какие письма отправляются,
+        сколько живёт <code>Idempotency-Key</code> — ничего этого в OpenAPI нет.</li>
+      <li><strong>Не требует того, что описано.</strong> Схема авторизации в документе есть, а блока
+        <code>security</code> нет: «бывает» и «обязательно» — разные утверждения.</li>
+    </ul>
+    <p>Итог одной фразой: <strong>документ — это контракт, но соблюдает контракт код</strong>. Генерация
+      гарантирует, что документ не отстал от кода; проверка в CI (глава 35) — что он не сломал клиентов;
+      ревью — что он не врёт по смыслу.</p>
+
+        <div class="pager">
+      <a href="ch33-openapi-contract.html">← <span class="sp">Глава 33. OpenAPI: генератор, метаданные и группы документов</span></a>
+      <a href="ch35-openapi-client-ci.html"><span class="sp">Глава 35. Клиент, CI и ревью контракта</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>

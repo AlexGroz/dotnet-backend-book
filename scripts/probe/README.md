@@ -286,6 +286,27 @@ scripts/probe/TxScopeProbe/run.sh
 
 
 
+## OpenAPI: документ при сборке, без запуска сервера
+
+```bash
+bash scripts/probe/OpenApiProbe/run.sh
+```
+
+Стенд глав 33–35. Собирает проект и показывает, что документы появляются на `dotnet build` — Kestrel не
+поднимается, порт не слушается:
+
+1. в `openapi/` появляются два файла — `OpenApiProbe_public.json` (3 815 байт, два пути) и
+   `OpenApiProbe_admin.json` (268 байт, ноль путей: админских эндпоинтов в стенде нет);
+2. у `GET /api/v1/orders/{id}` в документе ответы `200` и `404` — но `404` там только потому, что стоит
+   `.ProducesProblem(404)`; `Results<Ok<Order>, ProblemHttpResult>` сам по себе его не добавляет (проверено
+   удалением строки: остаётся `['200']`);
+3. `decimal` описан как `{"type": "number", "format": "decimal"}` — благодаря `MapType<decimal>` в
+   регистрации генератора.
+
+Что выяснилось по ходу (и записано в главе 35): одного `OpenApiGenerateDocuments` мало — при `dotnet build`
+нужен ещё `OpenApiGenerateDocumentsOnBuild`; версия `Microsoft.Extensions.ApiDescription.Server` должна
+совпадать с мажором ASP.NET Core (с 6.0.5 на net8.0 документ создаётся пустым: `"paths": { }`, 125 байт).
+
 ## Сага: порядок компенсаций
 
 ```bash
