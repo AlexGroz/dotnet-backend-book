@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 31 · Потоковая передача в реальном времени: gRPC, WebSockets, SignalR и SSE</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/protobuf.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="net.html">← Оглавление</a>
+  <span class="booktitle">Backend на .NET</span>
+  <a href="ch32-rest-contracts.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">.NET · Часть VIII · Интеграция и API</div>
+    <h1>Глава 31. Потоковая передача в реальном времени: gRPC, WebSockets, SignalR и SSE</h1>
+    <p class="sublead">Отдельный вопрос — когда данные не «запросили и получили», а <strong>льются</strong>:
+      телеметрия, лог-файлы, прогресс длинной операции, живые обновления в браузере. Здесь REST с JSON
+      перестаёт подходить: каждый кадр — отдельный запрос с заголовками, а сервер не может сам начать
+      разговор. Вариантов четыре, и они не взаимозаменяемы. Всё в главе — с прогоном: настоящий Kestrel,
+      gRPC-сервер на порту 5300, SignalR-хаб на 5301.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <p>Выбор протокола для «обычных» запросов разобран в предыдущей главе. Здесь считается другая задача:
+      соединение живёт долго, и данные идут кадрами. Сразу главное отличие от очереди: ни один из четырёх
+      вариантов ниже <strong>не хранит историю</strong> — об этом отдельный бокс в конце.</p>
+
+    <h2>gRPC: четыре вида вызовов</h2>
+    <p>В <code>.proto</code> вид вызова задаётся одним словом <code>stream</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-protobuf">// сервис телеметрии: четыре метода с разными видами стриминга
+service TelemetryApi {
+  // unary: один запрос — один ответ
+  rpc GetOne    (PointRequest) returns (Point);
+  // server streaming: один запрос — поток ответов
+  rpc Subscribe (RangeRequest) returns (stream Point);
+  // client streaming: поток запросов — один ответ
+  rpc Upload    (stream Point) returns (UploadReply);
+  // bidi: оба направления одновременно
+  rpc Duplex    (stream Point) returns (stream Point);
+}</code></pre>
+    </div>
+    <p>Сервер реализует методы, клиент — вызывает. Ниже — реальный прогон (сервер на Kestrel,
+      клиент на <code>Grpc.Net.Client</code>), вывод клиента дословно:</p>
+    <div class="codewrap">
+      <p class="cap">Клиент: четыре вызова подряд</p>
+      <pre><code class="language-csharp">// канал: адрес порта 5300, где слушает h2c — HTTP/2 без TLS
+var channel = GrpcChannel.ForAddress("http://127.0.0.1:5300");
+// сгенерированный клиент: его методы повторяют rpc из .proto
+var client = new TelemetryApi.TelemetryApiClient(channel);
+
+// unary: один запрос — один ответ
+var one = await client.GetOneAsync(new PointRequest { Sensor = "sensor-1" });
+
+// server streaming: один запрос, в ответ приходит поток сообщений
+using (var call = client.Subscribe(new RangeRequest { Sensor = "sensor-1", Count = 3 }))
+    // читаем поток по одному элементу, пока сервер его не закроет
+    await foreach (var p in call.ResponseStream.ReadAllAsync())
+        // печатаем каждое полученное значение
+        Console.WriteLine(p.Value);
+
+// client streaming: отправляем поток, получаем один ответ
+using (var upload = client.Upload())
+{
+    // три итерации — это и есть поток запросов
+    for (var i = 1; i &lt;= 3; i++)
+        // записываем очередное сообщение в поток
+        await upload.RequestStream.WriteAsync(new Point { Value = i });
+    // закрываем поток: без этого сервер будет ждать вечно
+    await upload.RequestStream.CompleteAsync();
+    // ответ сервера, доступный после закрытия потока
+    var reply = await upload.ResponseAsync;
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Что напечатал клиент</p>
+      <pre><code class="language-text">unary:            sensor-1 = 42.5
+server streaming: sensor-1 = 1
+server streaming: sensor-1 = 2
+server streaming: sensor-1 = 3
+client streaming: сервер принял 3
+bidi &lt;- 10
+bidi &lt;- 20
+bidi &lt;- 30</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Сервер: server streaming и двунаправленный вызов</p>
+      <pre><code class="language-csharp">// переопределяем метод сгенерированного базового класса — это server streaming;
+// аргументы — запрос клиента, поток для ответов и контекст вызова (отмена, метаданные)
+public override async Task Subscribe(
+    RangeRequest request, IServerStreamWriter&lt;Point&gt; responseStream, ServerCallContext context)
+{
+    // ровно столько сообщений, сколько запросил клиент
+    for (var i = 1; i &lt;= request.Count; i++)
+    {
+        // пауза 30 мс; отменяется, если клиент закрыл вызов
+        await Task.Delay(30, context.CancellationToken);
+        // отправляем очередную точку в поток ответа
+        await responseStream.WriteAsync(new Point { Sensor = request.Sensor, Value = i });
+    }
+}
+
+// bidi: читаем и пишем одновременно; аргументы — поток входящих, поток исходящих
+// и контекст вызова (в нём отмена, дедлайны, метаданные)
+public override async Task Duplex(
+    IAsyncStreamReader&lt;Point&gt; requestStream, IServerStreamWriter&lt;Point&gt; responseStream,
+    ServerCallContext context)
+{
+    // читаем, пока клиент не закроет свой поток
+    await foreach (var p in requestStream.ReadAllAsync())
+        // на каждое входящее сообщение отвечаем своим — со значением, умноженным на 10
+        await responseStream.WriteAsync(new Point { Sensor = p.Sensor, Value = p.Value * 10 });
+}</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">gRPC требует HTTP/2 — это не «пожелание»</span>
+      <p>Проверено: если Kestrel на том же порту отдаёт и HTTP/1.1, и HTTP/2 без TLS, клиент получает</p>
+      <pre><code class="language-text">RpcException: Status(StatusCode="Internal", Detail="Error starting gRPC call.
+HttpRequestException: The HTTP/2 server closed the connection.
+HTTP/2 error code 'HTTP_1_1_REQUIRED' (0xd). (HttpProtocolError)")</code></pre>
+      <p>Причина: в cleartext-режиме протокол выбирается без ALPN, и Kestrel на таком эндпоинте
+        говорит по HTTP/1.1. Рабочие варианты: отдельный порт с <code>HttpProtocols.Http2</code>
+        (так сделано в примере: 5300 — gRPC, 5301 — SignalR) либо TLS, где протокол согласуется через
+        ALPN и оба живут на одном порту.</p>
+    </div>
+
+    <h2>SignalR: тот же стриминг, но «для браузера»</h2>
+    <p>SignalR — надстройка над WebSockets: он сам договаривается о транспорте (в прогоне ниже выбран
+      <code>WebSockets</code>), умеет переподключаться и даёт две модели — вызовы методов хаба и
+      <strong>стриминг</strong> в обе стороны. Сервер:</p>
+    <div class="codewrap">
+      <p class="cap">Сервер, часть 1: SignalR в DI и адрес хаба</p>
+      <pre><code class="language-csharp">// SignalR в DI: он добавляет свои сервисы и принимает соединения по протоколу хаба
+builder.Services.AddSignalR();
+
+// собираем приложение…
+var app = builder.Build();
+// …и публикуем хаб по адресу /hub — этот же путь клиент указывает в WithUrl
+app.MapHub&lt;TelemetryHub&gt;("/hub");</code></pre>
+      <p class="cap">Без <code>MapHub</code> класса хаба в приложении нет: клиент получит 404 на
+        <code>/hub/negotiate</code></p>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Сервер, часть 2: сам хаб</p>
+      <pre><code class="language-csharp">// using Microsoft.AspNetCore.Http.Connections.Features;
+// хаб — класс на каждый вызов; состояние между вызовами не живёт
+public sealed class TelemetryHub : Hub
+{
+    // обычный вызов клиент → сервер, ответ только вызвавшему
+    public Task Push(string text)
+    {
+        // транспорт текущего соединения: фича HTTP-соединения, а не объект SignalR
+        var transport = Context.Features.Get&lt;IHttpTransportFeature&gt;();
+        // печатаем в лог, что выбрал SignalR: WebSockets, ServerSentEvents или LongPolling
+        Console.WriteLine($"  [hub] transport = {transport?.TransportType}");
+        // отвечаем только тому клиенту, который вызвал метод
+        return Clients.Caller.SendAsync("tick", $"echo: {text}");
+    }
+
+    // стриминг сервер → клиент: обычный IAsyncEnumerable
+    public async IAsyncEnumerable&lt;int&gt; Counter(int count, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        // отдаём ровно count значений
+        for (var i = 1; i &lt;= count; i++)
+        {
+            // пауза между кадрами; ct отменяется, когда клиент уходит
+            await Task.Delay(30, ct);
+            // каждое значение уходит клиенту отдельным кадром
+            yield return i;
+        }
+    }
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Клиент: соединение с <code>/hub</code>, вызов <code>Push</code> и стриминг <code>Counter</code></p>
+      <pre><code class="language-csharp">// соединение с хабом по адресу 5301, где слушает SignalR
+var hub = new HubConnectionBuilder().WithUrl("http://127.0.0.1:5301/hub").Build();
+// подписываемся на сообщения "tick" от сервера
+hub.On&lt;string&gt;("tick", m =&gt; Console.WriteLine($"signalr:          {m}"));
+// устанавливаем соединение: здесь же согласуется транспорт
+await hub.StartAsync();
+
+// вызываем метод хаба по имени: "Push" ↔ public Task Push(string text)
+await hub.InvokeAsync("Push", "привет");
+// стриминг: "Counter" ↔ Counter(int count, …), тройка уходит в count
+await foreach (var n in hub.StreamAsync&lt;int&gt;("Counter", 3))
+    // печатаем каждый пришедший кадр
+    Console.WriteLine($"signalr stream:   {n}");</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Что напечатали клиент и сервер</p>
+      <pre><code class="language-text">signalr:          echo: привет
+signalr stream:   1
+signalr stream:   2
+signalr stream:   3
+  [hub] transport = WebSockets          ← строка из лога сервера</code></pre>
+    </div>
+    <p>Связка «класс хаба ↔ клиент» держится на трёх строках, и все три — строки, а не символы:
+      <code>MapHub&lt;TelemetryHub&gt;("/hub")</code> ↔ <code>WithUrl("…/hub")</code>,
+      <code>InvokeAsync("Push", …)</code> ↔ <code>public Task Push(string text)</code>,
+      <code>StreamAsync&lt;int&gt;("Counter", 3)</code> ↔ <code>Counter(int count, …)</code>. Компилятор эти
+      имена не сверяет: опечатка в <code>"Push"</code> собирается молча и падает только в рантайме —
+      проверено, клиент получает
+      <code>HubException: Failed to invoke 'Psuh' due to an error on the server. Method does not exist.</code>
+      Поэтому вызовы хаба прячут за типизированной обёрткой (сгенерированный клиент или свой интерфейс):
+      тогда переименование метода ломает сборку, а не прод.</p>
+    <p>Строка <code>[hub] transport = WebSockets</code> — ответ на вопрос «какой транспорт выбрал SignalR»:
+      <code>Context.Features.Get&lt;IHttpTransportFeature&gt;()</code> отдаёт фичу HTTP-соединения, а её
+      <code>TransportType</code> — значение перечисления <code>HttpTransportType</code>
+      (<code>WebSockets</code>, <code>ServerSentEvents</code>, <code>LongPolling</code>); к API хаба оно
+      отношения не имеет. Переменная нужна ровно для этой строки лога: ответ
+      <code>Clients.Caller.SendAsync</code> от транспорта не зависит — в этом и смысл SignalR, один и тот же
+      код хаба работает поверх любого из транспортов. Если метод хаба начинает ветвиться по транспорту,
+      значит логика опирается на то, чего SignalR не гарантирует: у другого клиента транспорт будет иным.</p>
+    <p>Обратите внимание на две вещи. Первая: на сервере стриминг — это обычный
+      <code>IAsyncEnumerable&lt;T&gt;</code> с <code>[EnumeratorCancellation]</code>, то есть тот же приём,
+      что и при отдаче данных в HTTP (глава 14). Вторая: <strong>хаб создаётся на каждый вызов</strong> —
+      это transient, а не «один объект на соединение». Проверяется полем-счётчиком:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// в хабе
+// обычное поле экземпляра: живёт, пока жив объект хаба
+private int _n;
+// метод увеличивает поле и возвращает новое значение
+public int Bump() =&gt; ++_n;
+
+// клиент вызывает дважды подряд
+// первый вызов: новый экземпляр хаба, счётчик начинается с нуля
+Console.WriteLine("Bump#1 = " + await hub.InvokeAsync&lt;int&gt;("Bump"));
+// второй вызов: снова новый экземпляр, поэтому значение опять 1
+Console.WriteLine("Bump#2 = " + await hub.InvokeAsync&lt;int&gt;("Bump"));</code></pre>
+    </div>
+    <div class="codewrap">
+      <p class="cap">Вывод</p>
+      <pre><code class="language-text">Bump#1 = 1
+Bump#2 = 1</code></pre>
+    </div>
+    <p>То есть состояние между вызовами в хабе не живёт: для счётчиков, кэшей и подписок нужен
+      Singleton-сервис из DI, а «кто на этом соединении» — это <code>Context.ConnectionId</code>,
+      который надо хранить в своей коллекции.</p>
+
+    <h2>WebSockets «руками» и SSE: когда SignalR не нужен</h2>
+    <p>Четыре варианта отличаются не «скоростью», а тем, что каждый из них обязывает вас написать самому:</p>
+    <table>
+      <thead><tr><th></th><th>gRPC streaming</th><th>WebSockets «руками»</th><th>SignalR</th><th>SSE</th></tr></thead>
+      <tbody>
+        <tr><td>Контракт</td><td><code>.proto</code>, кодогенерация</td><td>Нет: свой формат кадров</td>
+          <td>Методы хаба по имени</td><td><code>text/event-stream</code></td></tr>
+        <tr><td>Браузер</td><td>Через gRPC-Web и прокси</td><td>Нативно</td><td>JS-клиент</td>
+          <td>Нативно (<code>EventSource</code>)</td></tr>
+        <tr><td>Направление</td><td>Любое, включая bidi</td><td>Любое</td><td>Любое</td>
+          <td>Только сервер → клиент</td></tr>
+        <tr><td>Бинарные данные</td><td>Да (Protobuf)</td><td>Да</td><td>JSON, MessagePack опцией</td>
+          <td>Нет, только текст</td></tr>
+        <tr><td>Переподключение</td><td>Писать самому</td><td>Писать самому</td>
+          <td>Встроенное, с backoff</td><td>Встроенное в <code>EventSource</code></td></tr>
+        <tr><td>Что нужно от инфраструктуры</td><td>HTTP/2 end-to-end</td>
+          <td>Прокси, держащий upgrade</td><td>То же + backplane при нескольких инстансах</td>
+          <td>Обычный HTTP</td></tr>
+        <tr><td>Когда брать</td><td>Сервис ↔ сервис: телеметрия, выгрузки</td>
+          <td>Свой протокол, полный контроль</td><td>Живой UI в ASP.NET Core</td>
+          <td>Односторонние уведомления</td></tr>
+      </tbody>
+    </table>
+    <p>Из таблицы следуют три практических правила:</p>
+    <ul>
+      <li><strong>Нужны кадры в обе стороны в браузере</strong> — берите SignalR: он даст WebSockets, а
+        если сеть их не пропустит, сам спустится до SSE или long polling.</li>
+      <li><strong>Нужны только уведомления «сервер → клиент»</strong> — SSE дешевле всего: обычный HTTP,
+        встроенное переподключение, работает через любой прокси.</li>
+      <li><strong>WebSockets «руками»</strong> оправданы, когда нужен свой формат кадров и полный контроль
+        над протоколом; тогда переподключение, heartbeat и разбор кадров пишутся вами.</li>
+    </ul>
+    <div class="box note">
+      <span class="t">Честно о проверяемости</span>
+      <p>Прогон в этой главе — gRPC-стриминг (четыре вида вызовов) и SignalR-хаб: их вывод приведён
+        дословно. Для WebSockets «руками» и SSE отдельного стенда в книге нет: утверждения о них — это
+        свойства, перечисленные в таблице сравнения, а не измерение. «Сколько стоит кадр в SSE против
+        WebSocket» надо мерить на своём трафике.</p>
+    </div>
+
+    <div class="box warn">
+      <span class="t">Три вещи, которые ломают стриминг в проде</span>
+      <ul>
+        <li><strong>Стриминг — не очередь.</strong> Ни gRPC, ни SignalR не хранят историю: клиент
+          отключился — кадры потеряны, повторить их неоткуда. Если нужна доставка «обязательно» и
+          перечитывание с места — это брокер (Kafka, глава 1 книги про Kafka; RabbitMQ, глава 1).</li>
+        <li><strong>Прокси и idle-таймаут.</strong> Долгое соединение через балансировщик рвётся по
+          простою. SignalR держит его пингами, для gRPC-стримов нужно либо продлевать keep-alive, либо
+          перейти на периодические unary-вызовы.</li>
+        <li><strong>Соединение с базой на весь стрим.</strong> Если <code>IAsyncEnumerable</code> читает
+          из БД (глава 14), соединение занято, пока клиент читает последний кадр. Для длинных выгрузок
+          лучше keyset-пагинация порциями (глава 32), а не один запрос на час.</li>
+      </ul>
+    </div>
+
+    <h2>Что спросят</h2>
+    <ol>
+      <li><strong>«Чем server streaming отличается от подписки на события?»</strong> — поток живёт в
+        рамках одного вызова и умирает вместе с ним, истории нет. Подписка через брокер переживает
+        перезапуск клиента и умеет перечитать с места.</li>
+      <li><strong>«Почему нельзя отдавать gRPC-стрим прямо в браузер?»</strong> — браузер не умеет
+        gRPC-стриминг: нужен gRPC-Web и прослойка либо SignalR.</li>
+      <li><strong>«Где живёт состояние между вызовами хаба?»</strong> — нигде: хаб создаётся на вызов
+        (<code>Bump#1 = 1</code>, <code>Bump#2 = 1</code>). Состояние — Singleton в DI, ключ —
+        <code>Context.ConnectionId</code>.</li>
+      <li><strong>«Клиент отвалился на середине выгрузки — что потеряно?»</strong> — всё, что не успело
+        уйти: буфера нет. Поэтому долгие выгрузки отдают через очередь или порциями с курсором.</li>
+    </ol>
+
+        <div class="pager">
+      <a href="ch30-grpc-rest-brokers.html">← <span class="sp">Глава 30. Синхронное и асинхронное взаимодействие: REST, gRPC и брокеры</span></a>
+      <a href="ch32-rest-contracts.html"><span class="sp">Глава 32. Контракты REST: версии, ошибки, пагинация и фильтры</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>

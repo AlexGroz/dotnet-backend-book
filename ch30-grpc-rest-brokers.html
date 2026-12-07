@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Глава 30 · REST, gRPC и брокеры сообщений</title>
+<title>Глава 30 · Синхронное и асинхронное взаимодействие: REST, gRPC и брокеры</title>
 <link rel="stylesheet" href="book.css">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
 <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
@@ -14,15 +14,16 @@
 <div class="topbar"><div class="in">
   <a href="net.html">← Оглавление</a>
   <span class="booktitle">Backend на .NET</span>
-  <a href="ch31-openapi-contract.html">Далее →</a>
+  <a href="ch31-streaming-realtime.html">Далее →</a>
 </div></div>
 <div class="container">
   <div class="chapter">
     <div class="part">.NET · Часть VIII · Интеграция и API</div>
-    <h1>Глава 30. REST, gRPC и брокеры сообщений: что когда выбирать</h1>
-    <p class="sublead">REST с JSON удобен, но не всегда оптимален: текст и сериализация стоят ресурсов.
-      Разберём, когда остаться на REST, а когда перейти на gRPC или брокер сообщений, — и как выглядит
-      контракт REST на практике: версии, OpenAPI, пагинация, фильтрация и сортировка (с замерами).</p>
+    <h1>Глава 30. Синхронное и асинхронное взаимодействие: REST, gRPC и брокеры</h1>
+    <p class="sublead">Как сервисы разговаривают друг с другом и с внешним миром: три варианта — REST, gRPC и
+      брокер сообщений — и матрица выбора между ними. Потоковая передача в реальном времени и проектирование
+      контракта REST — следующие две главы.</p>
+    <p><span class="tag core">основная глава</span></p>
 
     <h2>В чём суть вопроса</h2>
     <p>REST поверх HTTP передаёт данные в <strong>текстовом</strong> виде (JSON). Это удобно для человека, но
@@ -35,6 +36,8 @@
       <li><strong>gRPC</strong> — быстрые и строгие вызовы между сервисами;</li>
       <li><strong>брокер сообщений</strong> — асинхронная передача, когда ответ не нужен «сейчас».</li>
     </ul>
+    <p>Две соседние темы вынесены в отдельные главы, потому что они про другое: как отдавать данные потоком —
+      глава 31, как спроектировать контракт REST (версии, ошибки, пагинация, фильтры) — глава 32.</p>
 
     <h2>REST: когда он остаётся правильным выбором</h2>
     <p><strong>Что это:</strong> HTTP + JSON (или XML), ресурсы и методы (<code>GET</code>, <code>POST</code>…),
@@ -57,7 +60,6 @@
     <h2>gRPC: когда он выигрывает</h2>
     <p><strong>Что это:</strong> HTTP/2 + <strong>Protobuf</strong> (бинарный формат), контракт описывается в
       <code>.proto</code>-файле, клиенты и серверы <strong>генерируются</strong> из него.</p>
-
     <div class="box note">
       <span class="t">Что такое HTTP/2</span>
       <p><strong>HTTP</strong> — протокол, по которому клиент и сервер обмениваются запросами и ответами.
@@ -72,7 +74,7 @@
         <li><strong>server push</strong> (сервер сам присылает нужное) — на практике почти не используется.</li>
       </ul>
       <p>Для gRPC это принципиально: мультиплексирование делает дешёвыми частые вызовы, а бинарные кадры дают
-        основу для <em>стриминга</em> — ответа не одним сообщением, а потоком.</p>
+        основу для <em>стриминга</em> — ответа не одним сообщением, а потоком (глава 31).</p>
     </div>
     <div class="codewrap">
       <p class="cap">Контракт в .proto — из него создаются и сервер, и клиент</p>
@@ -105,7 +107,7 @@ message OrderReply      { int32 id = 1; string status = 2; }</code></pre>
     <ul>
       <li><strong>компактнее и быстрее</strong>: бинарный формат + сериализация без лишних строк;</li>
       <li><strong>HTTP/2</strong>: мультиплексирование (много вызовов в одном соединении) и
-        <strong>стриминг</strong> (поток данных в одну или обе стороны);</li>
+        <strong>стриминг</strong> (поток данных в одну или обе стороны, глава 31);</li>
       <li><strong>строгий контракт</strong>: если что-то не совпало — видно на этапе сборки, а не в рантайме;</li>
       <li>кодогенерация для многих языков — удобно в «разноязычной» системе.</li>
     </ul>
@@ -140,8 +142,9 @@ grpcurl -d '{"id": 42}' localhost:5001 orders.Orders/GetOrder</code></pre>
     <ul>
       <li>это <strong>обмен между своими сервисами</strong>, а не с внешним миром;</li>
       <li>вызовов <strong>много и часто</strong>, важны задержка и трафик;</li>
-      <li>нужен <strong>стриминг</strong> (логи, телеметрия, большие выборки потоком).</li>
+      <li>нужен <strong>стриминг</strong> (логи, телеметрия, большие выборки потоком) — детали в главе 31.</li>
     </ul>
+
     <h2>Брокеры сообщений: когда нужна асинхронность</h2>
     <p><strong>Что это:</strong> отдельная система-«почтальон», куда один сервис
       <strong>кладёт сообщение</strong>, а другой <strong>забирает и обрабатывает</strong> — не одновременно и
@@ -186,553 +189,7 @@ grpcurl -d '{"id": 42}' localhost:5001 orders.Orders/GetOrder</code></pre>
       <li>важна надёжность: «сделать обязательно, даже если сервис падал».</li>
     </ul>
 
-    <h2>Стриминг: gRPC, WebSockets и SignalR</h2>
-    <p>Отдельный вопрос — когда данные не «запросили и получили», а <strong>льются</strong>: телеметрия,
-      лог-файлы, прогресс длинной операции, живые обновления в браузере. Здесь REST с JSON перестаёт
-      подходить: каждый кадр — отдельный запрос с заголовками, а сервер не может сам начать разговор.
-      Вариантов четыре, и они не взаимозаменяемы.</p>
-
-    <h3>gRPC: четыре вида вызовов</h3>
-    <p>В <code>.proto</code> вид вызова задаётся одним словом <code>stream</code>:</p>
-    <div class="codewrap">
-      <pre><code class="language-protobuf">// сервис телеметрии: четыре метода с разными видами стриминга
-service TelemetryApi {
-  // unary: один запрос — один ответ
-  rpc GetOne    (PointRequest) returns (Point);
-  // server streaming: один запрос — поток ответов
-  rpc Subscribe (RangeRequest) returns (stream Point);
-  // client streaming: поток запросов — один ответ
-  rpc Upload    (stream Point) returns (UploadReply);
-  // bidi: оба направления одновременно
-  rpc Duplex    (stream Point) returns (stream Point);
-}</code></pre>
-    </div>
-    <p>Сервер реализует методы, клиент — вызывает. Ниже — реальный прогон (сервер на Kestrel,
-      клиент на <code>Grpc.Net.Client</code>), вывод клиента дословно:</p>
-    <div class="codewrap">
-      <p class="cap">Клиент: четыре вызова подряд</p>
-      <pre><code class="language-csharp">// канал: адрес порта 5300, где слушает h2c — HTTP/2 без TLS
-var channel = GrpcChannel.ForAddress("http://127.0.0.1:5300");
-// сгенерированный клиент: его методы повторяют rpc из .proto
-var client = new TelemetryApi.TelemetryApiClient(channel);
-
-// unary: один запрос — один ответ
-var one = await client.GetOneAsync(new PointRequest { Sensor = "sensor-1" });
-
-// server streaming: один запрос, в ответ приходит поток сообщений
-using (var call = client.Subscribe(new RangeRequest { Sensor = "sensor-1", Count = 3 }))
-    // читаем поток по одному элементу, пока сервер его не закроет
-    await foreach (var p in call.ResponseStream.ReadAllAsync())
-        // печатаем каждое полученное значение
-        Console.WriteLine(p.Value);
-
-// client streaming: отправляем поток, получаем один ответ
-using (var upload = client.Upload())
-{
-    // три итерации — это и есть поток запросов
-    for (var i = 1; i &lt;= 3; i++)
-        // записываем очередное сообщение в поток
-        await upload.RequestStream.WriteAsync(new Point { Value = i });
-    // закрываем поток: без этого сервер будет ждать вечно
-    await upload.RequestStream.CompleteAsync();
-    // ответ сервера, доступный после закрытия потока
-    var reply = await upload.ResponseAsync;
-}</code></pre>
-    </div>
-    <div class="codewrap">
-      <p class="cap">Что напечатал клиент</p>
-      <pre><code class="language-text">unary:            sensor-1 = 42.5
-server streaming: sensor-1 = 1
-server streaming: sensor-1 = 2
-server streaming: sensor-1 = 3
-client streaming: сервер принял 3
-bidi &lt;- 10
-bidi &lt;- 20
-bidi &lt;- 30</code></pre>
-    </div>
-    <div class="codewrap">
-      <p class="cap">Сервер: server streaming и двунаправленный вызов</p>
-      <pre><code class="language-csharp">// переопределяем метод сгенерированного базового класса — это server streaming;
-// аргументы — запрос клиента, поток для ответов и контекст вызова (отмена, метаданные)
-public override async Task Subscribe(
-    RangeRequest request, IServerStreamWriter&lt;Point&gt; responseStream, ServerCallContext context)
-{
-    // ровно столько сообщений, сколько запросил клиент
-    for (var i = 1; i &lt;= request.Count; i++)
-    {
-        // пауза 30 мс; отменяется, если клиент закрыл вызов
-        await Task.Delay(30, context.CancellationToken);
-        // отправляем очередную точку в поток ответа
-        await responseStream.WriteAsync(new Point { Sensor = request.Sensor, Value = i });
-    }
-}
-
-// bidi: читаем и пишем одновременно; аргументы — поток входящих, поток исходящих
-// и контекст вызова (в нём отмена, дедлайны, метаданные)
-public override async Task Duplex(
-    IAsyncStreamReader&lt;Point&gt; requestStream, IServerStreamWriter&lt;Point&gt; responseStream,
-    ServerCallContext context)
-{
-    // читаем, пока клиент не закроет свой поток
-    await foreach (var p in requestStream.ReadAllAsync())
-        // на каждое входящее сообщение отвечаем своим — со значением, умноженным на 10
-        await responseStream.WriteAsync(new Point { Sensor = p.Sensor, Value = p.Value * 10 });
-}</code></pre>
-    </div>
-    <div class="box warn">
-      <span class="t">gRPC требует HTTP/2 — это не «пожелание»</span>
-      <p>Проверено: если Kestrel на том же порту отдаёт и HTTP/1.1, и HTTP/2 без TLS, клиент получает</p>
-      <pre><code class="language-text">RpcException: Status(StatusCode="Internal", Detail="Error starting gRPC call.
-HttpRequestException: The HTTP/2 server closed the connection.
-HTTP/2 error code 'HTTP_1_1_REQUIRED' (0xd). (HttpProtocolError)")</code></pre>
-      <p>Причина: в cleartext-режиме протокол выбирается без ALPN, и Kestrel на таком эндпоинте
-        говорит по HTTP/1.1. Рабочие варианты: отдельный порт с <code>HttpProtocols.Http2</code>
-        (так сделано в примере: 5300 — gRPC, 5301 — SignalR) либо TLS, где протокол согласуется через
-        ALPN и оба живут на одном порту.</p>
-    </div>
-    <h3>SignalR: тот же стриминг, но «для браузера»</h3>
-    <p>SignalR — надстройка над WebSockets: он сам договаривается о транспорте (в прогоне ниже выбран
-      <code>WebSockets</code>), умеет переподключаться и даёт две модели — вызовы методов хаба и
-      <strong>стриминг</strong> в обе стороны. Сервер:</p>
-    <div class="codewrap">
-      <p class="cap">Сервер, часть 1: SignalR в DI и адрес хаба</p>
-      <pre><code class="language-csharp">// SignalR в DI: он добавляет свои сервисы и принимает соединения по протоколу хаба
-builder.Services.AddSignalR();
-
-// собираем приложение…
-var app = builder.Build();
-// …и публикуем хаб по адресу /hub — этот же путь клиент указывает в WithUrl
-app.MapHub&lt;TelemetryHub&gt;("/hub");</code></pre>
-      <p class="cap">Без <code>MapHub</code> класса хаба в приложении нет: клиент получит 404 на
-        <code>/hub/negotiate</code></p>
-    </div>
-    <div class="codewrap">
-      <p class="cap">Сервер, часть 2: сам хаб</p>
-      <pre><code class="language-csharp">// using Microsoft.AspNetCore.Http.Connections.Features;
-// хаб — класс на каждый вызов; состояние между вызовами не живёт
-public sealed class TelemetryHub : Hub
-{
-    // обычный вызов клиент → сервер, ответ только вызвавшему
-    public Task Push(string text)
-    {
-        // транспорт текущего соединения: фича HTTP-соединения, а не объект SignalR
-        var transport = Context.Features.Get&lt;IHttpTransportFeature&gt;();
-        // печатаем в лог, что выбрал SignalR: WebSockets, ServerSentEvents или LongPolling
-        Console.WriteLine($"  [hub] transport = {transport?.TransportType}");
-        // отвечаем только тому клиенту, который вызвал метод
-        return Clients.Caller.SendAsync("tick", $"echo: {text}");
-    }
-
-    // стриминг сервер → клиент: обычный IAsyncEnumerable
-    public async IAsyncEnumerable&lt;int&gt; Counter(int count, [EnumeratorCancellation] CancellationToken ct = default)
-    {
-        // отдаём ровно count значений
-        for (var i = 1; i &lt;= count; i++)
-        {
-            // пауза между кадрами; ct отменяется, когда клиент уходит
-            await Task.Delay(30, ct);
-            // каждое значение уходит клиенту отдельным кадром
-            yield return i;
-        }
-    }
-}</code></pre>
-    </div>
-    <div class="codewrap">
-      <p class="cap">Клиент: соединение с <code>/hub</code>, вызов <code>Push</code> и стриминг <code>Counter</code></p>
-      <pre><code class="language-csharp">// соединение с хабом по адресу 5301, где слушает SignalR
-var hub = new HubConnectionBuilder().WithUrl("http://127.0.0.1:5301/hub").Build();
-// подписываемся на сообщения "tick" от сервера
-hub.On&lt;string&gt;("tick", m =&gt; Console.WriteLine($"signalr:          {m}"));
-// устанавливаем соединение: здесь же согласуется транспорт
-await hub.StartAsync();
-
-// вызываем метод хаба по имени: "Push" ↔ public Task Push(string text)
-await hub.InvokeAsync("Push", "привет");
-// стриминг: "Counter" ↔ Counter(int count, …), тройка уходит в count
-await foreach (var n in hub.StreamAsync&lt;int&gt;("Counter", 3))
-    // печатаем каждый пришедший кадр
-    Console.WriteLine($"signalr stream:   {n}");</code></pre>
-    </div>
-    <div class="codewrap">
-      <p class="cap">Что напечатали клиент и сервер</p>
-      <pre><code class="language-text">signalr:          echo: привет
-signalr stream:   1
-signalr stream:   2
-signalr stream:   3
-  [hub] transport = WebSockets          ← строка из лога сервера</code></pre>
-    </div>
-    <p>Связка «класс хаба ↔ клиент» держится на трёх строках, и все три — строки, а не символы:
-      <code>MapHub&lt;TelemetryHub&gt;("/hub")</code> ↔ <code>WithUrl("…/hub")</code>,
-      <code>InvokeAsync("Push", …)</code> ↔ <code>public Task Push(string text)</code>,
-      <code>StreamAsync&lt;int&gt;("Counter", 3)</code> ↔ <code>Counter(int count, …)</code>. Компилятор эти
-      имена не сверяет: опечатка в <code>"Push"</code> собирается молча и падает только в рантайме —
-      проверено, клиент получает
-      <code>HubException: Failed to invoke 'Psuh' due to an error on the server. Method does not exist.</code>
-      Поэтому вызовы хаба прячут за типизированной обёрткой (сгенерированный клиент или свой интерфейс):
-      тогда переименование метода ломает сборку, а не прод.</p>
-    <p>Строка <code>[hub] transport = WebSockets</code> — ответ на вопрос «какой транспорт выбрал SignalR»:
-      <code>Context.Features.Get&lt;IHttpTransportFeature&gt;()</code> отдаёт фичу HTTP-соединения, а её
-      <code>TransportType</code> — значение перечисления <code>HttpTransportType</code>
-      (<code>WebSockets</code>, <code>ServerSentEvents</code>, <code>LongPolling</code>); к API хаба оно
-      отношения не имеет. Переменная нужна ровно для этой строки лога: ответ
-      <code>Clients.Caller.SendAsync</code> от транспорта не зависит — в этом и смысл SignalR, один и тот же
-      код хаба работает поверх любого из транспортов. Если метод хаба начинает ветвиться по транспорту,
-      значит логика опирается на то, чего SignalR не гарантирует: у другого клиента транспорт будет иным.</p>
-    <p>Обратите внимание на две вещи. Первая: на сервере стриминг — это обычный
-      <code>IAsyncEnumerable&lt;T&gt;</code> с <code>[EnumeratorCancellation]</code>, то есть тот же приём,
-      что и при отдаче данных в HTTP (глава 14). Вторая: <strong>хаб создаётся на каждый вызов</strong> —
-      это transient, а не «один объект на соединение». Проверяется полем-счётчиком:</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">// в хабе
-// обычное поле экземпляра: живёт, пока жив объект хаба
-private int _n;
-// метод увеличивает поле и возвращает новое значение
-public int Bump() =&gt; ++_n;
-
-// клиент вызывает дважды подряд
-// первый вызов: новый экземпляр хаба, счётчик начинается с нуля
-Console.WriteLine("Bump#1 = " + await hub.InvokeAsync&lt;int&gt;("Bump"));
-// второй вызов: снова новый экземпляр, поэтому значение опять 1
-Console.WriteLine("Bump#2 = " + await hub.InvokeAsync&lt;int&gt;("Bump"));</code></pre>
-    </div>
-    <div class="codewrap">
-      <p class="cap">Вывод</p>
-      <pre><code class="language-text">Bump#1 = 1
-Bump#2 = 1</code></pre>
-    </div>
-    <p>То есть состояние между вызовами в хабе не живёт: для счётчиков, кэшей и подписок нужен
-      Singleton-сервис из DI, а «кто на этом соединении» — это <code>Context.ConnectionId</code>,
-      который надо хранить в своей коллекции.</p>
-
-    <table>
-      <thead><tr><th></th><th>gRPC streaming</th><th>WebSockets «руками»</th><th>SignalR</th><th>SSE</th></tr></thead>
-      <tbody>
-        <tr><td>Контракт</td><td><code>.proto</code>, кодогенерация</td><td>Нет: свой формат кадров</td>
-          <td>Методы хаба по имени</td><td><code>text/event-stream</code></td></tr>
-        <tr><td>Браузер</td><td>Через gRPC-Web и прокси</td><td>Нативно</td><td>JS-клиент</td>
-          <td>Нативно (<code>EventSource</code>)</td></tr>
-        <tr><td>Направление</td><td>Любое, включая bidi</td><td>Любое</td><td>Любое</td>
-          <td>Только сервер → клиент</td></tr>
-        <tr><td>Бинарные данные</td><td>Да (Protobuf)</td><td>Да</td><td>JSON, MessagePack опцией</td>
-          <td>Нет, только текст</td></tr>
-        <tr><td>Переподключение</td><td>Писать самому</td><td>Писать самому</td>
-          <td>Встроенное, с backoff</td><td>Встроенное в <code>EventSource</code></td></tr>
-        <tr><td>Что нужно от инфраструктуры</td><td>HTTP/2 end-to-end</td>
-          <td>Прокси, держащий upgrade</td><td>То же + backplane при нескольких инстансах</td>
-          <td>Обычный HTTP</td></tr>
-        <tr><td>Когда брать</td><td>Сервис ↔ сервис: телеметрия, выгрузки</td>
-          <td>Свой протокол, полный контроль</td><td>Живой UI в ASP.NET Core</td>
-          <td>Односторонние уведомления</td></tr>
-      </tbody>
-    </table>
-
-    <div class="box warn">
-      <span class="t">Три вещи, которые ломают стриминг в проде</span>
-      <ul>
-        <li><strong>Стриминг — не очередь.</strong> Ни gRPC, ни SignalR не хранят историю: клиент
-          отключился — кадры потеряны, повторить их неоткуда. Если нужна доставка «обязательно» и
-          перечитывание с места — это брокер (Kafka, глава 1 книги про Kafka; RabbitMQ, глава 1).</li>
-        <li><strong>Прокси и idle-таймаут.</strong> Долгое соединение через балансировщик рвётся по
-          простою. SignalR держит его пингами, для gRPC-стримов нужно либо продлевать keep-alive, либо
-          перейти на периодические unary-вызовы.</li>
-        <li><strong>Соединение с базой на весь стрим.</strong> Если <code>IAsyncEnumerable</code> читает
-          из БД (глава 14), соединение занято, пока клиент читает последний кадр. Для длинных выгрузок
-          лучше keyset-пагинация порциями, а не один запрос на час.</li>
-      </ul>
-    </div>
-
-    <h2>Контракт REST: версии, документ, пагинация</h2>
-    <p>Выбрать REST — половина дела. Вторая половина — <strong>контракт</strong>, который переживёт пару лет:
-      что считается версией API, где лежит его описание, как листать список и как сортировать. Ниже — замеры на
-      minimal API (.NET 8, порт 5085) и PostgreSQL 16 с 200 000 строк.</p>
-
-    <h3>Версионирование: URL, заголовок или media type</h3>
-    <p>Самое дешёвое и самое наглядное — версия в пути. Два маршрута, две формы ответа:</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">// версия 1: в ответе только id и total
-app.MapGet("/api/v1/orders", () =&gt; Results.Ok(new[] { new { id = 1, total = 1500m } }));
-
-// версия 2: тот же ресурс по другому пути, но с новыми полями
-app.MapGet("/api/v2/orders", () =&gt; Results.Ok(new[]
-{
-    // добавлены currency и customerId — это совместимое расширение ответа
-    new { id = 1, total = 1500m, currency = "RUB", customerId = 42 }
-}));</code></pre>
-      <pre><code class="language-bash"># запрос к версии 1
-$ curl -s http://127.0.0.1:5085/api/v1/orders
-[{"id":1,"total":1500}] [200]
-# тот же ресурс в версии 2: старые поля плюс новые
-$ curl -s http://127.0.0.1:5085/api/v2/orders
-[{"id":1,"total":1500,"currency":"RUB","customerId":42}] [200]</code></pre>
-    </div>
-    <p>Версия в заголовке оставляет «красивый» URL, но добавляет состояние вне URL: кэши, логи и браузер должны
-      передавать заголовок. Ручной вариант выглядит так — и без заголовка обязан быть отказ, а не «version 1 по
-      умолчанию»:</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">// один URL, версия приходит заголовком api-version
-app.MapGet("/api/orders", ([FromHeader(Name = "api-version")] string? apiVersion) =&gt; apiVersion switch
-{
-    // заголовка нет — 400, а не «версия 1 по умолчанию»
-    null =&gt; Results.Problem(statusCode: 400, title: "api-version обязателен",
-        // в detail перечисляем, что поддерживается
-        detail: "Поддерживаются 1 и 2"),
-    // версия 1: минимальный набор полей
-    "1" =&gt; Results.Ok(new[] { new { id = 1, total = 1500m } }),
-    // версия 2: те же поля плюс currency и customerId
-    "2" =&gt; Results.Ok(new[] { new { id = 1, total = 1500m, currency = "RUB", customerId = 42 } }),
-    // любое другое значение — 400 с указанием присланного номера
-    _ =&gt; Results.Problem(statusCode: 400, title: $"api-version={apiVersion} не поддерживается")
-});</code></pre>
-      <pre><code class="language-bash"># запрос без заголовка: ошибка клиента
-$ curl -s http://127.0.0.1:5085/api/orders
-{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"api-version обязателен",
- "status":400,"detail":"Поддерживаются 1 и 2"} [400]
-
-# правильная версия в заголовке
-$ curl -s -H 'api-version: 2' http://127.0.0.1:5085/api/orders
-[{"id":1,"total":1500,"currency":"RUB","customerId":42}] [200]
-
-# несуществующая версия — снова 400
-$ curl -s -H 'api-version: 3' http://127.0.0.1:5085/api/orders
-{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"api-version=3 не поддерживается",
- "status":400} [400]</code></pre>
-    </div>
-    <table>
-      <thead><tr><th>Способ</th><th>Плюсы</th><th>Минусы</th></tr></thead>
-      <tbody>
-        <tr><td><code>/api/v1/orders</code></td><td>видно в логах, кэше, curl и документации; легко роутить на
-          прокси</td><td>две версии — два маршрута в коде и в OpenAPI</td></tr>
-        <tr><td><code>api-version: 2</code></td><td>URL стабилен; удобно для «одного ресурса»</td><td>заголовок
-          легко потерять; кэши по URL смешают версии, если не добавить <code>Vary</code></td></tr>
-        <tr><td>Media type (<code>application/vnd.orders.v2+json</code>)</td><td>«идеологически чисто»</td>
-          <td>редко понимают клиенты и прокси; сложнее документация</td></tr>
-      </tbody>
-    </table>
-    <p>Практическое правило: <strong>мажорная версия — в URL</strong>, обратно совместимые изменения (новые
-      необязательные поля, новые эндпоинты) — <em>без</em> новой версии. Если библиотека версий нужна «по-взрослому»
-      (несколько читателей версии, заголовок, media type, deprecation-политика), берут
-      <code>Asp.Versioning.Http</code>/<code>Asp.Versioning.Mvc</code> — но для одного-двух публичных API
-      хватает сегмента в пути.</p>
-    <div class="box warn">
-      <span class="t">Что ломает совместимость</span>
-      <p>Удаление или переименование поля, смена типа (<code>total</code> из числа в строку), изменение смысла
-        (<code>total</code> с НДС вместо без), смена кода ответа (200 → 204), обязательный новый параметр, смена
-        формата даты. Всё это — новая мажорная версия. Добавление необязательного поля и нового эндпоинта —
-        совместимо.</p>
-    </div>
-
-    <h3>OpenAPI и версионирование</h3>
-    <p>Документ API не пишется руками — его генерирует код: в .NET 8 это Swashbuckle/NSwag, в .NET 9 встроенный
-      <code>AddOpenApi</code>. Как он устроен, что в него попадает и как проверять совместимость в CI — глава 31.
-      Здесь важен эффект версионирования: при версии в URL обе версии оказываются в одном документе.</p>
-    <div class="codewrap">
-      <pre><code class="language-bash"># скачиваем сгенерированный документ
-$ curl -s http://127.0.0.1:5085/swagger/v1/swagger.json -o swagger.json
-# размер документа
-$ wc -c swagger.json
-2183 swagger.json
-# сколько путей (paths) описано в документе
-$ python3 -c "import json;d=json.load(open('swagger.json'));print(len(d['paths']))"
-5
-
-# что именно попало в paths: обе версии лежат рядом, как разные ресурсы
-/api/orders            ['get']
-/api/v1/orders/page    ['get']
-/api/v1/orders/keyset  ['get']
-/api/v1/orders         ['get']
-/api/v2/orders         ['get']</code></pre>
-    </div>
-    <p>Видно и слабое место URL-версионирования: в документе обе версии лежат рядом, как разные ресурсы. Для
-      потребителя это плюс (видно всё), для «одного API» — минус (нужен отдельный документ на версию, обычно через
-      группы Swagger/NSwag). Всё остальное про документ — в главе 31: генерация, аннотации, <code>deprecated</code>,
-      проверка совместимости в CI и клиенты по контракту.</p>
-    <p>Ошибки лучше отдавать в одном формате — <code>ProblemDetails</code> (RFC 9457). Его же генерирует
-      <code>Results.Problem</code>, и он одинаково выглядит для 400, 403 и 409:</p>
-    <div class="codewrap">
-      <pre><code class="language-json">{
-  "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
-  "title": "api-version обязателен",
-  "status": 400,
-  "detail": "Поддерживаются 1 и 2"
-}</code></pre>
-    </div>
-
-    <h3>Пагинация: OFFSET против курсора</h3>
-    <p>Два способа листать список. «Страницы» — привычно для UI; «курсор» (keyset) — единственный, который
-      остаётся быстрым на глубине. Сначала — что генерирует EF Core; это видно без запуска БД, через
-      <code>ToQueryString()</code>:</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">// страница по номеру: Skip(150000) превращается в OFFSET 150000
-db.Orders.OrderBy(o =&gt; o.Id).Skip(150000).Take(20).ToQueryString();
-// то же по курсору: WHERE Id &gt; 150000 вместо пропуска строк
-db.Orders.Where(o =&gt; o.Id &gt; 150000).OrderBy(o =&gt; o.Id).Take(20).ToQueryString();</code></pre>
-      <pre><code class="language-sql">-- OFFSET
--- те же колонки, что и в keyset-варианте
-SELECT o."Id", o."CreatedAt", o."CustomerId", o."Sku", o."Total"
--- единственная таблица запроса
-FROM "Orders" AS o
--- порядок задан через OrderBy
-ORDER BY o."Id"
--- LIMIT и OFFSET приходят параметрами: 20 и 150000
-LIMIT @__p_1 OFFSET @__p_0
-
--- KEYSET
--- та же выборка колонок
-SELECT o."Id", o."CreatedAt", o."CustomerId", o."Sku", o."Total"
--- та же таблица
-FROM "Orders" AS o
--- вместо пропуска — условие «начиная с последнего увиденного id»
-WHERE o."Id" &gt; 150000
--- тот же порядок
-ORDER BY o."Id"
--- только LIMIT, параметром: 20
-LIMIT @__p_0</code></pre>
-    </div>
-    <p>Теперь цена на 200 000 строк (<code>EXPLAIN (ANALYZE, BUFFERS)</code>, таблица <code>orders</code>,
-      первичный ключ по <code>id</code>):</p>
-    <div class="codewrap">
-      <pre><code class="language-text">OFFSET 1000     Execution Time:  0.293 ms
-OFFSET 150000   Execution Time: 27.252 ms   rows=150020  Buffers: shared hit=1516
-OFFSET 199980   Execution Time: 38.004 ms
-KEYSET (id &gt; 150000)  Execution Time: 0.118 ms   Buffers: shared hit=8</code></pre>
-    </div>
-    <p>OFFSET не «прыгает» в нужное место: PostgreSQL честно читает и выбрасывает все предыдущие строки
-      (<code>rows=150020</code> при <code>LIMIT 20</code>) — отсюда 1516 буферов против 8 и разница в ~230 раз.
-      Чем глубже страница, тем хуже, и индексом это не лечится.</p>
-    <p>Второй, менее очевидный дефект OFFSET — <strong>дубликаты и пропуски на стыке страниц</strong>: клиент,
-      прочитавший страницы 1–2 и остановившийся, теряет строку, а одну видит дважды. Проверено на том же стенде:
-      читаем первые две страницы по 3 строки, между ними добавляем одну запись.</p>
-    <div class="codewrap">
-      <pre><code class="language-text">-- до вставки
-страница 1 (LIMIT 3):            200000, 199999, 199998
-страница 2 (LIMIT 3 OFFSET 3):   199997, 199996, 199995
-
-INSERT INTO orders ...            -- новая строка id=200001
-
-страница 1:                      200001, 200000, 199999
-страница 2:                      199998, 199997, 199996
-                                 ^ 199999 уже была на странице 1 (дубликат),
-                                   а 199995 сдвинулась на страницу 3</code></pre>
-    </div>
-    <div class="codewrap">
-      <pre><code class="language-csharp">// keyset: клиент запоминает последний id, а не номер страницы
-// after — курсор из предыдущего ответа, limit — размер страницы
-app.MapGet("/api/v1/orders/keyset", (int? after, int limit = 3) =&gt; Results.Ok(new
-{
-    // курсор, с которого читалась эта страница
-    after,
-    // сколько запросили
-    limit,
-    // пример ссылки на следующую страницу: клиент не вычисляет смещения сам
-    next = $"/api/v1/orders/keyset?after={after}&amp;limit={limit}"
-}));</code></pre>
-    </div>
-    <p>Курсор должен быть <strong>уникальным и упорядоченным</strong>: <code>id</code>, пара
-      <code>(created_at, id)</code> для сортировки по времени, составной ключ для партиционированных таблиц. Ответ
-      отдаёт <code>next_cursor</code> (или <code>Link: rel="next"</code>); «перейти на страницу 42» при курсорной
-      пагинации не поддерживается — это осознанный размен.</p>
-    <table>
-      <thead><tr><th></th><th>Страницы (offset/limit)</th><th>Курсор (keyset)</th></tr></thead>
-      <tbody>
-        <tr><td>Глубина</td><td>деградирует линейно</td><td>константа</td></tr>
-        <tr><td>Стабильность</td><td>дубликаты и пропуски при вставках</td><td>стабильно при уникальном
-          ключе</td></tr>
-        <tr><td>UI «страница №»</td><td>есть</td><td>нет (только «дальше»)</td></tr>
-        <tr><td>Общее число страниц</td><td>нужен отдельный <code>count(*)</code></td><td>не требуется</td></tr>
-        <tr><td>Когда выбирать</td><td>админки, небольшие и редко меняющиеся списки</td><td>ленты, журналы,
-          выгрузки, публичные API</td></tr>
-      </tbody>
-    </table>
-    <p>Компромисс, который часто устраивает всех: <strong>первые N страниц — offset, дальше — курсор</strong>, либо
-      жёсткий лимит глубины (<code>max page = 100</code>) плюс требование сузить фильтр.</p>
-
-    <h3>Фильтрация и сортировка: белый список, а не «что прислали»</h3>
-    <p>Имена полей для сортировки нельзя подставлять в SQL из строки запроса. Рабочий приём — словарь
-      разрешённых выражений: неизвестное поле даёт 400, а не 500 и не инъекцию.</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">// белый список сортировок: имя из запроса → выражение для EF
-static readonly Dictionary&lt;string, Expression&lt;Func&lt;Order, object&gt;&gt;&gt; Sortable = new()
-{
-    // сортировка по первичному ключу
-    ["id"] = o =&gt; o.Id,
-    // по сумме заказа
-    ["total"] = o =&gt; o.Total,
-    // по дате создания
-    ["createdAt"] = o =&gt; o.CreatedAt
-};
-
-// неизвестное имя — 400, а не подстановка строки в SQL
-if (!Sortable.TryGetValue(sort ?? "id", out var key))
-    // в title возвращаем присланное значение: клиент видит, что не поддержано
-    return Results.Problem(statusCode: 400, title: $"Сортировка по '{sort}' не поддерживается");
-
-// OrderBy по выражению из словаря: EF соберёт ORDER BY нужного столбца
-var query = db.Orders.OrderBy(key);
-// размер страницы ограничен сверху: максимум 100 строк
-var page = await query.Skip((page - 1) * size).Take(Math.Clamp(size, 1, 100)).ToListAsync();</code></pre>
-    </div>
-    <p>Сортировка стоит денег, если не попадает в индекс. Замер на тех же 200 000 строках:</p>
-    <div class="codewrap">
-      <pre><code class="language-text">-- индекса по created_at нет
-Sort  (actual time=26.462..26.464 rows=20)
-      Sort Method: top-N heapsort  Memory: 26kB
-Execution Time: 35.708 ms
-
--- CREATE INDEX ix_orders_created_at ON orders(created_at DESC); ANALYZE;
-Index Scan using ix_orders_created_at on orders  (actual time=0.062..0.065 rows=20)
-Execution Time: 0.117 ms</code></pre>
-    </div>
-    <p>35.7 мс против 0.117 мс — на пустой таблице разница не видна, на проде это разница между «быстро» и
-      «таймаут под нагрузкой». Поэтому сортировки в API выбирают из набора, под который есть индексы, а
-      произвольные комбинации фильтров закрывают отдельными индексами — или принимают, что такие запросы медленные,
-      и ограничивают их правами.</p>
-    <div class="box warn">
-      <span class="t">Ограничивайте всё, что приходит из запроса</span>
-      <ul>
-        <li><code>limit</code>/<code>size</code> — <code>Clamp(1, 100)</code>; иначе <code>?size=1000000</code>
-          роняет сервис.</li>
-        <li>Глубина offset — максимум страниц или обязательный фильтр.</li>
-        <li>Число фильтров и длина <code>IN</code>-списка — тоже лимит: <code>IN (10 000 значений)</code> дороже,
-          чем кажется.</li>
-        <li>Строки поиска — в <code>ILIKE '%...%'</code> индексы btree не работают; нужен trigram/GIN или
-          полнотекстовый поиск (SQL-раздел).</li>
-      </ul>
-    </div>
-
-    <h3>GraphQL и SOAP — коротко</h3>
-    <table>
-      <thead><tr><th>Стиль</th><th>Когда уместен</th><th>Цена</th></tr></thead>
-      <tbody>
-        <tr><td>REST + OpenAPI</td><td>стандартная интеграция, публичный API, кэширование по URL</td>
-          <td>несколько запросов на сложный экран</td></tr>
-        <tr><td>GraphQL (Hot Chocolate в .NET)</td><td>много разных клиентов с разными наборами полей; агрегация
-          нескольких источников</td><td>сложность кэша и авторизации по полям, риск «N+1» на резолверах, нужен
-          лимит глубины и сложности запроса</td></tr>
-        <tr><td>gRPC</td><td>внутренние синхронные вызовы, стриминг, контракт в <code>.proto</code></td>
-          <td>не для браузера напрямую, бинарный формат</td></tr>
-        <tr><td>SOAP/WCF</td><td>legacy-интеграции (банки, госуслуги), где контракт уже согласован</td>
-          <td>тяжёлые конверты XML, сложные инструменты; для нового API не выбирают</td></tr>
-      </tbody>
-    </table>
-    <p>GraphQL не отменяет REST целиком: часто публичный REST остаётся, а GraphQL-слой агрегирует его для
-      мобильного клиента. SOAP жив там, где его навязывает внешняя система: с ним работают через
-      <code>dotnet-svcutil</code> (клиент по WSDL) или <code>CoreWCF</code>, если нужно поднять сервер.</p>
-
-    <div class="box gold">
-      <span class="t">★ Контракт REST: чек-лист</span>
-      <ol>
-        <li>Версия — мажорная и явная; несовместимое изменение = новая версия, совместимое — без неё.</li>
-        <li>OpenAPI генерируется из кода и лежит в CI; клиенты генерируются из него же.</li>
-        <li>Все ошибки — <code>ProblemDetails</code> с <code>status</code>, <code>title</code>,
-          <code>detail</code>.</li>
-        <li>Списки — с лимитом; на глубине — курсор, а не OFFSET.</li>
-        <li>Сортировка и фильтры — по белому списку полей с индексами под них.</li>
-        <li>Ответы с пагинацией содержат ссылку/курсор на следующую страницу, а не «догадайся сам».</li>
-      </ol>
-    </div>
-
     <h2>Сравнение</h2>
-
     <table>
       <thead><tr><th></th><th>REST</th><th>gRPC</th><th>Брокер сообщений</th></tr></thead>
       <tbody>
@@ -753,7 +210,7 @@ Execution Time: 0.117 ms</code></pre>
       <li><strong>Ответ нужен прямо сейчас?</strong> Да → REST или gRPC. Нет (или «потом») →
         <strong>брокер</strong>.</li>
       <li><strong>Как много и часто?</strong> Внутренний обмен с миллионами вызовов → <strong>gRPC</strong>.</li>
-      <li><strong>Нужен стриминг?</strong> → <strong>gRPC</strong>.</li>
+      <li><strong>Нужен стриминг?</strong> → <strong>gRPC</strong> (подробно — глава 31).</li>
       <li><strong>Нужно пережить пики и не потерять работу?</strong> → <strong>брокер</strong>.</li>
     </ol>
 
@@ -773,6 +230,25 @@ Execution Time: 0.117 ms</code></pre>
         <strong>брокер — для того, что можно сделать позже</strong>.</p>
     </div>
 
+    <h2>GraphQL и SOAP — коротко</h2>
+    <table>
+      <thead><tr><th>Стиль</th><th>Когда уместен</th><th>Цена</th></tr></thead>
+      <tbody>
+        <tr><td>REST + OpenAPI</td><td>стандартная интеграция, публичный API, кэширование по URL</td>
+          <td>несколько запросов на сложный экран</td></tr>
+        <tr><td>GraphQL (Hot Chocolate в .NET)</td><td>много разных клиентов с разными наборами полей; агрегация
+          нескольких источников</td><td>сложность кэша и авторизации по полям, риск «N+1» на резолверах, нужен
+          лимит глубины и сложности запроса</td></tr>
+        <tr><td>gRPC</td><td>внутренние синхронные вызовы, стриминг, контракт в <code>.proto</code></td>
+          <td>не для браузера напрямую, бинарный формат</td></tr>
+        <tr><td>SOAP/WCF</td><td>legacy-интеграции (банки, госуслуги), где контракт уже согласован</td>
+          <td>тяжёлые конверты XML, сложные инструменты; для нового API не выбирают</td></tr>
+      </tbody>
+    </table>
+    <p>GraphQL не отменяет REST целиком: часто публичный REST остаётся, а GraphQL-слой агрегирует его для
+      мобильного клиента. SOAP жив там, где его навязывает внешняя система: с ним работают через
+      <code>dotnet-svcutil</code> (клиент по WSDL) или <code>CoreWCF</code>, если нужно поднять сервер.</p>
+
     <div class="box note">
       <span class="t">Что сказать на интервью</span>
       <p>«Я выбираю по трём вопросам: кто клиент, нужен ли ответ сейчас и какова интенсивность обмена.
@@ -783,9 +259,9 @@ Execution Time: 0.117 ms</code></pre>
         брокер для событий».</p>
     </div>
 
-    <div class="pager">
+        <div class="pager">
       <a href="ch29-scaling.html">← <span class="sp">Глава 29. Масштабирование и отказоустойчивость</span></a>
-      <a href="ch31-openapi-contract.html"><span class="sp">Глава 31. OpenAPI: контракт как артефакт сборки</span> →</a>
+      <a href="ch31-streaming-realtime.html"><span class="sp">Глава 31. Потоковая передача в реальном времени: gRPC, WebSockets, SignalR и SSE</span> →</a>
     </div>
   </div>
 </div>

@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 32 · Контракты REST: версии, ошибки, пагинация и фильтры</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="net.html">← Оглавление</a>
+  <span class="booktitle">Backend на .NET</span>
+  <a href="ch33-openapi-contract.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">.NET · Часть VIII · Интеграция и API</div>
+    <h1>Глава 32. Контракты REST: версии, ошибки, пагинация и фильтры</h1>
+    <p class="sublead">Выбрать REST — половина дела. Вторая половина — <strong>контракт</strong>, который
+      переживёт пару лет: что считается версией API, в каком виде приходят ошибки, как листать список и как
+      сортировать. Всё в главе — с замерами на minimal API (.NET 8, порт 5085) и PostgreSQL 16 с 200 000
+      строк.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Версионирование: URL, заголовок или media type</h2>
+    <p>Самое дешёвое и самое наглядное — версия в пути. Два маршрута, две формы ответа:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// версия 1: в ответе только id и total
+app.MapGet("/api/v1/orders", () =&gt; Results.Ok(new[] { new { id = 1, total = 1500m } }));
+
+// версия 2: тот же ресурс по другому пути, но с новыми полями
+app.MapGet("/api/v2/orders", () =&gt; Results.Ok(new[]
+{
+    // добавлены currency и customerId — это совместимое расширение ответа
+    new { id = 1, total = 1500m, currency = "RUB", customerId = 42 }
+}));</code></pre>
+      <pre><code class="language-bash"># запрос к версии 1
+$ curl -s http://127.0.0.1:5085/api/v1/orders
+[{"id":1,"total":1500}] [200]
+# тот же ресурс в версии 2: старые поля плюс новые
+$ curl -s http://127.0.0.1:5085/api/v2/orders
+[{"id":1,"total":1500,"currency":"RUB","customerId":42}] [200]</code></pre>
+    </div>
+    <p>Версия в заголовке оставляет «красивый» URL, но добавляет состояние вне URL: кэши, логи и браузер должны
+      передавать заголовок. Ручной вариант выглядит так — и без заголовка обязан быть отказ, а не «version 1 по
+      умолчанию»:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// один URL, версия приходит заголовком api-version
+app.MapGet("/api/orders", ([FromHeader(Name = "api-version")] string? apiVersion) =&gt; apiVersion switch
+{
+    // заголовка нет — 400, а не «версия 1 по умолчанию»
+    null =&gt; Results.Problem(statusCode: 400, title: "api-version обязателен",
+        // в detail перечисляем, что поддерживается
+        detail: "Поддерживаются 1 и 2"),
+    // версия 1: минимальный набор полей
+    "1" =&gt; Results.Ok(new[] { new { id = 1, total = 1500m } }),
+    // версия 2: те же поля плюс currency и customerId
+    "2" =&gt; Results.Ok(new[] { new { id = 1, total = 1500m, currency = "RUB", customerId = 42 } }),
+    // любое другое значение — 400 с указанием присланного номера
+    _ =&gt; Results.Problem(statusCode: 400, title: $"api-version={apiVersion} не поддерживается")
+});</code></pre>
+      <pre><code class="language-bash"># запрос без заголовка: ошибка клиента
+$ curl -s http://127.0.0.1:5085/api/orders
+{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"api-version обязателен",
+ "status":400,"detail":"Поддерживаются 1 и 2"} [400]
+
+# правильная версия в заголовке
+$ curl -s -H 'api-version: 2' http://127.0.0.1:5085/api/orders
+[{"id":1,"total":1500,"currency":"RUB","customerId":42}] [200]
+
+# несуществующая версия — снова 400
+$ curl -s -H 'api-version: 3' http://127.0.0.1:5085/api/orders
+{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"api-version=3 не поддерживается",
+ "status":400} [400]</code></pre>
+    </div>
+    <table>
+      <thead><tr><th>Способ</th><th>Плюсы</th><th>Минусы</th></tr></thead>
+      <tbody>
+        <tr><td><code>/api/v1/orders</code></td><td>видно в логах, кэше, curl и документации; легко роутить на
+          прокси</td><td>две версии — два маршрута в коде и в OpenAPI</td></tr>
+        <tr><td><code>api-version: 2</code></td><td>URL стабилен; удобно для «одного ресурса»</td><td>заголовок
+          легко потерять; кэши по URL смешают версии, если не добавить <code>Vary</code></td></tr>
+        <tr><td>Media type (<code>application/vnd.orders.v2+json</code>)</td><td>«идеологически чисто»</td>
+          <td>редко понимают клиенты и прокси; сложнее документация</td></tr>
+      </tbody>
+    </table>
+    <p>Практическое правило: <strong>мажорная версия — в URL</strong>, обратно совместимые изменения (новые
+      необязательные поля, новые эндпоинты) — <em>без</em> новой версии. Если библиотека версий нужна «по-взрослому»
+      (несколько читателей версии, заголовок, media type, deprecation-политика), берут
+      <code>Asp.Versioning.Http</code>/<code>Asp.Versioning.Mvc</code> — но для одного-двух публичных API
+      хватает сегмента в пути.</p>
+    <div class="box warn">
+      <span class="t">Что ломает совместимость</span>
+      <p>Удаление или переименование поля, смена типа (<code>total</code> из числа в строку), изменение смысла
+        (<code>total</code> с НДС вместо без), смена кода ответа (200 → 204), обязательный новый параметр, смена
+        формата даты. Всё это — новая мажорная версия. Добавление необязательного поля и нового эндпоинта —
+        совместимо.</p>
+    </div>
+
+    <h2>Ошибки в одном формате: ProblemDetails</h2>
+    <p>Ошибки лучше отдавать в одном формате — <code>ProblemDetails</code> (RFC 9457). Его же генерирует
+      <code>Results.Problem</code>, и он одинаково выглядит для 400, 403 и 409:</p>
+    <div class="codewrap">
+      <pre><code class="language-json">{
+  "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
+  "title": "api-version обязателен",
+  "status": 400,
+  "detail": "Поддерживаются 1 и 2"
+}</code></pre>
+    </div>
+    <p>Почему это важнее, чем кажется: клиент не должен разбирать пять форматов ошибок от пяти эндпоинтов.
+      <code>type</code> — машиночитаемый признак (по нему ветвится обработка), <code>title</code> —
+      короткое человеческое описание, <code>status</code> — дубль кода ответа, <code>detail</code> —
+      подробности для лога и разработчика. Что попадает в документ API и как его проверять в CI — глава 33.</p>
+
+    <h2>Пагинация: OFFSET против курсора</h2>
+    <p>Два способа листать список. «Страницы» — привычно для UI; «курсор» (keyset) — единственный, который
+      остаётся быстрым на глубине. Сначала — что генерирует EF Core; это видно без запуска БД, через
+      <code>ToQueryString()</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// страница по номеру: Skip(150000) превращается в OFFSET 150000
+db.Orders.OrderBy(o =&gt; o.Id).Skip(150000).Take(20).ToQueryString();
+// то же по курсору: WHERE Id &gt; 150000 вместо пропуска строк
+db.Orders.Where(o =&gt; o.Id &gt; 150000).OrderBy(o =&gt; o.Id).Take(20).ToQueryString();</code></pre>
+      <pre><code class="language-sql">-- OFFSET
+-- те же колонки, что и в keyset-варианте
+SELECT o."Id", o."CreatedAt", o."CustomerId", o."Sku", o."Total"
+-- единственная таблица запроса
+FROM "Orders" AS o
+-- порядок задан через OrderBy
+ORDER BY o."Id"
+-- LIMIT и OFFSET приходят параметрами: 20 и 150000
+LIMIT @__p_1 OFFSET @__p_0
+
+-- KEYSET
+-- та же выборка колонок
+SELECT o."Id", o."CreatedAt", o."CustomerId", o."Sku", o."Total"
+-- та же таблица
+FROM "Orders" AS o
+-- вместо пропуска — условие «начиная с последнего увиденного id»
+WHERE o."Id" &gt; 150000
+-- тот же порядок
+ORDER BY o."Id"
+-- только LIMIT, параметром: 20
+LIMIT @__p_0</code></pre>
+    </div>
+    <p>Теперь цена на 200 000 строк (<code>EXPLAIN (ANALYZE, BUFFERS)</code>, таблица <code>orders</code>,
+      первичный ключ по <code>id</code>):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">OFFSET 1000     Execution Time:  0.293 ms
+OFFSET 150000   Execution Time: 27.252 ms   rows=150020  Buffers: shared hit=1516
+OFFSET 199980   Execution Time: 38.004 ms
+KEYSET (id &gt; 150000)  Execution Time: 0.118 ms   Buffers: shared hit=8</code></pre>
+    </div>
+    <p>OFFSET не «прыгает» в нужное место: PostgreSQL честно читает и выбрасывает все предыдущие строки
+      (<code>rows=150020</code> при <code>LIMIT 20</code>) — отсюда 1516 буферов против 8 и разница в ~230 раз.
+      Чем глубже страница, тем хуже, и индексом это не лечится.</p>
+    <p>Второй, менее очевидный дефект OFFSET — <strong>дубликаты и пропуски на стыке страниц</strong>: клиент,
+      прочитавший страницы 1–2 и остановившийся, теряет строку, а одну видит дважды. Проверено на том же стенде:
+      читаем первые две страницы по 3 строки, между ними добавляем одну запись.</p>
+    <div class="codewrap">
+      <pre><code class="language-text">-- до вставки
+страница 1 (LIMIT 3):            200000, 199999, 199998
+страница 2 (LIMIT 3 OFFSET 3):   199997, 199996, 199995
+
+INSERT INTO orders ...            -- новая строка id=200001
+
+страница 1:                      200001, 200000, 199999
+страница 2:                      199998, 199997, 199996
+                                 ^ 199999 уже была на странице 1 (дубликат),
+                                   а 199995 сдвинулась на страницу 3</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// keyset: клиент запоминает последний id, а не номер страницы
+// after — курсор из предыдущего ответа, limit — размер страницы
+app.MapGet("/api/v1/orders/keyset", (int? after, int limit = 3) =&gt; Results.Ok(new
+{
+    // курсор, с которого читалась эта страница
+    after,
+    // сколько запросили
+    limit,
+    // пример ссылки на следующую страницу: клиент не вычисляет смещения сам
+    next = $"/api/v1/orders/keyset?after={after}&amp;limit={limit}"
+}));</code></pre>
+    </div>
+    <p>Курсор должен быть <strong>уникальным и упорядоченным</strong>: <code>id</code>, пара
+      <code>(created_at, id)</code> для сортировки по времени, составной ключ для партиционированных таблиц. Ответ
+      отдаёт <code>next_cursor</code> (или <code>Link: rel="next"</code>); «перейти на страницу 42» при курсорной
+      пагинации не поддерживается — это осознанный размен.</p>
+    <table>
+      <thead><tr><th></th><th>Страницы (offset/limit)</th><th>Курсор (keyset)</th></tr></thead>
+      <tbody>
+        <tr><td>Глубина</td><td>деградирует линейно</td><td>константа</td></tr>
+        <tr><td>Стабильность</td><td>дубликаты и пропуски при вставках</td><td>стабильно при уникальном
+          ключе</td></tr>
+        <tr><td>UI «страница №»</td><td>есть</td><td>нет (только «дальше»)</td></tr>
+        <tr><td>Общее число страниц</td><td>нужен отдельный <code>count(*)</code></td><td>не требуется</td></tr>
+        <tr><td>Когда выбирать</td><td>админки, небольшие и редко меняющиеся списки</td><td>ленты, журналы,
+          выгрузки, публичные API</td></tr>
+      </tbody>
+    </table>
+    <p>Компромисс, который часто устраивает всех: <strong>первые N страниц — offset, дальше — курсор</strong>, либо
+      жёсткий лимит глубины (<code>max page = 100</code>) плюс требование сузить фильтр.</p>
+
+    <h2>Фильтрация и сортировка: белый список, а не «что прислали»</h2>
+    <p>Имена полей для сортировки нельзя подставлять в SQL из строки запроса. Рабочий приём — словарь
+      разрешённых выражений: неизвестное поле даёт 400, а не 500 и не инъекцию.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// белый список сортировок: имя из запроса → выражение для EF
+static readonly Dictionary&lt;string, Expression&lt;Func&lt;Order, object&gt;&gt;&gt; Sortable = new()
+{
+    // сортировка по первичному ключу
+    ["id"] = o =&gt; o.Id,
+    // по сумме заказа
+    ["total"] = o =&gt; o.Total,
+    // по дате создания
+    ["createdAt"] = o =&gt; o.CreatedAt
+};
+
+// неизвестное имя — 400, а не подстановка строки в SQL
+if (!Sortable.TryGetValue(sort ?? "id", out var key))
+    // в title возвращаем присланное значение: клиент видит, что не поддержано
+    return Results.Problem(statusCode: 400, title: $"Сортировка по '{sort}' не поддерживается");
+
+// OrderBy по выражению из словаря: EF соберёт ORDER BY нужного столбца
+var query = db.Orders.OrderBy(key);
+// размер страницы ограничен сверху: максимум 100 строк
+var page = await query.Skip((page - 1) * size).Take(Math.Clamp(size, 1, 100)).ToListAsync();</code></pre>
+    </div>
+    <p>Сортировка стоит денег, если не попадает в индекс. Замер на тех же 200 000 строках:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">-- индекса по created_at нет
+Sort  (actual time=26.462..26.464 rows=20)
+      Sort Method: top-N heapsort  Memory: 26kB
+Execution Time: 35.708 ms
+
+-- CREATE INDEX ix_orders_created_at ON orders(created_at DESC); ANALYZE;
+Index Scan using ix_orders_created_at on orders  (actual time=0.062..0.065 rows=20)
+Execution Time: 0.117 ms</code></pre>
+    </div>
+    <p>35.7 мс против 0.117 мс — на пустой таблице разница не видна, на проде это разница между «быстро» и
+      «таймаут под нагрузкой». Поэтому сортировки в API выбирают из набора, под который есть индексы, а
+      произвольные комбинации фильтров закрывают отдельными индексами — или принимают, что такие запросы медленные,
+      и ограничивают их правами.</p>
+    <div class="box warn">
+      <span class="t">Ограничивайте всё, что приходит из запроса</span>
+      <ul>
+        <li><code>limit</code>/<code>size</code> — <code>Clamp(1, 100)</code>; иначе <code>?size=1000000</code>
+          роняет сервис.</li>
+        <li>Глубина offset — максимум страниц или обязательный фильтр.</li>
+        <li>Число фильтров и длина <code>IN</code>-списка — тоже лимит: <code>IN (10 000 значений)</code> дороже,
+          чем кажется.</li>
+        <li>Строки поиска — в <code>ILIKE '%...%'</code> индексы btree не работают; нужен trigram/GIN или
+          полнотекстовый поиск (SQL-раздел).</li>
+      </ul>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Контракт REST: чек-лист</span>
+      <ol>
+        <li>Версия — мажорная и явная; несовместимое изменение = новая версия, совместимое — без неё.</li>
+        <li>OpenAPI генерируется из кода и лежит в CI; клиенты генерируются из него же (глава 33).</li>
+        <li>Все ошибки — <code>ProblemDetails</code> с <code>status</code>, <code>title</code>,
+          <code>detail</code>.</li>
+        <li>Списки — с лимитом; на глубине — курсор, а не OFFSET.</li>
+        <li>Сортировка и фильтры — по белому списку полей с индексами под них.</li>
+        <li>Ответы с пагинацией содержат ссылку/курсор на следующую страницу, а не «догадайся сам».</li>
+      </ol>
+    </div>
+
+    <h2>Что спросят</h2>
+    <ol>
+      <li><strong>«Где должна жить версия API?»</strong> — мажорная в пути: её видно в логах, кэше и curl;
+        заголовок и media type оставляют «красивый» URL, но ломают кэши и требуют <code>Vary</code>.</li>
+      <li><strong>«Почему OFFSET медленный на глубокой странице?»</strong> — PostgreSQL читает и выбрасывает
+        все предыдущие строки: <code>rows=150020</code> при <code>LIMIT 20</code>, 1516 буферов против 8 у
+        keyset. Индексом это не лечится.</li>
+      <li><strong>«Чем плоха пагинация по номеру страницы?»</strong> — на стыке страниц появляются дубликаты
+        и пропуски, как только кто-то вставил строку (проверено: 199999 пришла дважды).</li>
+      <li><strong>«Можно ли отдавать sort=любое_поле?»</strong> — только по белому списку: иначе это
+        подстановка строки в SQL и, как следствие, 500 или инъекция.</li>
+    </ol>
+
+    <div class="box note">
+      <span class="t">Честно о проверяемости</span>
+      <p>Числа в главе — реальные замеры: ответы <code>curl</code> с minimal API на порту 5085,
+        <code>ToQueryString()</code> для EF Core, <code>EXPLAIN (ANALYZE, BUFFERS)</code> на PostgreSQL 16
+        с 200 000 строк. Отдельного проекта-прогона в <code>scripts/probe</code> у главы нет: код запускался
+        вручную, в книгу перенесён дословный вывод.</p>
+    </div>
+
+        <div class="pager">
+      <a href="ch31-streaming-realtime.html">← <span class="sp">Глава 31. Потоковая передача в реальном времени: gRPC, WebSockets, SignalR и SSE</span></a>
+      <a href="ch33-openapi-contract.html"><span class="sp">Глава 33. OpenAPI: контракт как артефакт сборки</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
