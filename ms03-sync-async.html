@@ -88,53 +88,53 @@
     </table>
     <p>Формальный факт про транспорт, на котором всё это едет (RFC 9113, раздел 1):</p>
     <div class="box tip">
-      <span class="t">HTTP/1.1 и HTTP/2 (цитата RFC 9113)</span>
-      <p>«HTTP/1.0 allowed only one request to be outstanding at a time on a given TCP connection. HTTP/1.1
-        added request pipelining, but this only partially addressed request concurrency and still suffers from
-        application-layer head-of-line blocking. Therefore, HTTP/1.0 and HTTP/1.1 clients use multiple
-        connections to a server to make concurrent requests.»</p>
-      <p>И про HTTP/2: «it allows interleaving of messages on the same connection».</p>
+      <span class="t">HTTP/1.1 и HTTP/2 (RFC 9113, §1, перевод)</span>
+      <p>«HTTP/1.0 допускал не более одного незавершённого запроса на одном TCP-соединении. HTTP/1.1
+        добавил конвейеризацию запросов (pipelining), но это лишь частично решило задачу одновременных
+        запросов, и протокол по-прежнему страдает от head-of-line blocking на прикладном уровне. Поэтому
+        клиенты HTTP/1.0 и HTTP/1.1, чтобы выполнять запросы одновременно, открывают несколько соединений с
+        сервером.»</p>
+      <p>И про HTTP/2: «позволяет чередовать сообщения в рамках одного соединения».</p>
     </div>
     <p>Практический смысл: сто частых вызовов по HTTP/1.1 — это несколько соединений и очередь внутри них, а по
       HTTP/2 — сто потоков в одном соединении. Что gRPC действительно едет по HTTP/2, сказано у него в FAQ
-      дословно: «gRPC largely follows HTTP semantics over HTTP/2 but we explicitly allow for full-duplex
-      streaming». Поэтому для внутреннего обмена «много и часто» gRPC обычно выигрывает, а для «редко и
-      снаружи» REST проще.</p>
+      так (перевод): «gRPC в основном следует семантике HTTP поверх HTTP/2, но мы явно допускаем
+      полнодуплексный стриминг». Поэтому для внутреннего обмена «много и часто» gRPC обычно выигрывает, а для
+      «редко и снаружи» REST проще.</p>
     <p>Что даёт gRPC, словами его собственной документации (grpc.io, Introduction):</p>
     <div class="box tip">
-      <span class="t">gRPC и Protobuf (цитата grpc.io)</span>
-      <p>«gRPC can use protocol buffers as both its Interface Definition Language (IDL) and as its underlying
-        message interchange format».</p>
-      <p>«gRPC uses protoc with a special gRPC plugin to generate code from your proto file: you get generated
-        gRPC client and server code, as well as the regular protocol buffer code for populating, serializing,
-        and retrieving your message types».</p>
+      <span class="t">gRPC и Protobuf (grpc.io, Introduction, перевод)</span>
+      <p>«gRPC может использовать Protocol Buffers и как Interface Definition Language (IDL), и как формат
+        обмена сообщениями, лежащий в основе».</p>
+      <p>«gRPC использует protoc со специальным gRPC-плагином, чтобы сгенерировать код из вашего proto-файла:
+        вы получаете сгенерированный клиентский и серверный код gRPC, а также обычный код Protocol Buffers для
+        заполнения, сериализации и чтения ваших типов сообщений».</p>
     </div>
     <p>То есть контракт и клиент — не «документация, которую надо не забыть обновить», а артефакт сборки.
       Обратная сторона: строгая схема и бинарный формат — <code>curl</code> не поможет, нужен
       <code>grpcurl</code>.</p>
     <div class="box note">
-      <span class="t">Четыре вида методов (цитата grpc.io, Core concepts)</span>
-      <p>«gRPC lets you define four kinds of service method»: unary — «the client sends a single request to the
-        server and gets a single response back, just like a normal function call»; server streaming, client
-        streaming и bidirectional streaming. Практический вывод: там, где нужен поток, gRPC даёт его как часть
-        контракта, а в REST придётся выбирать между SSE, WebSocket и поллингом (глава 31 .NET).</p>
+      <span class="t">Четыре вида методов (grpc.io, Core concepts, перевод)</span>
+      <p>«gRPC позволяет описать четыре вида методов сервиса»: unary — «клиент отправляет на сервер один запрос
+        и получает один ответ — как при обычном вызове функции»; а также server streaming, client streaming и
+        bidirectional streaming. Практический вывод: там, где нужен поток, gRPC даёт его как
+        часть контракта, а в REST придётся выбирать между SSE, WebSocket и поллингом (глава 31 .NET).</p>
     </div>
 
     <div class="box warn">
       <span class="t">Вызов по сети — не вызов метода: три отличия</span>
-      <p>Документация gRPC (grpc.io, Introduction) сама предлагает думать об этом как о локальном объекте: «a
-        client application can directly call a method on a server application on a different machine as if it
-        were a local object». Это удобная метафора и опасное заблуждение. Отличий три:</p>
+      <p>Документация gRPC (grpc.io, Introduction) сама предлагает думать об этом как о локальном объекте:
+        «клиентское приложение может напрямую вызвать метод серверного приложения на другой машине так, как
+        если бы это был локальный объект». Это удобная метафора и опасное заблуждение. Отличий три:</p>
       <ol>
         <li><strong>Задержка.</strong> Локальный вызов не платит за передачу по сети, а сетевой платит — в
           прогоне ниже каждое звено добавляло 40 мс, и три звена дали 126 мс.</li>
         <li><strong>Отказ.</strong> Локальный метод не «недоступен»; сетевой — да, и частично.</li>
         <li><strong>Неизвестность.</strong> Ответ мог не дойти, хотя работа выполнена. Про это у gRPC сказано
-          прямо: «both the client and server make independent and local determinations of the success of the
-          call, and their conclusions may not match» — сервер считает, что всё отправил, а клиент, что истёк
-          дедлайн.</li>
+          прямо: «и клиент, и сервер независимо и локально определяют, успешен ли вызов, и их выводы могут не
+          совпасть» — сервер считает, что всё отправил, а клиент, что истёк дедлайн.</li>
       </ol>
-      <p>Отсюда же предупреждение про отмену: «Changes made before a cancellation are not rolled back» —
+      <p>Отсюда же предупреждение про отмену: «изменения, сделанные до отмены, не откатываются» —
         отмена останавливает работу, но не откатывает сделанное (это и есть причина главы 5).</p>
     </div>
 
@@ -352,10 +352,11 @@ ok     | с подтверждением ничего не теряется, н�
         подтверждения и «потеряно 0, повторно 30» с подтверждением. Воспроизводится:
         <code>bash scripts/probe/SyncAsyncProbe/run.sh</code>.</p>
       <p>Цитаты: RFC 9113 §1 (HTTP/1.1 и HTTP/2), grpc.io — Introduction (IDL, кодогенерация), Core concepts
-        (четыре вида методов, «independent and local determinations of the success», отмена без отката) и FAQ
-        («gRPC largely follows HTTP semantics over HTTP/2»). Утверждения про «сколько звеньев терпимо» и про
-        эксплуатацию брокера — критерии, а не измерения: в конкретной системе их надо брать из трассировки
-        (глава 10).</p>
+        (четыре вида методов, «клиент и сервер независимо и локально определяют, успешен ли вызов», отмена без
+        отката) и FAQ («gRPC в основном следует семантике HTTP поверх HTTP/2»). Все цитаты приведены в
+        переводе, чтобы глава читалась по-русски; дословные английские формулировки — в самом RFC 9113 и на
+        grpc.io по указанным разделам. Утверждения про «сколько звеньев терпимо» и про эксплуатацию брокера —
+        критерии, а не измерения: в конкретной системе их надо брать из трассировки (глава 10).</p>
       <p>Чего в стенде нет: настоящего брокера, сети и нескольких процессов. Поэтому «очередь» здесь — канал, а
         «брокер» — <code>Queue&lt;int&gt;</code>; поведение ack и потери смоделировано явно, а не получено из
         RabbitMQ или Kafka. Как это выглядит вживую — главы RabbitMQ и Kafka.</p>
