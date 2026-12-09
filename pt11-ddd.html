@@ -326,14 +326,25 @@ ok     | внутри агрегата позиции всё-таки List | Lis
         всех проверок — в выводе «позиций: 2». Полная защита — вернуть <code>_lines.AsReadOnly()</code> (обёртка
         бросает <code>NotSupportedException</code> на запись) или копию через <code>_lines.ToArray()</code>.</li>
     </ul>
-    <p>Как это выглядит в коде — сначала обход, потом защита:</p>
+    <p>Код ниже разбирает одно и то же свойство <code>Lines</code> в двух вариантах — они отличаются ровно
+      правой частью выражения, <code>_lines</code> или <code>_lines.AsReadOnly()</code>, — и показывает, что
+      именно ломает инвариант. <strong>Случай 1 (плохой):</strong> наружу объявлен
+      <code>IReadOnlyCollection&lt;OrderLine&gt;</code>, но за интерфейсом лежит тот же <code>List</code>,
+      поэтому приведение к <code>IList&lt;OrderLine&gt;</code> проходит, и <code>Add</code> дописывает позицию
+      мимо <code>AddLine</code> с его проверками. <strong>Случай 2 (как надо):</strong> за интерфейсом
+      <code>AsReadOnly()</code>; приведение тоже проходит, но запись через него отвергается. Это не отдельный
+      стенд, а разбор того, что уже показано выше: в общем выводе стенда обход виден строкой «через IList
+      инвариант обходится | позиций: 2».</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var bypass = (IList&lt;OrderLine&gt;)order.Lines;                          // приведение проходит: за интерфейсом лежит List
-bypass.Add(new OrderLine("SKU-99", 1, new Money(10m, "EUR")));      // позиция добавлена в обход всех проверок
-Console.WriteLine("после обхода: " + order.Lines.Count);            // 2 — инвариант обойдён
+      <pre><code class="language-csharp">// Случай 1 (плохой): наружу отдан сам List — инвариант обходится приведением
+var bypass = (IList&lt;OrderLine&gt;)order.Lines;                          // приведение проходит: за интерфейсом лежит List
+bypass.Add(new OrderLine("SKU-99", 1, new Money(10m, "EUR")));      // позиция добавлена в обход AddLine и его проверок
+Console.WriteLine("после обхода: " + order.Lines.Count);            // 2 — лимит и проверки обойдены
 
-public IReadOnlyCollection&lt;OrderLine&gt; Lines =&gt; _lines.AsReadOnly();   // защита: наружу уходит обёртка, а не сам список
+// Случай 2 (как надо): то же свойство, но с AsReadOnly() — правка внутри класса Order
+public IReadOnlyCollection&lt;OrderLine&gt; Lines =&gt; _lines.AsReadOnly();   // наружу уходит обёртка, а не сам список
 
+// Проверка защиты: тот же трюк на свойстве, которое отдаёт AsReadOnly()
 var safe = (IList&lt;OrderLine&gt;)order.Lines;                           // приведение по-прежнему проходит
 safe.Add(new OrderLine("SKU-100", 1, new Money(10m, "EUR")));       // но запись бросает NotSupportedException</code></pre>
     </div>
