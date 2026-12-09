@@ -52,30 +52,31 @@ await bus.PublishAsync(new OrderCreated(id), ct);       // 2) отправили
 
     <h2>Четыре паттерна, дословно из каталога</h2>
     <p>Каталог микро­сервисных паттернов называет их <em>service collaboration patterns</em> и в описании
-      архитектуры пишет: «The solution is to use the service collaboration patterns, which implement
-      distributed operations as a series of local transactions». Определения — цитаты:</p>
+      архитектуры пишет: «Решение — использовать паттерны взаимодействия сервисов (service collaboration
+      patterns), которые реализуют распределённые операции как последовательность локальных транзакций».
+      Определения — цитаты в переводе:</p>
     <table>
-      <thead><tr><th>Паттерн</th><th>Формулировка каталога</th><th>Какую задачу решает</th></tr></thead>
+      <thead><tr><th>Паттерн</th><th>Формулировка каталога (перевод)</th><th>Какую задачу решает</th></tr></thead>
       <tbody>
-        <tr><td><strong>Saga</strong></td><td>«use sagas, which a sequences of local transactions, to
-          maintain data consistency across services»</td><td>Команда, меняющая данные в нескольких сервисах
-          (создать заказ, списать деньги, зарезервировать товар)</td></tr>
-        <tr><td><strong>API composition</strong></td><td>«implement queries by invoking the services that own
-          the data and performing an in-memory join»</td><td>Запрос, которому нужны данные нескольких
+        <tr><td><strong>Saga</strong></td><td>«использовать саги (sagas) — последовательности локальных
+          транзакций — чтобы поддерживать согласованность данных между сервисами»</td><td>Команда, меняющая
+          данные в нескольких сервисах (создать заказ, списать деньги, зарезервировать товар)</td></tr>
+        <tr><td><strong>API composition</strong></td><td>«реализовать запросы, вызывая сервисы — владельцев
+          данных — и выполняя соединение (join) в памяти»</td><td>Запрос, которому нужны данные нескольких
           сервисов</td></tr>
-        <tr><td><strong>CQRS</strong></td><td>«implement queries by maintaining one or more materialized views
-          that can be efficiently queried»</td><td>Тот же запрос, но собирать его на каждый вызов слишком
-          дорого</td></tr>
-        <tr><td><strong>Command-side replica</strong></td><td>«maintain a queryable replica of data in a
-          service that implements a command API»</td><td>Команде для решения нужны данные соседа — держим
+        <tr><td><strong>CQRS</strong></td><td>«реализовать запросы, поддерживая одно или несколько
+          материализованных представлений (materialized views), по которым можно делать выборку
+          эффективно»</td><td>Тот же запрос, но собирать его на каждый вызов слишком дорого</td></tr>
+        <tr><td><strong>Command-side replica</strong></td><td>«держать в сервисе, реализующем команду,
+          реплику данных, пригодную для запросов»</td><td>Команде для решения нужны данные соседа — держим
           копию у себя</td></tr>
       </tbody>
     </table>
-    <p>И два факта оттуда же, которые часто путают местами: «The Saga, Command-side replica and CQRS patterns
-      use asynchronous messaging» — три из четырёх работают через события, а не через синхронные вызовы. И:
-      «Services typically need to use the Transaction Outbox pattern to atomically update persistent business
-      entities and send a message» — событие надо отправлять через outbox, иначе сага начнётся с потерянного
-      сообщения.</p>
+    <p>И два факта оттуда же, которые часто путают местами: «Saga, Command-side replica и CQRS используют
+      асинхронный обмен сообщениями (asynchronous messaging)» — три из четырёх работают через события, а не
+      через синхронные вызовы. И: «Сервисам обычно нужен паттерн Transaction Outbox, чтобы атомарно обновить
+      хранимые бизнес-сущности и отправить сообщение» — событие надо отправлять через outbox, иначе сага
+      начнётся с потерянного сообщения.</p>
 
     <h2>Сага: последовательность локальных транзакций</h2>
     <p>Заказ распадается на четыре локальные транзакции, и у каждой есть <strong>компенсация</strong> —
@@ -386,7 +387,8 @@ public Task Handle(OrderCreated e, CancellationToken ct)
         откатов). Outbox: <code>bash scripts/probe/OutboxProbe/run.sh</code> — 5 проверок на базе SQLite
         (потеря без outbox, выживание с outbox, доставка воркером, отсутствие дублей, откат транзакции).</p>
       <p>Цитаты: определения четырёх паттернов, фраза про асинхронность и про Transaction Outbox — из каталога
-        микро­сервисных паттернов. Утверждения про поведение под нагрузкой (SKIP LOCKED, блокировки в 2PC,
+        микро­сервисных паттернов, даны в переводе; дословные английские формулировки — в паттерн-языке
+        каталога (microservices.io). Утверждения про поведение под нагрузкой (SKIP LOCKED, блокировки в 2PC,
         чистка таблицы) — архитектурные рекомендации: стенда с Postgres и брокером в этой главе нет, это
         сказано и в боксе про прод.</p>
     </div>
