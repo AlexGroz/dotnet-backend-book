@@ -102,9 +102,13 @@ def analyse_block(body, lang):
                 continue
             if lang == 'csharp':
                 if line.startswith('"""', i):
-                    in_raw = True
-                    code_end = i
-                    break
+                    end = line.find('"""', i + 3)   # raw string мог закрыться на этой же строке
+                    if end == -1:                   # не закрылся — многострочный, дальше не смотрим
+                        in_raw = True
+                        code_end = i
+                        break
+                    i = end + 3                     # закрылся тут же: строка кода продолжается
+                    continue
                 if c == '@' and line[i + 1:i + 2] == '"':
                     end = line.find('"', i + 2)
                     if end == -1:
