@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 38 · Сага: оркестрация распределённого процесса и компенсации</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="net.html">← Оглавление</a>
+  <span class="booktitle">Backend на .NET</span>
+  <a href="ch39-case.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">.NET · Часть VIII · Интеграция и API</div>
+    <h1>Глава 38. Сага: оркестрация распределённого процесса и компенсации</h1>
+    <p class="sublead">Как довести бизнес-операцию до конца, когда её шаги живут в разных сервисах,
+      а общей транзакции между ними нет и быть не может.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p>«Оформление заказа — это списание денег, резерв товара и отгрузка в трёх разных сервисах.
+        Как сделать так, чтобы операция либо дошла до конца, либо ничего не осталось висеть?»</p>
+      <p>Фокус ответа: сага — это последовательность <em>локальных</em> транзакций с компенсациями;
+        шаги бывают компенсируемыми, поворотной и повторяемыми; изоляции между сагами нет, поэтому нужны
+        семантическая блокировка и идемпотентные компенсации; состояние саги лежит в базе, а не в памяти.</p>
+    </div>
+
+    <h2>Что такое сага</h2>
+    <p>В главе 37 мы закрыли вопрос доставки сообщения: Transactional Outbox гарантирует, что намерение
+      отправить событие не потеряется. Но остался вопрос бизнес-уровня: <strong>что делать, если процесс
+      состоит из нескольких шагов в разных сервисах и один из шагов упал?</strong> Ответ даёт паттерн
+      «сага». Формулировка Криса Ричардсона (microservices.io, <code>patterns/data/saga</code>):</p>
+    <div class="box">
+      <span class="t">Цитата (перевод мой)</span>
+      <p>«A saga is a reliably coordinated sequence of local transactions. The coordination mechanism,
+        which often uses asynchronous messaging, ensures that the saga finishes: either all steps complete
+        successfully or, if a local transaction fails because it violates a business rule, the changes made
+        by the completed steps are undone by compensating transactions.»</p>
+      <p>«Сага — это надёжно скоординированная последовательность локальных транзакций. Механизм
+        координации, который обычно использует асинхронный обмен сообщениями, доводит сагу до конца: либо
+        все шаги выполняются успешно, либо, если локальная транзакция нарушила бизнес-правило, изменения,
+        сделанные выполненными шагами, откатываются компенсирующими транзакциями.»</p>
+    </div>
+    <p>Там же сформулированы условие и силы задачи: <em>«How to implement transactions that span
+      services?»</em> — и короткий ответ на вопрос «почему не одна транзакция»: <em>«Forces: 2PC is not an
+      option»</em> (двухфазный коммит не вариант: нет поддержки координатора и XA на всех участниках —
+      подробный разбор в главе 37).</p>
+
+    <h3>Сага — это не откат, а второй, явно написанный сценарий</h3>
+    <p>Главное отличие от привычной транзакции: <strong>откат — это ваш код</strong>, а не свойство базы.
+      Никто не отменит списание денег, пока вы не напишете операцию, которая его вернёт, и не вызовете её
+      в правильном порядке. Ричардсон называет это первым недостатком паттерна (цитата, перевод мой):</p>
+    <div class="box warn">
+      <span class="t">Цитата (перевод мой)</span>
+      <p>«Lack of automatic rollback - a developer must design compensating transactions that explicitly
+        undo changes made earlier in a saga rather than relying on the automatic rollback feature of ACID
+        transactions»</p>
+      <p>«Нет автоматического отката — разработчик обязан спроектировать компенсирующие транзакции,
+        которые явно отменяют изменения, сделанные ранее в саге, вместо того чтобы полагаться на
+        автоматический откат ACID-транзакций.»</p>
+    </div>
+    <table>
+      <thead><tr><th>Бизнес-шаг</th><th>Что делает</th><th>Компенсация</th></tr></thead>
+      <tbody>
+        <tr><td>Списать деньги</td><td><code>UPDATE account SET balance = balance - 100</code></td><td>Вернуть 100 обратно с уникальным ключом возврата</td></tr>
+        <tr><td>Зарезервировать товар</td><td><code>INSERT INTO reservation</code></td><td>Снять резерв (или дать ему истечь по таймауту)</td></tr>
+        <tr><td>Отгрузить заказ</td><td><code>INSERT INTO shipment</code></td><td>Отмены нет: посылку уже повезли — только «отзыв» через отдельный процесс</td></tr>
+      </tbody>
+    </table>
+    <p>Из таблицы видно главное свойство: <strong>не все шаги обратимы</strong>. Значит, важен порядок
+      шагов, а не только их состав.</p>
+
+    <h2>Два способа координации: хореография и оркестрация</h2>
+    <p>Кто решает, какой шаг выполнять следующим? Возможны два ответа, и оба описаны в паттерне
+      (цитаты, перевод мой):</p>
+    <div class="box">
+      <span class="t">Цитата (перевод мой)</span>
+      <p>«Choreography - each local transaction publishes domain events that trigger local transactions in
+        other services» — «Хореография: каждая локальная транзакция публикует доменные события, которые
+        запускают локальные транзакции в других сервисах».</p>
+      <p>«Orchestration - an orchestrator (object) tells the participants what local transactions to
+        execute» — «Оркестрация: оркестратор (объект) говорит участникам, какие локальные транзакции
+        выполнять».</p>
+    </div>
+    <table>
+      <thead><tr><th></th><th>Хореография (события)</th><th>Оркестрация (сага-объект)</th></tr></thead>
+      <tbody>
+        <tr><td>Где логика процесса</td><td>размазана по подписчикам: каждый знает «что делать после
+          события»</td><td>в одном автомате: состояния, переходы, условия</td></tr>
+        <tr><td>Видно ли, на каком шаге заказ</td><td>нет: чтобы понять, надо собрать цепочку событий</td><td>да:
+          состояние саги лежит в базе одной строкой</td></tr>
+        <tr><td>Связанность</td><td>слабая: сервисы не знают друг о друге, только о событиях</td><td>участники
+          знают только команды оркестратора</td></tr>
+        <tr><td>Сложность отладки</td><td>растёт с числом участников: непонятно, кто «застрял»</td><td>одно
+          место, где видно текущее состояние и историю</td></tr>
+        <tr><td>Когда выбирают</td><td>2–3 участника, простая линейная цепочка</td><td>4+ шагов, ветвления,
+          компенсации, таймауты, требования к наблюдаемости</td></tr>
+      </tbody>
+    </table>
+    <p>В этой главе — оркестрация: она даёт то, что чаще всего спрашивают на интервью и что больнее всего
+      теряется в хореографии, — <strong>явное состояние процесса</strong>. Хореография подробно разобрана
+      в ветке «Микросервисы» (<code>ms07-distributed-data.html</code>), потому что там она рассматривается
+      как способ жить без общей транзакции между сервисами.</p>
+
+    <h2>Три типа шагов</h2>
+    <p>Порядок шагов определяется их обратимостью. В литературе по паттерну (Крис Ричардсон, «Microservices
+      Patterns», глава 4) шаги делят на три вида — термины ниже его, пояснения наши:</p>
+    <table>
+      <thead><tr><th>Тип шага</th><th>Смысл</th><th>Что делают при сбое</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Компенсируемый</strong></td><td>эффект можно отменить явной операцией: списание,
+          резерв, блокировка</td><td>выполняют компенсацию — в обратном порядке</td></tr>
+        <tr><td><strong>Поворотная транзакция</strong> (pivot)</td><td>точка невозврата: после неё процесс
+          идёт только вперёд</td><td>назад уже нельзя, поэтому pivot ставят <em>после</em> всех
+          компенсируемых шагов</td></tr>
+        <tr><td><strong>Повторяемый</strong> (retryable)</td><td>шаг можно повторить: он либо идемпотентен,
+          либо повтор безопасен</td><td>повторяют до успеха, отмены не делают</td></tr>
+      </tbody>
+    </table>
+    <p>Отсюда правило проектирования: <em>все компенсируемые шаги — до поворотной транзакции, все
+      повторяемые — после неё</em>. Стенд главы проверяет оба свойства (прогон
+      <code>scripts/probe/CompensationProbe</code>):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | откат идёт от последнего выполненного шага назад | do:charge, do:reserve, fail:reserve, undo:charge
+ok     | после pivot компенсация запрещена | refused:после pivot
+ok     | повторяемый шаг повторяется до успеха | попыток: 3</code></pre>
+    </div>
+    <p>Первая строка — откат <em>назад</em> по уже выполненным шагам; вторая — попытка отменить то, что было
+      до pivot, отклоняется (стенд возвращает <code>refused:после pivot</code>); третья — повторяемый шаг
+      повторяется вперёд и с третьей попытки проходит.</p>
+
+    <h2>Изоляции нет — и это ломает привычные ожидания</h2>
+    <p>Второй недостаток паттерна в формулировке Ричардсона (цитата, перевод мой):</p>
+    <div class="box warn">
+      <span class="t">Цитата (перевод мой)</span>
+      <p>«Lack of isolation (the “I” in ACID) - the lack of isolation means that there’s risk that the
+        concurrent execution of multiple sagas and transactions can use data anomalies. consequently, a saga
+        developer must typical use countermeasures, which are design techniques that implement isolation.
+        Moreover, careful analysis is needed to select and correctly implement the countermeasures.»</p>
+      <p>«Нет изоляции (той самой “I” в ACID) — значит, есть риск, что параллельное выполнение нескольких саг
+        и транзакций приведёт к аномалиям данных; поэтому разработчик саги обязан применять
+        контрмеры — приёмы проектирования, которые реализуют изоляцию. Более того, нужен аккуратный анализ,
+        чтобы выбрать и правильно реализовать эти контрмеры.»</p>
+      <p style="color:var(--muted);font-size:14px">В оригинале «can use data anomalies» — очевидная опечатка
+        вместо «cause»; цитата приведена дословно.</p>
+    </div>
+    <p>Что это значит на практике. Пока сага выполняется, её промежуточные состояния <strong>видны всем</strong>:
+      деньги уже списаны, товар ещё не зарезервирован. Стенд главы показывает это прямым запросом из второго
+      соединения, а затем — что спасает положение:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | промежуточный статус виден снаружи (изоляции нет) | статус снаружи: CHARGING
+ok     | семантическая блокировка отсекает второго писателя | строк изменено: 0</code></pre>
+    </div>
+    <p>Второй «писатель» не смог перевести тот же заказ в другое состояние, потому что перевод описан как
+      условный <code>UPDATE ... WHERE Status='NEW'</code>: статус уже не <code>NEW</code>, значит условие не
+      выполнено и обновлено 0 строк. Это и есть <strong>семантическая блокировка</strong>: блокирует не СУБД,
+      а бизнес-правило, записанное в <code>WHERE</code>.</p>
+    <table>
+      <thead><tr><th>Приём</th><th>Как работает</th><th>Когда применять</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Семантическая блокировка</strong></td><td>статус записи становится «в работе», а
+          переходы описаны условными <code>UPDATE</code></td><td>у записи есть жизненный цикл (заказ, платёж)</td></tr>
+        <tr><td><strong>Идемпотентные операции</strong></td><td>повтор не меняет результат: возврат денег с
+          уникальным ключом, а не «вернуть сколько получится»</td><td>любая компенсация и любой повтор</td></tr>
+        <tr><td><strong>Перечитывание значения</strong></td><td>перед записью перечитать запись и убедиться,
+          что она не изменилась (версия/токен)</td><td>когда решение зависит от прочитанного значения</td></tr>
+        <tr><td><strong>Пессимистичный взгляд</strong></td><td>сразу зарезервировать ресурс, чтобы не
+          пересчитывать его из «сырых» данных</td><td>балансы, лимиты, квоты</td></tr>
+        <tr><td><strong>Порядок по значению</strong></td><td>команды применяются в детерминированном порядке
+          (например, по возрастанию суммы), чтобы все участники видели один и тот же порядок</td><td>когда
+          важен порядок начисления</td></tr>
+      </tbody>
+    </table>
+    <p>Названия приёмов — из книги Ричардсона (глава 4.3); проверены не все, а только те, что видны в выводе
+      стенда. Обратите внимание: ни один приём не делает сагу изолированной как транзакция — они лишь
+      <em>сужают</em> окно аномалий.</p>
+
+    <h2>Компенсация — это отдельная операция, а не «обратный вызов»</h2>
+    <p>Компенсация — обычный шаг саги, поэтому у неё есть все те же проблемы: её могут вызвать дважды,
+      она может прийти раньше шага, который компенсирует, и она может упасть сама. Два свойства, без
+      которых сага не работает (оба проверены стендом):</p>
+    <ul>
+      <li><strong>Компенсация идемпотентна.</strong> Повторный вызов даёт один и тот же эффект: в стенде
+        применяется уникальный ключ <code>(SagaId, Step)</code>, и повтор возвращает <code>already</code>,
+        а строка в журнале денег остаётся одна.</li>
+      <li><strong>Отмена, пришедшая раньше события, откладывается.</strong> Стенд возвращает
+        <code>deferred</code>, запоминает намерение, а когда шаг наконец выполняется — применяет его ровно
+        один раз.</li>
+    </ul>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | двойная компенсация даёт один эффект | возвратов: 1
+ok     | отмена раньше события откладывается и применяется один раз | deferred → already, отмен: 1
+ok     | после рестарта выполненный шаг не повторяется | skip:charge</code></pre>
+    </div>
+    <p>Третья строка — про третью опасность: <strong>процесс перезапустили на середине саги</strong>. Шаг,
+      который уже выполнился, нельзя выполнять снова: стенд видит отметку о выполнении и пропускает шаг
+      (<code>skip:charge</code>), не вызывая эффект. Это возможно только потому, что отметки лежат в базе, а
+      не в памяти процесса.</p>
+    <div class="box tip">
+      <span class="t">Практическое правило</span>
+      <p>Порядок отката — <strong>строго обратный</strong> порядку выполнения, и откат начинается с
+        последнего выполненного шага. В стенде это видно по журналу:
+        <code>do:charge, do:reserve, fail:reserve, undo:charge</code> — резерв упал и отменять у него нечего,
+        поэтому откатывается только списание, которое успело выполниться.</p>
+    </div>
+
+    <h2>Когда компенсация не удалась</h2>
+    <p>Самый недооценённый сценарий: <strong>шаг выполнился, а компенсация — нет</strong>. Деньги списаны,
+      возврат не проходит (процессинг лежит, лимит исчерпан, счёт закрыт). Здесь нельзя «повторить ещё
+      разок и забыть»: система уже в состоянии, которое нарушает бизнес-инвариант, и человек об этом пока
+      не знает.</p>
+    <p>Правильная реакция — <strong>остановиться и сделать проблему видимой</strong>: перевести сагу в
+      состояние «компенсация не удалась», записать задачу в очередь ручного разбора, поставить алерт. В
+      стенде это ровно два действия и одна проверка:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">Exec(c, "UPDATE saga SET State='COMPENSATION_FAILED' WHERE Id='s6'");             // состояние: откат не прошёл
+Exec(c, "INSERT INTO manual(SagaId, Step, Reason) VALUES('s6','charge','refund timeout')"); // задача человеку</code></pre>
+      <pre><code class="language-text">ok     | упавшая компенсация остаётся видимой и уходит в ручной разбор | COMPENSATION_FAILED, задач: 1</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Красный флаг на интервью</span>
+      <p>Ответ «будем ретраить компенсацию, пока не получится» звучит как «мы гарантируем, что зависшая
+        сага будет вечно висеть в очереди» и не отвечает на вопрос «что видит клиент и что видит
+        поддержка». Повтор ограничивают (экспоненциальная задержка + предел), а после предела —
+        <em>ручной разбор с явной задачей</em>, как в стенде.</p>
+    </div>
+
+    <h2>Состояние саги живёт в базе, а не в памяти</h2>
+    <p>Сага длится секунды, минуты и иногда дни (ждём ответа склада). Всё это время её нельзя держать в
+      объекте в памяти процесса: под перезапуском, деплоем или балансировщиком состояние потеряется
+      вместе с процессом. Поэтому состояние — это <strong>строка в таблице</strong>: идентификатор саги
+      (ключ корреляции), текущее состояние автомата, данные шагов и версия строки для оптимистичной
+      блокировки.</p>
+    <table>
+      <thead><tr><th>Поле</th><th>Зачем</th></tr></thead>
+      <tbody>
+        <tr><td><code>CorrelationId</code></td><td>по чему находить сагу: обычно идентификатор бизнес-объекта
+          (заказ, платёж)</td></tr>
+        <tr><td><code>CurrentState</code></td><td>где процесс сейчас: <code>Charging</code>,
+          <code>Compensating</code>, <code>Final</code></td></tr>
+        <tr><td>Данные шагов</td><td>что заказали, сколько списали — чтобы продолжить после рестарта</td></tr>
+        <tr><td><code>Version</code></td><td>оптимистичная блокировка: два обработчика не перетрут состояние
+          друг друга</td></tr>
+      </tbody>
+    </table>
+    <p>Второй стенд главы (<code>scripts/probe/SagaStateMachineProbe</code>) строит сагу на MassTransit с
+      EF-репозиторием и проверяет именно это:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">ok     | успешный заказ проходит все шаги по порядку | payment:taken, stock:reserved, shipping:shipped, final:completed
+ok     | состояние саги хранится в базе и завершается в Final | CurrentState: Final
+ok     | отказ склада запускает компенсацию: возврат денег и отмена заказа | payment:taken, stock:rejected, payment:refunded, final:cancelled
+ok     | состояние саги помнит данные между шагами | Amount: 100.0</code></pre>
+    </div>
+    <p>Обратите внимание на третью строку: отказ склада (pivot-шаг) не оставляет деньги списанными —
+      сага публикует <code>RefundPayment</code>, дожидается <code>PaymentRefunded</code> и только потом
+      отменяет заказ. Порядок сообщений — часть контракта процесса, и он проверяется как обычное
+      утверждение.</p>
+
+    <h2>Как это выглядит на MassTransit</h2>
+    <p>Ниже — код стенда <code>scripts/probe/SagaStateMachineProbe</code> (он компилируется и запускается;
+      вывод приведён выше). Сага описана как <strong>конечный автомат</strong>: состояния
+      (<code>Charging</code>, <code>Reserving</code>, <code>Shipping</code>, <code>Compensating</code>),
+      события и переходы. Сначала — контракт: команды и события, которыми обмениваются участники.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// ── Сообщения: команды к сервисам и события от них ───────────────────────────────────
+record OrderPlaced(Guid OrderId, string Sku, decimal Amount);         // внешний старт: заказ оформлен
+record TakePayment(Guid OrderId, decimal Amount);                     // команда «списать деньги»
+record PaymentTaken(Guid OrderId);                                    // событие: деньги списаны
+record RefundPayment(Guid OrderId);                                   // команда «вернуть деньги»
+record PaymentRefunded(Guid OrderId);                                 // событие: возврат прошёл
+record ReserveStock(Guid OrderId, string Sku);                        // команда «зарезервировать товар»
+record StockReserved(Guid OrderId);                                   // событие: резерв есть
+record StockNotReserved(Guid OrderId, string Reason);                 // событие: склад отказал
+record ShipOrder(Guid OrderId);                                       // команда «отгрузить»
+record OrderShipped(Guid OrderId);                                    // событие: отгружено
+record OrderCompleted(Guid OrderId);                                  // финал успешного процесса
+record OrderCancelled(Guid OrderId);                                  // финал после компенсации</code></pre>
+    </div>
+    <p>Контракт симметричен: на каждую команду есть событие-ответ. Это важно для саги — она двигается
+      вперёд только по факту ответа, а не по факту отправки команды.</p>
+    <p>Дальше — состояние саги и его отображение в таблицу. Обратите внимание на
+      <code>ISagaVersion</code>: версия строки участвует в <code>UPDATE ... WHERE Version=?</code>, это и
+      есть оптимистичная блокировка из предыдущего раздела.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// ── Состояние саги: строка в таблице, ключ — идентификатор заказа ─────────────────────
+class OrderState : SagaStateMachineInstance, ISagaVersion              // интерфейсы MassTransit
+{
+    public Guid CorrelationId { get; set; }                            // ключ саги = OrderId
+    public string CurrentState { get; set; } = null!;                  // текущее состояние автомата
+    public int Version { get; set; }                                   // версия строки: оптимистичная блокировка
+    public string Sku { get; set; } = null!;                           // что заказывали
+    public decimal Amount { get; set; }                                // сколько списали
+}
+
+class OrderSagaDbContext : SagaDbContext                              // контекст EF для состояния саги
+{
+    public OrderSagaDbContext(DbContextOptions&lt;OrderSagaDbContext&gt; options) : base(options) { } // опции из DI
+    public DbSet&lt;OrderState&gt; Sagas =&gt; Set&lt;OrderState&gt;();               // таблица саг
+    protected override IEnumerable&lt;ISagaClassMap&gt; Configurations        // как мапить состояние в таблицу
+    {
+        get { yield return new OrderStateMap(); }                      // одна карта — наше состояние
+    }
+}
+
+class OrderStateMap : SagaClassMap&lt;OrderState&gt;                        // карта состояния: колонки и длины
+{
+    protected override void Configure(EntityTypeBuilder&lt;OrderState&gt; entity, ModelBuilder model) // настройка колонок
+    {
+        entity.Property(x =&gt; x.CurrentState).HasMaxLength(64);         // состояние храним строкой
+        entity.Property(x =&gt; x.Sku).HasMaxLength(64);                  // артикул
+        entity.Property(x =&gt; x.Version).IsConcurrencyToken();          // версия участвует в UPDATE ... WHERE Version=?
+    }
+}</code></pre>
+    </div>
+
+    <p>Теперь сам процесс. Это единственное место, где описана последовательность шагов и откат — весь граф
+      переходов читается сверху вниз:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// ── Сага: конечный автомат с явными шагами и откатом ─────────────────────────────────
+class OrderStateMachine : MassTransitStateMachine&lt;OrderState&gt;          // MassTransit: сага как конечный автомат
+{
+    public State Charging { get; private set; } = null!;               // шаг 1: списываем деньги
+    public State Reserving { get; private set; } = null!;              // шаг 2: резервируем товар (pivot)
+    public State Shipping { get; private set; } = null!;               // шаг 3: отгружаем
+    public State Compensating { get; private set; } = null!;           // откат после сбоя
+    public Event&lt;OrderPlaced&gt; OrderPlaced { get; private set; } = null!;            // старт процесса
+    public Event&lt;PaymentTaken&gt; PaymentTaken { get; private set; } = null!;          // деньги списаны
+    public Event&lt;StockReserved&gt; StockReserved { get; private set; } = null!;        // резерв есть
+    public Event&lt;StockNotReserved&gt; StockNotReserved { get; private set; } = null!;  // склад отказал
+    public Event&lt;PaymentRefunded&gt; PaymentRefunded { get; private set; } = null!;    // возврат прошёл
+    public Event&lt;OrderShipped&gt; OrderShipped { get; private set; } = null!;          // отгружено
+
+    public OrderStateMachine()                                         // здесь описан весь граф переходов
+    {
+        InstanceState(x =&gt; x.CurrentState);                            // где хранить текущее состояние
+        Event(() =&gt; OrderPlaced, e =&gt; e.CorrelateById(m =&gt; m.Message.OrderId));     // сагу находим по OrderId
+        Event(() =&gt; PaymentTaken, e =&gt; e.CorrelateById(m =&gt; m.Message.OrderId));    // и остальные события тоже
+        Event(() =&gt; StockReserved, e =&gt; e.CorrelateById(m =&gt; m.Message.OrderId)); // резерв получен
+        Event(() =&gt; StockNotReserved, e =&gt; e.CorrelateById(m =&gt; m.Message.OrderId)); // отказ склада
+        Event(() =&gt; PaymentRefunded, e =&gt; e.CorrelateById(m =&gt; m.Message.OrderId)); // возврат прошёл
+        Event(() =&gt; OrderShipped, e =&gt; e.CorrelateById(m =&gt; m.Message.OrderId)); // отгружено
+
+        Initially(                                                     // что делает сага в самом начале
+            When(OrderPlaced)                                          // пришёл новый заказ
+                .Then(c =&gt;                                             // запоминаем данные в состоянии саги
+                {
+                    c.Saga.Sku = c.Message.Sku;                        // что заказали
+                    c.Saga.Amount = c.Message.Amount;                  // сколько платить
+                })
+                .TransitionTo(Charging)                                // состояние: списываем деньги
+                .Publish(c =&gt; new TakePayment(c.Saga.CorrelationId, c.Saga.Amount))); // команда платежам
+
+        During(Charging,                                               // пока деньги не списаны
+            When(PaymentTaken)                                         // деньги списаны
+                .TransitionTo(Reserving)                               // следующий шаг — склад
+                .Publish(c =&gt; new ReserveStock(c.Saga.CorrelationId, c.Saga.Sku))); // команда складу
+
+        During(Reserving,                                              // pivot: деньги уже списаны
+            When(StockReserved)                                        // резерв получен
+                .TransitionTo(Shipping)                                // идём вперёд, а не назад
+                .Publish(c =&gt; new ShipOrder(c.Saga.CorrelationId)),    // команда отгрузке
+            When(StockNotReserved)                                     // склад отказал после pivot
+                .TransitionTo(Compensating)                            // назад уже нельзя — только компенсация
+                .Publish(c =&gt; new RefundPayment(c.Saga.CorrelationId))); // вернуть деньги
+
+        During(Shipping,                                               // отгрузка
+            When(OrderShipped)                                         // отгружено
+                .Publish(c =&gt; new OrderCompleted(c.Saga.CorrelationId)) // сообщить: заказ готов
+                .Finalize());                                          // финальное состояние
+
+        During(Compensating,                                           // откат
+            When(PaymentRefunded)                                      // деньги вернулись
+                .Publish(c =&gt; new OrderCancelled(c.Saga.CorrelationId)) // отменить заказ
+                .Finalize());                                          // финальное состояние
+
+        // SetCompletedWhenFinalized() намеренно не вызываем: он удаляет строку саги из базы,
+        // а нам нужно видеть, чем закончился процесс (аудит и разбор инцидентов).
+    }
+}</code></pre>
+    </div>
+
+    <p>Что здесь важно по сравнению с «ручной» сагой из первого стенда:</p>
+    <ul>
+      <li><strong><code>CorrelateById</code></strong> — как найти нужную строку саги по входящему сообщению.
+        Здесь ключ — <code>OrderId</code>, поэтому все сообщения процесса несут его с собой.</li>
+      <li><strong><code>During(Reserving, ...)</code> с двумя ветками</strong> — у pivot-шага два исхода:
+        вперёд (<code>StockReserved</code>) и в компенсацию (<code>StockNotReserved</code>). Ветки назад, в
+        <code>Charging</code>, нет: откат идёт только вперёд, через <code>Compensating</code>.</li>
+      <li><strong>Порядок в <code>Compensating</code>:</strong> сначала <code>RefundPayment</code>, потом
+        <code>OrderCancelled</code> и <code>Finalize()</code>. Отмена заказа наступает <em>после</em>
+        подтверждения возврата — иначе можно отменить заказ, не вернув деньги.</li>
+      <li><strong><code>Finalize()</code></strong> переводит сагу в состояние <code>Final</code>; строка при
+        этом остаётся в базе, потому что <code>SetCompletedWhenFinalized()</code> мы не вызываем.</li>
+    </ul>
+    <p>Участники — обычные консьюмеры: получили команду, сделали работу, опубликовали событие. Ничего не
+      знают про сагу и друг про друга.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">class PaymentConsumer : IConsumer&lt;TakePayment&gt;, IConsumer&lt;RefundPayment&gt; // «сервис платежей»
+{
+    public Task Consume(ConsumeContext&lt;TakePayment&gt; context)           // списать деньги
+    {
+        Journal.Add("payment:taken");                                  // отметка в журнале
+        return context.Publish(new PaymentTaken(context.Message.OrderId)); // сообщили результат
+    }
+
+    public Task Consume(ConsumeContext&lt;RefundPayment&gt; context)         // вернуть деньги
+    {
+        Journal.Add("payment:refunded");                               // отметка в журнале
+        return context.Publish(new PaymentRefunded(context.Message.OrderId)); // сообщили результат
+    }
+}</code></pre>
+    </div>
+    <p>Последний шаг — регистрация. Ключевая строка здесь одна: <code>EntityFrameworkRepository</code>
+      с оптимистичной блокировкой. Именно она делает сагу «живучей»: состояние лежит в таблице, и поднять
+      процесс после падения можно с того же места.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">services.AddDbContext&lt;OrderSagaDbContext&gt;(o =&gt; o.UseSqlite("Data Source=data/saga.db")); // база состояния саги
+services.AddMassTransit(x =&gt;                                          // регистрация шины и участников
+{
+    x.AddSagaStateMachine&lt;OrderStateMachine, OrderState&gt;()            // сага — конечный автомат
+        .EntityFrameworkRepository(r =&gt;                               // состояние саги живёт в базе, а не в памяти
+        {
+            r.ConcurrencyMode = ConcurrencyMode.Optimistic;           // оптимистичная блокировка по версии строки
+            r.AddDbContext&lt;DbContext, OrderSagaDbContext&gt;((_, builder) =&gt;
+                builder.UseSqlite("Data Source=data/saga.db"));       // та же база, что у приложения
+        });
+    x.AddConsumer&lt;PaymentConsumer&gt;();                                 // «сервис платежей»
+    x.AddConsumer&lt;StockConsumer&gt;();                                   // «сервис склада»
+    x.AddConsumer&lt;ShippingConsumer&gt;();                                // «сервис отгрузки»
+    x.AddConsumer&lt;Observer&gt;();                                        // наблюдатель: пишет журнал
+    x.UsingInMemory((context, cfg) =&gt;                                 // транспорт в памяти: стенду не нужен брокер
+    {
+        cfg.ConfigureEndpoints(context);                              // эндпоинты по именам потребителей
+    });
+});</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Чего в этом стенде нет и почему</span>
+      <p>Outbox (глава 37) в стенде выключен. Причина техническая и её видно в логе: MassTransit открывает
+        транзакцию outbox и отдельную транзакцию репозитория саги на <em>одном файле</em> SQLite, а SQLite
+        допускает только одного писателя — прогон падает с <code>database is locked</code>. Мы не проверяли
+        связку «outbox + сага» на других СУБД, поэтому здесь её не утверждаем: в примере сообщения
+        публикуются напрямую, а надёжность доставки — тема главы 37.</p>
+      <p>Второе упрощение: транспорт <code>UsingInMemory</code>. На нём поведение саги (переходы, компенсации,
+        сохранение состояния) проверяется так же, как на брокере, но прогон не требует инфраструктуры.</p>
+    </div>
+
+    <h2>Частые ошибки</h2>
+    <table>
+      <thead><tr><th>Ошибка</th><th>Что происходит</th><th>Как правильно</th></tr></thead>
+      <tbody>
+        <tr><td>Компенсация вызвана дважды (ретрай, повторная доставка)</td><td>Двойной возврат
+          денег</td><td>Уникальный ключ <code>(SagaId, Step)</code>: повтор возвращает <code>already</code></td></tr>
+        <tr><td>Компенсация пришла раньше шага, который отменяет</td><td>Отмена «в пустоту», эффект
+          остаётся</td><td>Отложить намерение (<code>deferred</code>) и применить при выполнении шага</td></tr>
+        <tr><td>Неверный порядок: отгрузили до резерва</td><td>Откатывать нечего, отмена невозможна</td><td>Все
+          компенсируемые шаги — до pivot, повторяемые — после</td></tr>
+        <tr><td>Состояние саги в памяти процесса</td><td>После рестарта процесс начинается заново или
+          теряется</td><td>Состояние в таблице + версия для оптимистичной блокировки</td></tr>
+        <tr><td>Нет таймаута на шаг</td><td>Сага висит в промежуточном состоянии вечно, деньги
+          заморожены</td><td>Таймаут/напоминание как отдельное событие саги</td></tr>
+        <tr><td>Упавшая компенсация «ретраится» без предела</td><td>Проблема не видна людям, инвариант
+          нарушен</td><td>После предела — <code>COMPENSATION_FAILED</code> + задача в ручной разбор</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Чек-лист проектирования саги</h2>
+    <ul>
+      <li><strong>Шаги и их типы.</strong> Для каждого шага ответьте: он компенсируемый, поворотный или
+        повторяемый? Компенсируемые должны идти до pivot.</li>
+      <li><strong>Ключ корреляции.</strong> По чему искать сагу: <code>OrderId</code>, <code>PaymentId</code>?
+        Все сообщения процесса обязаны его нести.</li>
+      <li><strong>Хранение состояния.</strong> Таблица, EF-репозиторий, оптимистичная блокировка по версии.
+        Никакой памяти процесса.</li>
+      <li><strong>Идемпотентность каждого шага и каждой компенсации.</strong> Уникальный ключ на эффект.
+        Считайте, что любое сообщение придёт дважды (глава 37).</li>
+      <li><strong>Порядок компенсаций.</strong> Обратный порядку выполнения, у каждой компенсации — свой
+        подтверждающий ответ.</li>
+      <li><strong>Таймауты.</strong> Что будет, если склад не ответит через сутки? Это отдельный переход
+        автомата, а не «повиснет само».</li>
+      <li><strong>Терминальные состояния и разбор.</strong> <code>Final</code> с результатом
+        (<code>completed</code>/<code>cancelled</code>) и <code>COMPENSATION_FAILED</code> с задачей
+        человеку.</li>
+      <li><strong>Наблюдаемость.</strong> Метрики по состояниям саг (сколько в каждом), алерт на рост
+        «зависших» и на <code>COMPENSATION_FAILED</code>, лог переходов.</li>
+    </ul>
+
+    <h2>Когда сага не нужна</h2>
+    <p>Сага — дорогой механизм: компенсации, состояние, таймауты, разбор инцидентов. Прежде чем её писать,
+      проверьте три выхода попроще:</p>
+    <ul>
+      <li><strong>Шаги в одной базе.</strong> Если «списать» и «зарезервировать» — это две таблицы одного
+        сервиса, нужна обычная транзакция, а не сага. Границы сервисов — границы транзакций (глава 29).</li>
+      <li><strong>Можно изменить порядок шагов.</strong> Часто помогает перенос «необратимого» шага в конец:
+        сначала проверки и резервы, потом списание. Тогда компенсировать нужно меньше.</li>
+      <li><strong>Можно не отменять, а доводить.</strong> Если домен допускает «дожать» операцию
+        (повторяемый шаг), это проще, чем откат: у повторяемого шага нет компенсации.</li>
+    </ul>
+    <p>Если ни один выход не подходит — сага уместна, и её надо делать явной: автомат, состояние в базе,
+      компенсации с ключами идемпотентности, разбор упавших откатов.</p>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
+      <ul>
+        <li><strong>Сага</strong> — последовательность локальных транзакций; откат делает ваш код
+          (компенсации), а не база.</li>
+        <li>Шаги бывают <strong>компенсируемыми</strong>, <strong>поворотными</strong> (pivot) и
+          <strong>повторяемыми</strong>. Компенсируемые — до pivot, повторяемые — после.</li>
+        <li><strong>Изоляции нет</strong>: промежуточные состояния видны снаружи. Спасают семантическая
+          блокировка (<code>UPDATE ... WHERE Status='NEW'</code> → 0 строк у второго писателя) и
+          идемпотентные операции.</li>
+        <li>Компенсация <strong>идемпотентна</strong> (уникальный ключ), может прийти
+          <strong>раньше</strong> своего шага (отложить) и может <strong>упасть сама</strong> — тогда
+          <code>COMPENSATION_FAILED</code> и задача человеку, а не бесконечный ретрай.</li>
+        <li>Состояние саги — <strong>строка в базе</strong> с версией для оптимистичной блокировки; после
+          рестарта выполненный шаг не повторяется (<code>skip:charge</code>).</li>
+        <li>Оркестрация (автомат, <code>MassTransitStateMachine</code> + <code>EntityFrameworkRepository</code>)
+          даёт явное состояние процесса; хореография — меньше связности, но логика «размазана».</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="ch37-outbox-idempotency.html">← <span class="sp">Глава 37. Надёжные интеграции: Transactional Outbox, идемпотентность и саги</span></a>
+      <a href="ch39-case.html"><span class="sp">Глава 39. Сквозной разбор: высоконагруженный эндпоинт</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
