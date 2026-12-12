@@ -497,6 +497,29 @@ bash scripts/probe/SagaStateMachineProbe/run.sh
 Outbox в стенде выключен: на одном файле SQLite MassTransit открывает транзакцию outbox и транзакцию
 репозитория саги, и прогон падает с `database is locked`.
 
+## Конкуренция: оптимистичная и пессимистичная блокировка
+
+```bash
+bash scripts/probe/ConcurrencyProbe/run.sh
+```
+
+Стенд главы 25 (раздел «Конкурентный доступ»): два `DbContext` на одной базе SQLite и счёт с колонкой
+`Version`. Десять проверок:
+
+1. без токена две сессии «прочитал-прибавил-записал» дают баланс 110 вместо 120 — потерянное обновление;
+2. с `IsConcurrencyToken()` второй `SaveChanges` даёт `DbUpdateConcurrencyException`;
+3. конфликт не тронул данные: в базе по-прежнему 110;
+4. в перехваченном SQL есть `WHERE "Id" = @p AND "Version" = @p`;
+5. разбор конфликта (`GetDatabaseValuesAsync` + `OriginalValues.SetValues`) даёт 120 — оба изменения живы;
+6. `ExecuteUpdate` пишет поверх актуальных данных (120), но конфликт не замечает;
+7. в SQL от `ExecuteUpdate` нет версии: `WHERE "Id" = 1`;
+8. токен без `Version++` не защищает: снова 110;
+9. SQLite не понимает `SELECT ... FOR UPDATE` (`near "FOR": syntax error`);
+10. транзакция `BEGIN IMMEDIATE` держит замок записи — второй писатель падает с `database is locked`.
+
+Код возврата 1, если хоть одна проверка не сошлась. Файл базы и `bin/`, `obj/` пересоздаются при каждом
+прогоне, поэтому стенд можно гонять повторно без чистки руками.
+
 ## Каналы: переполнение, флаги и батчинг
 
 ```bash

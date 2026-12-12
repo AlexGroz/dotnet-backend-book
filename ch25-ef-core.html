@@ -385,6 +385,161 @@ await db.Orders.Where(o =&gt; o.CreatedAt &lt; cutoff).ExecuteDeleteAsync(ct);</
         миллионами <code>DELETE</code>, которые создают мёртвые версии.</li>
     </ul>
 
+    <h2 id="concurrency">Конкурентный доступ: оптимистичная и пессимистичная блокировка</h2>
+    <p>Две «сессии» прочитали одну строку и обе её изменили. По умолчанию EF Core отправит два
+      <code>UPDATE</code>, в <code>WHERE</code> которых стоит только ключ, — второй молча затрёт первый.
+      Это <strong>потерянное обновление</strong>: ошибки нет, данные неверны. Механика самих блокировок разобрана
+      в SQL-разделе (<a href="sql23-mvcc.html">MVCC и уровни изоляции</a>,
+      <a href="sql24-locks.html">блокировки и <code>FOR UPDATE</code></a>); здесь — что из этого доступно
+      из EF Core и чего стоит каждый вариант.</p>
+
+    <div class="box gold">
+      <span class="t">Формулировка из документации EF Core (перевод)</span>
+      <p>«EF Core реализует оптимистичный параллелизм, который исходит из того, что конфликты относительно редки.
+        В отличие от пессимистичных подходов — которые блокируют данные заранее и только затем приступают
+        к их изменению, — оптимистичный параллелизм не берёт блокировок, но устраивает так, что изменение данных
+        завершается ошибкой при сохранении, если данные изменились с момента их чтения».</p>
+    </div>
+
+    <h3>Оптимистичная: токен версии в <code>WHERE</code></h3>
+    <p>Работает на одной колонке-«версии». Документация
+      <code>PropertyBuilder.IsConcurrencyToken</code> (перевод): «настраивает, должно ли свойство использоваться
+      как токен параллелизма. Когда свойство настроено как токен параллелизма, значение в базе проверяется при
+      обновлении или удалении экземпляра этого типа сущности во время <code>SaveChanges</code>, чтобы убедиться,
+      что оно не изменилось с момента, когда экземпляр был прочитан из базы. Если оно изменилось, будет выброшено
+      исключение, а изменения не будут применены к базе».</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">class Account                                                // счёт, который правят параллельно
+{
+    public int Id { get; set; }                              // ключ
+    public int Balance { get; set; }                         // данные, ради которых всё затевалось
+    public int Version { get; set; }                         // токен: растёт при каждом обновлении
+}
+
+class ShopDb : DbContext                                      // контекст с оптимистичной блокировкой
+{
+    public DbSet&lt;Account&gt; Accounts =&gt; Set&lt;Account&gt;();        // таблица счетов
+    protected override void OnModelCreating(ModelBuilder b) =&gt; // настройка модели
+        b.Entity&lt;Account&gt;().Property(a =&gt; a.Version).IsConcurrencyToken(); // Version попадает в WHERE
+}
+
+// int-токен приложение двигает само: автоматически это делает только rowversion провайдера
+var account = await db.Accounts.SingleAsync(x =&gt; x.Id == 1); // читаем строку вместе с её версией
+account.Balance += 10;                                       // изменение
+account.Version++;                                           // новая версия
+await db.SaveChangesAsync();                                 // UPDATE ... WHERE Id = @p AND Version = @p</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- так выглядит UPDATE с токеном: строка найдётся, только если версия не менялась
+UPDATE "Accounts" SET "Balance" = @p0, "Version" = @p1
+WHERE "Id" = @p2 AND "Version" = @p3;  -- ключ и версия: строку найдём, только если она не менялась
+-- обновилось 0 строк → EF бросает DbUpdateConcurrencyException, чужие данные целы</code></pre>
+    </div>
+
+    <p>Стенд <code>scripts/probe/ConcurrencyProbe</code> прогоняет обе схемы на настоящей базе SQLite
+      и печатает, что стало с балансом (10 проверок, все «ok»):</p>
+    <table>
+      <thead><tr><th>Что проверяли</th><th>Что получилось</th><th>Вывод</th></tr></thead>
+      <tbody>
+        <tr><td>Две сессии без токена, обе +10</td><td>баланс 110 вместо 120</td><td>изменение потеряно молча</td></tr>
+        <tr><td>Две сессии с токеном, обе +10</td><td><code>DbUpdateConcurrencyException</code>, в базе 110</td><td>конфликт виден, данные целы</td></tr>
+        <tr><td>Сгенерированный <code>UPDATE</code></td><td><code>WHERE "Id" = @p AND "Version" = @p</code></td><td>токен действительно едет в <code>WHERE</code></td></tr>
+        <tr><td>Конфликт разрешают по правилу «база + моё изменение»</td><td>баланс 120</td><td>ни одно изменение не потеряно</td></tr>
+        <tr><td>Токен есть, но <code>Version++</code> забыли</td><td>баланс 110</td><td>токен без движения ничего не защищает</td></tr>
+        <tr><td><code>ExecuteUpdate</code> по той же строке</td><td><code>WHERE "Id" = 1</code> без версии</td><td>массовые операции токен не проверяют</td></tr>
+        <tr><td><code>SELECT … FOR UPDATE</code></td><td>SQLite: <code>near "FOR": syntax error</code></td><td>синтаксис блокировки не универсален</td></tr>
+        <tr><td>Второй писатель при <code>BEGIN IMMEDIATE</code></td><td>SQLite: <code>database is locked</code></td><td>пессимистично писатели сериализуются</td></tr>
+      </tbody>
+    </table>
+    <p>Ловить исключение мало — с ним надо что-то делать. Типовой разбор конфликта: взять из базы
+      актуальные значения и применить к ним своё намерение (а не затирать чужое):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">try
+{
+    await db.SaveChangesAsync();                             // UPDATE ... WHERE Version = 0
+}
+catch (DbUpdateConcurrencyException ex)                      // строку уже изменили
+{
+    var entry = ex.Entries.Single();                         // строка, на которой не сошлось
+    var fresh = await entry.GetDatabaseValuesAsync();        // актуальные значения из базы
+    entry.OriginalValues.SetValues(fresh);                   // «поверить» базе: исходное = актуальное
+    var balance = fresh!.GetValue&lt;int&gt;(nameof(Account.Balance)); // что сейчас в базе: 110
+    var version = fresh.GetValue&lt;int&gt;(nameof(Account.Version));  // её версия: 1
+    entry.CurrentValues[nameof(Account.Balance)] = balance + 10; // наше изменение поверх: 120
+    entry.CurrentValues[nameof(Account.Version)] = version + 1;  // и новая версия: 2
+    await db.SaveChangesAsync();                             // повторный UPDATE проходит
+}</code></pre>
+    </div>
+
+    <h3>Пессимистичная: заблокировать строку заранее</h3>
+    <p>Пессимистичный вариант делает наоборот: сначала забирает строку под замок, потом читает и меняет.
+      Метода, который добавляет к запросу <code>FOR UPDATE</code>, в EF Core нет — блокировку берут raw SQL
+      внутри транзакции либо уровнем изоляции; и то и другое разобрано в
+      <a href="sql24-locks.html">SQL-главе про блокировки</a>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">await using var tx = await db.Database.BeginTransactionAsync(); // границы замка — транзакция
+await db.Database.ExecuteSqlRawAsync(                        // raw SQL: EF сам такой запрос не построит
+    "SELECT \"Id\" FROM \"Accounts\" WHERE \"Id\" = {0} FOR UPDATE", id); // берём блокировку строки
+var account = await db.Accounts.SingleAsync(x =&gt; x.Id == id); // теперь читаем: никто не помешает
+account.Balance -= 100;                                      // меняем данные
+await db.SaveChangesAsync();                                 // UPDATE в той же транзакции
+await tx.CommitAsync();                                      // только здесь замок снимается</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Цена пессимистичного варианта</span>
+      <p>Документация EF Core (перевод): «если ваша база реализует уровень изоляции через блокировки, то другие
+        транзакции, пытающиеся изменить ту же строку, должны ждать всё время жизни транзакции». Отсюда правило:
+        внутри такой транзакции не должно быть сетевых вызовов — иначе один медленный внешний API держит строку,
+        а за ним выстраивается очередь (см. <a href="ch24-db-connection.html">главу 24</a> про соединения
+        и пул).</p>
+    </div>
+
+    <h3>Чем двигать версию: <code>rowversion</code>, <code>xmin</code> или своя колонка</h3>
+    <p>Колонку версии не обязательно вести руками. Документация <code>PropertyBuilder.IsRowVersion</code>
+      (перевод): «настраивает свойство как <code>ValueGeneratedOnAddOrUpdate</code> и
+      <code>IsConcurrencyToken</code>… Провайдеры баз данных могут интерпретировать это по-разному, но обычно это
+      используется, чтобы обозначить некую форму автоматического версионирования строк, применяемого для
+      обнаружения оптимистичного параллелизма».</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// SQL Server: байтовый rowversion — значение целиком генерирует база (в модели [Timestamp] byte[] Version)
+modelBuilder.Entity&lt;Order&gt;().Property(x =&gt; x.Version).IsRowVersion(); // Version++ писать не нужно
+
+// PostgreSQL: своя колонка не нужна — берём системную xmin (метод Npgsql)
+modelBuilder.Entity&lt;Order&gt;().UseXminAsConcurrencyToken();               // xmin едет в WHERE</code></pre>
+    </div>
+    <p>Документация Npgsql (перевод): метод «настраивает использование автообновляемой системной колонки
+      <code>xmin</code> в качестве токена оптимистичного параллелизма». Ровно тот же вариант разобран на SQL-стороне
+      (<a href="sql23-mvcc.html">глава про MVCC</a>): PostgreSQL и так пишет версию строки, зачем дублировать её
+      полем.</p>
+
+    <table>
+      <thead><tr><th></th><th>Оптимистичная</th><th>Пессимистичная</th></tr></thead>
+      <tbody>
+        <tr><td>Блокировки</td><td>нет</td><td>строка под замком до коммита</td></tr>
+        <tr><td>Как узнаём о конфликте</td><td><code>UPDATE</code> не нашёл строку → <code>DbUpdateConcurrencyException</code></td><td>второй писатель ждёт на <code>SELECT … FOR UPDATE</code></td></tr>
+        <tr><td>Что нужно в EF Core</td><td>токен версии: <code>IsConcurrencyToken</code>, <code>IsRowVersion</code>, <code>xmin</code></td><td>raw SQL или уровень изоляции: готового метода нет</td></tr>
+        <tr><td>Цена</td><td>колонка в таблице, обработка исключения и повтор операции</td><td>занятая транзакция и соединение, очереди и риск взаимных блокировок</td></tr>
+        <tr><td>Когда выбирать</td><td>конфликты редки, операции короткие (веб, API)</td><td>конфликты часты, нужен строгий порядок «прочитал-изменил-записал»</td></tr>
+      </tbody>
+    </table>
+
+    <div class="box warn">
+      <span class="t">Где токен не спасает (проверено стендом)</span>
+      <ul>
+        <li><strong>Забыли <code>Version++</code>.</strong> В <code>WHERE</code> уходит то же значение —
+          оба <code>UPDATE</code> находят строку, баланс 110 вместо 120. Токен обязан меняться при каждой записи.</li>
+        <li><strong><code>ExecuteUpdate</code>/<code>ExecuteDelete</code>.</strong> Они идут мимо change tracker’а:
+          в SQL только <code>WHERE "Id" = 1</code>, без версии. Массовую правку нельзя считать защищённой от гонок.</li>
+        <li><strong>Новые строки.</strong> Токен следит за одной уже прочитанной строкой: вставки, попавшие под
+          условие запроса, он не заметит — это работа уровня изоляции (SQL-раздел про MVCC).</li>
+      </ul>
+    </div>
+
+    <p>Механизм тот же не только в приложении: сага, которая хранит состояние в таблице, объявляет колонку версии
+      токеном (<code>SagaClassMap</code> в <a href="ch38-saga.html">главе 38</a>) и выбирает режим через
+      <code>ConcurrencyMode</code>. Практический вывод для API: конфликт — не <code>500</code>, а повтор операции
+      или <code>409 Conflict</code> с просьбой повторить.</p>
+
     <h2>Когда EF Core не хватает</h2>
     <ul>
       <li><strong>Сложная аналитика и оконные функции</strong> — проще написать SQL, чем подбирать LINQ.
@@ -998,34 +1153,34 @@ CREATE TABLE IF NOT EXISTS "__EFMigrationsHistory" (
 -- все шаги применяются одной транзакцией
 START TRANSACTION;
 
-DO $EF$
-BEGIN
+DO $EF$  -- анонимный блок plpgsql: один шаг миграции
+BEGIN  -- тело анонимного блока
     -- проверяем, есть ли уже эта миграция в истории
     IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261126183513_Initial') THEN
     -- таблицы первой миграции создаются, только если она не применена
     CREATE TABLE "Customers" ( ... );
-    END IF;
-END $EF$;
+    END IF;  -- конец проверки
+END $EF$;  -- конец блока первой миграции
 
-DO $EF$
-BEGIN
+DO $EF$  -- снова анонимный блок
+BEGIN  -- второй блок: вторая миграция
     -- вторая миграция: та же проверка по её идентификатору
     IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261126183636_AddSku') THEN
     -- ALTER выполнится только там, где AddSku ещё не применена
     ALTER TABLE "Orders" ADD "Sku" text;
-    END IF;
-END $EF$;
+    END IF;  -- конец проверки
+END $EF$;  -- конец блока второй миграции
 
-DO $EF$
-BEGIN
+DO $EF$  -- и ещё один анонимный блок
+BEGIN  -- третий блок: запись в историю
     -- третий блок записывает факт применения, чтобы повторный запуск её пропустил
     IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261126183636_AddSku') THEN
     -- строка истории: идентификатор миграции…
     INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
     -- …и версия продукта, которой она применена
     VALUES ('20261126183636_AddSku', '8.0.11');
-    END IF;
-END $EF$;
+    END IF;  -- конец проверки
+END $EF$;  -- конец блока записи истории
 -- фиксируем транзакцию: применяются либо все шаги, либо ни один
 COMMIT;</code></pre>
       <p class="cap">SQL собран из миграций: заучивать не нужно, читать — обязательно; здесь видно, что шаг
@@ -1202,6 +1357,10 @@ Done.</code></pre>
           «загрузить всё в память».</li>
         <li>Проверять эффективность нужно <em>измерениями</em>: логи, счётчик запросов,
           <code>pg_stat_statements</code>, <code>EXPLAIN</code>.</li>
+        <li>Параллельная запись: токен версии (<code>IsConcurrencyToken</code>, <code>rowversion</code>,
+          <code>xmin</code>) превращает потерянное обновление в <code>DbUpdateConcurrencyException</code>;
+          пессимистично — <code>FOR UPDATE</code> в транзакции (<a href="#concurrency">раздел про
+          конкурентный доступ</a>).</li>
       </ul>
     </div>
 

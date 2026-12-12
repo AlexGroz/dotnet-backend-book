@@ -51,22 +51,22 @@
       </tbody>
     </table>
     <div class="codewrap">
-      <pre><code class="language-sql">INSERT INTO orders (id, status) VALUES (1, 'new');
+      <pre><code class="language-sql">INSERT INTO orders (id, status) VALUES (1, 'new');  -- создаём строку: версию создаст наша транзакция
 
-SELECT ctid, xmin, xmax, status FROM orders WHERE id = 1;
+SELECT ctid, xmin, xmax, status FROM orders WHERE id = 1;  -- смотрим служебные поля версии
 --  ctid  | xmin  | xmax | status
 -- -------+-------+------+--------
 --  (0,1) | 7401  |    0 | new          ← создана транзакцией 7401, никем не удалена
 
-UPDATE orders SET status = 'paid' WHERE id = 1;
+UPDATE orders SET status = 'paid' WHERE id = 1;  -- UPDATE не правит строку, а создаёт новую версию
 
-SELECT ctid, xmin, xmax, status FROM orders WHERE id = 1;
+SELECT ctid, xmin, xmax, status FROM orders WHERE id = 1;  -- у новой версии другой ctid и свой xmin
 --  ctid  | xmin  | xmax | status
 -- -------+-------+------+--------
 --  (0,2) | 7402  |    0 | paid         ← НОВАЯ версия, созданная 7402
 
 -- старая версия физически осталась: (0,1) с xmax = 7402
-SELECT ctid, xmin, xmax, status
+SELECT ctid, xmin, xmax, status                            -- та же выборка, но уже по всем строкам
 FROM orders;   -- обычный SELECT её уже не покажет: правило видимости</code></pre>
     </div>
     <div class="box note">
@@ -133,8 +133,8 @@ FROM orders;   -- обычный SELECT её уже не покажет: пра�
       <li><strong>список активных</strong> — те, что начались, но не завершились.</li>
     </ul>
     <div class="codewrap">
-      <pre><code class="language-sql">BEGIN;
-SELECT txid_current_snapshot();
+      <pre><code class="language-sql">BEGIN;                                              -- начинаем транзакцию: у неё будет свой снимок
+SELECT txid_current_snapshot();                     -- печатает xmin:xmax:список активных
 -- 7405:7412:7406,7409
 --  ^     ^     ^
 --  |     |     активные транзакции
@@ -183,30 +183,30 @@ SELECT pg_current_xact_id();</code></pre>
     <div class="codewrap">
       <p class="cap">Read Committed: снимок берётся на каждый оператор</p>
       <pre><code class="language-sql">-- Сессия A                                  -- Сессия B
-BEGIN;
-SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+BEGIN;                                             -- A открывает транзакцию
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;    -- снимок берётся на каждый оператор
 
 SELECT balance FROM accounts WHERE id = 1;      -- 100
 
-                                              UPDATE accounts SET balance = 50 WHERE id = 1;
-                                              COMMIT;
+                                              UPDATE accounts SET balance = 50 WHERE id = 1;  -- B пишет
+                                              COMMIT;                                         -- B фиксирует
 
 SELECT balance FROM accounts WHERE id = 1;      -- 50   ← новый снимок
-COMMIT;</code></pre>
+COMMIT;                                            -- A завершает транзакцию</code></pre>
     </div>
     <div class="codewrap">
       <p class="cap">Repeatable Read: снимок один на всю транзакцию</p>
       <pre><code class="language-sql">-- Сессия A                                  -- Сессия B
-BEGIN;
-SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+BEGIN;                                             -- A открывает транзакцию
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;   -- снимок берётся один раз, на всю транзакцию
 
 SELECT balance FROM accounts WHERE id = 1;      -- 100
 
-                                              UPDATE accounts SET balance = 50 WHERE id = 1;
-                                              COMMIT;
+                                              UPDATE accounts SET balance = 50 WHERE id = 1;  -- B пишет
+                                              COMMIT;                                         -- B фиксирует
 
 SELECT balance FROM accounts WHERE id = 1;      -- 100  ← тот же снимок
-COMMIT;</code></pre>
+COMMIT;                                            -- A завершает транзакцию</code></pre>
     </div>
     <p>Это и есть «неповторяющееся чтение»: при Read Committed два одинаковых запроса в одной транзакции дают
       разные ответы. Отчёт, который делает несколько таких запросов, увидит «рваную» картину.</p>
@@ -244,22 +244,22 @@ COMMIT;</code></pre>
       PostgreSQL откатывает транзакцию с кодом <code>40001</code>. Это не ошибка программиста, а сигнал
       «повтори». На C# это выглядит так:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public async Task WithdrawAsync(Guid id, decimal amount, CancellationToken ct)
+      <pre><code class="language-csharp">public async Task WithdrawAsync(Guid id, decimal amount, CancellationToken ct) // списание со счёта
 {
-    for (var attempt = 1; ; attempt++)
+    for (var attempt = 1; ; attempt++)                        // повторяем, пока не получится
     {
         try
         {
-            await using var tx = await db.Database.BeginTransactionAsync(
-                IsolationLevel.RepeatableRead, ct);
+            await using var tx = await db.Database.BeginTransactionAsync(   // открываем транзакцию
+                IsolationLevel.RepeatableRead, ct);           // один снимок на всю транзакцию
 
-            var account = await db.Accounts.FirstAsync(a =&gt; a.Id == id, ct);
+            var account = await db.Accounts.FirstAsync(a =&gt; a.Id == id, ct); // читаем баланс
             account.Withdraw(amount);                 // бизнес-правило: баланс не может быть отрицательным
-            await db.SaveChangesAsync(ct);
-            await tx.CommitAsync(ct);
-            return;
+            await db.SaveChangesAsync(ct);                    // UPDATE в этой же транзакции
+            await tx.CommitAsync(ct);                         // фиксируем: конфликта не было
+            return;                                          // успех — выходим из метода
         }
-        catch (DbUpdateException ex) when (IsSerializationFailure(ex) &amp;&amp; attempt &lt; 3)
+        catch (DbUpdateException ex) when (IsSerializationFailure(ex) &amp;&amp; attempt &lt; 3) // 40001?
         {
             db.ChangeTracker.Clear();                 // контекст после ошибки нужно «очистить»
             await Task.Delay(TimeSpan.FromMilliseconds(50 * attempt), ct);   // backoff
@@ -267,8 +267,8 @@ COMMIT;</code></pre>
     }
 }
 
-private static bool IsSerializationFailure(DbUpdateException ex) =&gt;
-    ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure };</code></pre>
+private static bool IsSerializationFailure(DbUpdateException ex) =&gt; // это тот самый 40001?
+    ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure }; // сверяем SQLSTATE</code></pre>
     </div>
     <p>Правила, без которых retry бессмысленен: <strong>транзакция должна быть целиком повторяемой</strong>
       (никаких внешних вызовов внутри), а контекст после ошибки — очищен, иначе EF Core попытается сохранить
@@ -280,16 +280,16 @@ private static bool IsSerializationFailure(DbUpdateException ex) =&gt;
       Самый старый такой снимок называют <strong>горизонтом</strong>.</p>
     <div class="codewrap">
       <pre><code class="language-sql">-- кто сейчас держит горизонт (и как долго)
-SELECT pid,
-       state,
-       backend_xmin,
-       age(backend_xmin)             AS xmin_age,
-       now() - xact_start            AS xact_age,
-       left(query, 40)               AS last_query
-FROM pg_stat_activity
-WHERE backend_xmin IS NOT NULL
-ORDER BY age(backend_xmin) DESC
-LIMIT 10;</code></pre>
+SELECT pid,                                                 -- идентификатор процесса-сессии
+       state,                                               -- active / idle / idle in transaction
+       backend_xmin,                                        -- снимок: граница видимости этой сессии
+       age(backend_xmin)             AS xmin_age,           -- насколько «старый» этот снимок
+       now() - xact_start            AS xact_age,           -- сколько живёт её транзакция
+       left(query, 40)               AS last_query          -- чем она занята (обрезка для читаемости)
+FROM pg_stat_activity                                       -- системное представление по всем сессиям
+WHERE backend_xmin IS NOT NULL                              -- только те, кто держит горизонт
+ORDER BY age(backend_xmin) DESC                             -- худший случай — первым
+LIMIT 10;                                                   -- хватит первой десятки</code></pre>
     </div>
     <ul>
       <li><strong>Долгая транзакция</strong> (или <code>idle in transaction</code>) держит горизонт — и таблица
@@ -321,16 +321,19 @@ LIMIT 10;</code></pre>
     </table>
     <div class="codewrap">
       <pre><code class="language-csharp">// Оптимистичный параллелизм на системном поле xmin (Npgsql)
-modelBuilder.Entity&lt;Account&gt;()
-    .Property&lt;uint&gt;("xmin")
-    .HasColumnType("xid")
-    .ValueGeneratedOnAddOrUpdate()
-    .IsConcurrencyToken();
+modelBuilder.Entity&lt;Account&gt;()                              // настраиваем сущность счёта
+    .Property&lt;uint&gt;("xmin")                                 // теневое свойство: системный столбец версии
+    .HasColumnType("xid")                                         // тип столбца в PostgreSQL — xid
+    .ValueGeneratedOnAddOrUpdate()                          // значение ставит БД, не приложение
+    .IsConcurrencyToken();                                  // включаем токен в WHERE у UPDATE
 
 // EF Core добавит в UPDATE условие WHERE xmin = @old_xmin.
 // Если строку успел изменить кто-то другой, обновится 0 строк →
 // DbUpdateConcurrencyException: транзакцию повторяем или сообщаем о конфликте.</code></pre>
     </div>
+    <p>Как этот же механизм выглядит в EF Core — токен версии в <code>WHERE</code>, разбор
+      <code>DbUpdateConcurrencyException</code> и сравнение с пессимистичной блокировкой — в
+      <a href="ch25-ef-core.html#concurrency">главе 25 .NET-раздела</a>.</p>
     <div class="box warn">
       <span class="t">Три частые ошибки</span>
       <ul>
