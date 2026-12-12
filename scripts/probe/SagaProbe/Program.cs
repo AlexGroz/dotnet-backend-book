@@ -23,7 +23,7 @@ static Step Make(List<string> log, string name, bool fail = false) => new(
 // Прогон саги: шаги по порядку, при сбое — откат уже выполненных в обратном порядке.
 static async Task<Exception?> RunAsync(List<string> log, Step[] steps)
 {
-    var done = new List<Step>();                                // что выполнено и подлежит компенсации
+    var done = new List<Step>();                                // успешно пройденные шаги — откатываем только их
     foreach (var step in steps)                                 // идём вперёд по цепочке
     {
         try

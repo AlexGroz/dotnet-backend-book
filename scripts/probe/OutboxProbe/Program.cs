@@ -57,6 +57,7 @@ void PlaceWithoutOutbox(int id, decimal total)                 // два нез�
         tx.Commit();                                           // коммит: заказ уже в базе
     }
     throw new Crash("процесс умер до отправки события");        // отправки ещё не было
+    // bus.Publish(new OrderCreated(id));                      // второе действие — сюда выполнение не дошло
 }
 
 void PlaceWithOutbox(int id, decimal total)                    // одно действие вместо двух
