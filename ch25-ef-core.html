@@ -514,7 +514,7 @@ modelBuilder.Entity&lt;Order&gt;().UseXminAsConcurrencyToken();               //
       полем.</p>
 
     <table>
-      <thead><tr><th></th><th>Оптимистичная</th><th>Пессимистичная</th></tr></thead>
+      <thead><tr><th></th><th>Оптимистичная (optimistic)</th><th>Пессимистичная (pessimistic)</th></tr></thead>
       <tbody>
         <tr><td>Блокировки</td><td>нет</td><td>строка под замком до коммита</td></tr>
         <tr><td>Как узнаём о конфликте</td><td><code>UPDATE</code> не нашёл строку → <code>DbUpdateConcurrencyException</code></td><td>второй писатель ждёт на <code>SELECT … FOR UPDATE</code></td></tr>
@@ -538,7 +538,9 @@ modelBuilder.Entity&lt;Order&gt;().UseXminAsConcurrencyToken();               //
 
     <p>Механизм тот же не только в приложении: сага, которая хранит состояние в таблице, объявляет колонку версии
       токеном (<code>SagaClassMap</code> в <a href="ch38-saga.html">главе 38</a>) и выбирает режим через
-      <code>ConcurrencyMode</code>. Практический вывод для API: конфликт — не <code>500</code>, а повтор операции
+      <code>MassTransit.ConcurrencyMode</code>: <code>ConcurrencyMode.Optimistic</code> — тот самый токен версии
+      в <code>WHERE</code>, который разобран выше, <code>ConcurrencyMode.Pessimistic</code> — блокировка строки
+      на время транзакции. Практический вывод для API: конфликт — не <code>500</code>, а повтор операции
       или <code>409 Conflict</code> с просьбой повторить.</p>
 
     <h2>Когда EF Core не хватает</h2>

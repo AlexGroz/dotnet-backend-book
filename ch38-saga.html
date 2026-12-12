@@ -419,8 +419,11 @@ class OrderStateMachine : MassTransitStateMachine&lt;OrderState&gt;          // 
     </div>
     <p>Последний шаг — регистрация. Ключевая строка здесь одна: <code>EntityFrameworkRepository</code>
       с оптимистичной блокировкой: два экземпляра саги не затирают состояние друг друга, а конфликт виден
-      как исключение (как устроен токен версии и что делать с <code>DbUpdateConcurrencyException</code> —
-      <a href="ch25-ef-core.html#concurrency">глава 25, раздел про конкурентный доступ</a>). Именно она делает
+      как исключение. Режимов два: <code>ConcurrencyMode.Optimistic</code> — токен версии в <code>WHERE</code>
+      (<code>IsConcurrencyToken</code>/<code>IsRowVersion</code>), <code>ConcurrencyMode.Pessimistic</code> —
+      блокировка строки на время транзакции. Как устроен токен версии и что делать с
+      <code>DbUpdateConcurrencyException</code> — подробный разбор в
+      <a href="ch25-ef-core.html#concurrency">главе 25, раздел про конкурентный доступ</a>. Именно она делает
       сагу «живучей»: состояние лежит в таблице, и поднять процесс после падения можно с того же места.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">services.AddDbContext&lt;OrderSagaDbContext&gt;(o =&gt; o.UseSqlite("Data Source=data/saga.db")); // база состояния саги
