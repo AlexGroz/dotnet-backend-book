@@ -19,6 +19,15 @@
   <div class="chapter">
     <div class="part">Паттерны · Часть II · Шесть паттернов на каждый день</div>
     <h1>Глава 3. Стратегия: if/switch, который захотел стать интерфейсом</h1>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «В расчёте скидки три варианта. Что поставите — <code>switch</code> в
+        сервисе, keyed services или скан сборки — и почему именно это?»</p>
+      <p><strong>Фокус ответа:</strong> критерий один — откуда приходит выбор: из данных клиента (нужен ключ
+        или словарь), из подключённых модулей (скан сборки) или из конфигурации; цена ключа — компилятор его
+        не проверяет, неизвестный падает только в рантайме. <em>(Антипаттерн, на котором сыплются: «оставлю
+        switch, он же читается»)</em></p>
+    </div>
     <p class="sublead">Как перестать править один метод при каждом новом способе оплаты, скидки или расчёта —
       и почему в C# стратегия почти всегда приходит вместе с DI.</p>
     <p><span class="tag core">основная глава</span></p>
@@ -173,19 +182,100 @@ public sealed class OrderService([FromKeyedServices] Func&lt;CustomerType, IPric
     <p>Это и есть проверяемый факт «стратегия используется постоянно»: перечисленные интерфейсы — часть платформы,
       и приложение подставляет в них свои реализации, даже не называя это паттерном.</p>
 
+    <h2>Как это выглядит в реальном проде</h2>
+    <p>В рабочем проекте стратегий не три, а десяток, и добавляют их разные люди в разное время. Главная
+      работа здесь — не написать интерфейс, а <strong>собрать регистрации так, чтобы выбор нельзя было
+      перепутать</strong>. Ниже три уровня, и все числа взяты из прогона
+      <code>dotnet run --project scripts/probe/DiProbe</code> (33 проверки, расхождений нет).</p>
+
+    <h3>Уровень 1. Руками: строки регистраций</h3>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddScoped&lt;IPricingStrategy, CardStrategy&gt;();           // первая реализация
+builder.Services.AddScoped&lt;IPricingStrategy, CashStrategy&gt;();           // вторая регистрация подряд
+var strategy = provider.GetRequiredService&lt;IPricingStrategy&gt;();       // resolve без ключа</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Прогон: тихая подмена вместо ошибки</span>
+      <p>Стенд дал ровно это: <code>GetRequiredService&lt;IPricingStrategy&gt;()</code> вернул
+        <strong>CashStrategy</strong> — последнюю зарегистрированную. Контейнер не упал и ничего не
+        предупредил. Обе реализации при этом живы: <code>GetServices&lt;IPricingStrategy&gt;()</code> вернул
+        <strong>2</strong> штуки. То есть «руками и без ключа» — это выбор, который не проверяют ни
+        компилятор, ни контейнер.</p>
+    </div>
+
+    <h3>Уровень 2. Scrutor: скан сборки</h3>
+    <p>Когда стратегии — это подключаемые модули (скидки, способы доставки, форматы экспорта), регистрации
+      вручную не пишут: одна строка скана находит все реализации контракта в сборке.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.Scan(scan =&gt; scan                                   // Scan — расширение Scrutor
+    .FromAssemblyOf&lt;IPricingStrategy&gt;()                                // сборка, где живут стратегии
+    .AddClasses(c =&gt; c.AssignableTo&lt;IPricingStrategy&gt;())               // все классы-реализации контракта
+    .AsImplementedInterfaces()                                        // каждая — под своим интерфейсом
+    .WithScopedLifetime());                                           // время жизни как у scoped</code></pre>
+    </div>
+    <p>Прогон: скан нашёл <strong>3</strong> реализации — ровно те, что лежат в сборке. Новый класс стратегии
+      после этого не требует правки регистраций вообще. Но одиночный
+      <code>GetRequiredService&lt;IPricingStrategy&gt;()</code> после скана ведёт себя так же тихо: отдаёт
+      последнюю в порядке обхода. Поэтому к скану добавляют <em>выбор по ключу</em> — руками, через словарь:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var found = provider.GetServices&lt;IPricingStrategy&gt;();             // все регистрации контракта
+var byKey = found.ToDictionary(s =&gt; s.Kind, s =&gt; s);              // словарь «ключ → стратегия»
+var strategy = byKey["card"];                                   // выбор по ключу, который пришёл в данных</code></pre>
+    </div>
+    <p>Прогон: словарь по ключу работает, а неизвестный ключ падает <strong>явно</strong> —
+      <code>KeyNotFoundException</code>. Это уже лучше тихой подмены: ошибка видна в логах и в тестах.</p>
+
+    <h3>Уровень 3. Keyed services: ключ встроен в контейнер (.NET 8+)</h3>
+    <p>Начиная с .NET 8 ключи есть в стандартном контейнере — словарь и резолвер писать не нужно.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddKeyedScoped&lt;IPricingStrategy, CardStrategy&gt;("card");   // ключ "card" → карта
+builder.Services.AddKeyedScoped&lt;IPricingStrategy, CashStrategy&gt;("cash");   // ключ "cash" → наличные
+var strategy = provider.GetRequiredKeyedService&lt;IPricingStrategy&gt;("card"); // выбор по ключу</code></pre>
+    </div>
+    <p>Когда ключ известен заранее, он зашивается атрибутом прямо в конструктор потребителя — и сервис
+      перестаёт знать про контейнер:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class KeyedCheckout([FromKeyedServices("card")] IPricingStrategy strategy) // ключ в конструкторе
+{
+    public IPricingStrategy Strategy { get; } = strategy;         // контейнер подставил нужную стратегию
+}</code></pre>
+    </div>
+    <p>Прогон подтвердил обе формы: ключ возвращает именно ту реализацию (<code>CardStrategy</code>), а
+      атрибут <code>[FromKeyedServices]</code> подставляет её в параметр конструктора. Неизвестный ключ
+      (<code>"crypto"</code>) даёт <code>InvalidOperationException</code> — ошибка тоже явная.</p>
+
+    <h3>Тот же скан в Autofac</h3>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var builder = new ContainerBuilder();                                    // сборщик Autofac
+builder.RegisterAssemblyTypes(typeof(IPricingStrategy).Assembly)        // скан сборки стратегий
+    .AssignableTo&lt;IPricingStrategy&gt;()                                   // все реализации контракта
+    .AsImplementedInterfaces()                                          // регистрируем под интерфейсом
+    .InstancePerLifetimeScope();                                        // время жизни = scoped</code></pre>
+    </div>
+    <p>Прогон: Autofac нашёл те же <strong>3</strong> стратегии, что и Scrutor, — поведение одинаковое,
+      различается только API. Версии пакетов зафиксированы в стенде: Scrutor 4.2.2, Autofac 8.1.1.</p>
+
+    <h3>Чем за это платишь</h3>
+    <ul>
+      <li><strong>Ключ не проверяется компилятором.</strong> <code>"card"</code> — это строка: переименовали
+        ключ в одном месте и забыли в другом — узнаете в рантайме (<code>InvalidOperationException</code>
+        или <code>KeyNotFoundException</code>, оба проверены прогоном).</li>
+      <li><strong>Скан цепляет всё, что реализует контракт.</strong> Тестовый двойник, лежащий в той же
+        сборке, тоже попадёт в набор — это видно по количеству в прогоне.</li>
+      <li><strong>Одиночный resolve молчит.</strong> И после скана, и после двух ручных регистраций
+        <code>GetRequiredService</code> вернул последнюю реализацию; если выбор не по ключу, баг проявится
+        только на конкретных данных.</li>
+      <li><strong>Keyed services — только .NET 8+.</strong> В проектах на .NET 6/7 остаются словарь или
+        фабрика (уровень 2). Это ограничение версии платформы, а не свойство паттерна.</li>
+    </ul>
+
     <div class="box note">
-      <span class="t">Статистика: насколько часто</span>
-      <p><strong>Оценка:</strong> присутствует примерно в <strong>90 %</strong> .NET-проектов и занимает
-        <strong>~30 %</strong> от всех применений паттернов (если принять сумму за 100 %).</p>
-      <ul>
-        <li><strong>Факт, который объясняет цифру:</strong> стратегия встроена в платформу —
-          <code>IComparer&lt;T&gt;</code>, <code>IEqualityComparer&lt;T&gt;</code>, <code>IOutputFormatter</code>,
-          <code>ILoggerProvider</code>. Вы используете её в любом проекте, где сортируете или настраиваете
-          сериализацию.</li>
-        <li><strong>Почему доля такая высокая:</strong> в C# стратегия — самый дешёвый паттерн: интерфейс и
-          регистрация в DI. Она появляется даже без осознанного решения «применим паттерн».</li>
-        <li><strong>Оговорка:</strong> это оценка пропорции, а не измерение (см. главу 1).</li>
-      </ul>
+      <span class="t">Что здесь проверено, а что нет</span>
+      <p>Проверено прогоном <code>DiProbe</code>: порядок регистраций и тихий выбор последней, скан сборки
+        в Scrutor и Autofac, словарь по ключу с <code>KeyNotFoundException</code>, keyed services с
+        <code>[FromKeyedServices]</code> и <code>InvalidOperationException</code> на неизвестном ключе.
+        Не проверялось: производительность резолва на десятках стратегий — в книге по этому поводу нет ни
+        одной цифры, и придумывать её не буду.</p>
     </div>
 
     <h2>Когда стратегия не нужна</h2>
@@ -203,10 +293,39 @@ public sealed class OrderService([FromKeyedServices] Func&lt;CustomerType, IPric
       <thead><tr><th></th><th>Кто отвечает за «что делать»</th><th>Кто создаёт объекты</th></tr></thead>
       <tbody>
         <tr><td><strong>Стратегия</strong></td><td>Выбранная реализация алгоритма</td><td>Кто-то снаружи (DI)</td></tr>
-        <tr><td><strong>Фабрика</strong></td><td>Вызывающий код</td><td>Фабрика (глава 3)</td></tr>
-        <tr><td><strong>Декоратор</strong></td><td>Обёрнутая реализация + дополнительное поведение</td><td>Кто-то снаружи (глава 4)</td></tr>
+        <tr><td><strong>Фабрика</strong></td><td>Вызывающий код</td><td>Фабрика (глава 4)</td></tr>
+        <tr><td><strong>Декоратор</strong></td><td>Обёрнутая реализация + дополнительное поведение</td><td>Кто-то снаружи (глава 5)</td></tr>
       </tbody>
     </table>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем стратегия отличается от фабрики?»</strong> — стратегия подменяет <em>алгоритм</em>,
+        фабрика занимается <em>созданием</em> объектов; в DI они часто встречаются вместе, но отвечают на
+        разные вопросы.</li>
+      <li><strong>«Почему выбор стратегии выносят из бизнес-метода?»</strong> — метод перестаёт расти с каждым
+        вариантом и его ветки тестируются по отдельности; выбор становится отдельной ответственностью.</li>
+      <li><strong>«Что даёт <code>IEnumerable&lt;T&gt;</code> после скана сборки?»</strong> — набор всех
+        реализаций контракта; адресно выбрать одну из них по нему нельзя, нужен ключ или словарь.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Реализаций три, новая появляется раз в год. Ставите скан сборки или три строки
+        регистраций?»</strong> <span class="tag lead">Middle</span> — три строки: скан окупается, когда
+        реализаций много или они приходят модулями, а иначе это лишняя зависимость и невидимый список.
+        <br><em>Добивка:</em> «что изменится, если проект разбивают на модули» — тогда скан становится
+        единственным способом не править хост при добавлении модуля.</li>
+      <li><strong>«В проде посчиталась не та скидка, в логах ошибок нет. С чего начнёте?»</strong>
+        <span class="tag core">Senior</span> — с регистраций: при двух регистрациях подряд контейнер молча
+        отдаёт последнюю, поэтому проверяют выбор по ключу и наличие ключа для каждого типа клиента.
+        <br><em>Добивка:</em> «как сделать такую ошибку видимой заранее» — тест, который требует стратегию
+        для каждого значения перечисления.</li>
+    </ol>
 
     <div class="box gold">
       <span class="t">★ Что запомнить из главы</span>
@@ -218,7 +337,8 @@ public sealed class OrderService([FromKeyedServices] Func&lt;CustomerType, IPric
         <li>Признак, что паттерн оправдан: <strong>новый вариант требует правки существующего кода</strong> и
           мешает тестам.</li>
         <li>В .NET стратегия — почти всегда интерфейс + DI; для простых случаев хватает делегата.</li>
-        <li>Оценка: ~90 % проектов, ~30 % от всех использований паттернов.</li>
+        <li>Выбор по ключу обязателен: без него контейнер молча отдаёт <strong>последнюю</strong> регистрацию
+          (проверено прогоном <code>DiProbe</code>).</li>
       </ul>
     </div>
 

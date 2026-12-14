@@ -19,6 +19,16 @@
   <div class="chapter">
     <div class="part">Паттерны · Часть II · Шесть паттернов на каждый день</div>
     <h1>Глава 4. Фабрика: почему <code>new HttpClient()</code> — ловушка</h1>
+    <div class="box gold">
+      <span class="t">Как это спросят на интервью</span>
+      <p><strong>Вопрос:</strong> «Фоновому воркеру нужен <code>DbContext</code>. Как его получите и почему не
+        внедрите сам контекст?»</p>
+      <p><strong>Фокус ответа:</strong> контекст — scoped, воркер — singleton; в singleton попадает
+        <em>фабрика</em> (<code>IDbContextFactory</code> или <code>IServiceScopeFactory</code>), и каждый
+        контекст живёт ровно одну операцию, а <code>using</code> его освобождает.
+        <em>(Антипаттерн, на котором сыплются: «внедрю <code>DbContext</code> в конструктор воркера — он же
+        один раз создаётся»)</em></p>
+    </div>
     <p class="sublead">«Спрятать создание и время жизни» — это два конкретных решения, которые потребитель
       перестаёт принимать сам: <em>что именно</em> создать и <em>как долго</em> объект живёт. В .NET цена
       ошибки в каждом из них видна на двух классических авариях.</p>
@@ -516,18 +526,83 @@ public sealed class NotificationFactory(IEnumerable&lt;INotificationSender&gt; s
     <p>Здесь фабрика — тонкая: она лишь <em>выбирает</em> из уже собранных контейнером реализаций. Логика
       отправки остаётся в стратегиях (глава 2) — и это нормальное сочетание паттернов.</p>
 
+    <h2>Как это выглядит в реальном проде</h2>
+    <p>В главе уже разобраны две платформенные фабрики — <code>IHttpClientFactory</code> и
+      <code>IDbContextFactory&lt;T&gt;</code>. Но в проекте остаётся третий случай: своя фабрика там, где
+      контейнер не умеет то, что нужно. Ниже три уровня, все числа — из прогона
+      <code>dotnet run --project scripts/probe/DiProbe</code> (33 проверки, расхождений нет).</p>
+
+    <h3>Уровень 1. Руками: фабричный делегат в регистрации</h3>
+    <p>Первое, что приходит в голову, — попросить у контейнера <code>Func&lt;T&gt;</code>: «дай мне функцию,
+      которая создаст объект». Стандартный контейнер так не умеет.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var factory = provider.GetRequiredService&lt;Func&lt;Leaf&gt;&gt;();   // просим делегат-фабрику
+// прогон: InvalidOperationException — контейнер не выводит Func&lt;T&gt; сам</code></pre>
+    </div>
+    <p>Работает только явная регистрация — и тогда фабрика становится строкой в конфигурации:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddTransient&lt;Leaf&gt;();                              // что будет создавать фабрика
+builder.Services.AddScoped&lt;Func&lt;Leaf&gt;&gt;(sp =&gt;                          // регистрируем сам делегат
+    () =&gt; sp.GetRequiredService&lt;Leaf&gt;());                           // каждый вызов — новый Leaf</code></pre>
+    </div>
+
+    <h3>Уровень 2. Фабрика времени жизни: <code>IServiceScopeFactory</code></h3>
+    <p>Второй случай — singleton, которому нужен scoped-объект. Универсальная фабрика для этого встроена в
+      контейнер и доступна из корня всегда:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var scopeFactory = provider.GetRequiredService&lt;IServiceScopeFactory&gt;();  // есть всегда, без регистрации
+using var scope = scopeFactory.CreateScope();                            // своя граница владения
+var leaf = scope.ServiceProvider.GetRequiredService&lt;Leaf&gt;();             // scoped-экземпляр этого scope</code></pre>
+    </div>
     <div class="box note">
-      <span class="t">Статистика: насколько часто</span>
-      <p><strong>Оценка:</strong> ~<strong>85 %</strong> проектов и <strong>~25 %</strong> от всех применений
-        паттернов.</p>
-      <ul>
-        <li><strong>Факт:</strong> <code>ILoggerFactory</code> и <code>IHttpClientFactory</code> входят в
-          стандартный набор ASP.NET Core — фабрика используется в любом проекте с логгированием и HTTP-вызовами,
-          то есть почти везде.</li>
-        <li><strong>Почему не 100 %:</strong> часть проектов обходится голым <code>IServiceProvider</code> или
-          вообще без DI (консольные утилиты).</li>
-        <li><strong>Оговорка:</strong> оценка пропорции, а не измерение (глава 1).</li>
-      </ul>
+      <span class="t">Прогон: два scope — два экземпляра, и оба освобождены</span>
+      <p>Стенд создал два scope подряд: идентификаторы разные (<code>0f2c33</code> против
+        <code>b7e95a</code>), то есть каждый scope получил свой <code>Leaf</code>. После выхода из
+        <code>using</code> флаги <code>Disposed</code> у обоих — <strong>True</strong>: освобождает
+        зависимости именно закрытие scope, а не сборщик мусора.</p>
+    </div>
+
+    <h3>Уровень 3. Autofac: фабрика и ленивость без регистрации</h3>
+    <p>Autofac выводит <code>Func&lt;T&gt;</code> и <code>Lazy&lt;T&gt;</code> сам — это его «неявные
+      связи» (implicit relationship types), отдельная регистрация не нужна.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var leafFactory = scope.Resolve&lt;Func&lt;Leaf&gt;&gt;();   // Autofac выводит фабрику сам
+var a = leafFactory();                           // первый вызов фабрики
+var b = leafFactory();                           // второй вызов фабрики
+var lazy = scope.Resolve&lt;Lazy&lt;Leaf&gt;&gt;();          // ленивая зависимость
+var created = lazy.IsValueCreated;               // до обращения объект не создан</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Прогон: <code>Func&lt;T&gt;</code> — не всегда «новый объект»</span>
+      <p>В стенде <code>Leaf</code> зарегистрирован как <code>InstancePerLifetimeScope</code>, и два вызова
+        <code>leafFactory()</code> вернули <strong>тот же</strong> экземпляр (<code>0cb7e7 = 0cb7e7</code>):
+        фабрика уважает время жизни регистрации. <code>Lazy&lt;T&gt;</code> ведёт себя как обещано:
+        <code>IsValueCreated</code> до обращения — <strong>False</strong>, после — <strong>True</strong>.</p>
+    </div>
+
+    <h3>Чем за это платишь</h3>
+    <ul>
+      <li><strong>Зарегистрированный руками <code>Func&lt;T&gt;</code> — это Service Locator.</strong>
+        <code>sp.GetRequiredService</code> внутри делегата прячет зависимость от контейнера: по конструктору
+        потребителя уже не видно, что ему нужно.</li>
+      <li><strong>Scope нужно не забыть закрыть.</strong> В прогоне <code>Disposed</code> стал
+        <code>True</code> только после выхода из <code>using</code>; забытый scope = неосвобождённый
+        scoped-объект.</li>
+      <li><strong>Autofac-фабрика следует времени жизни регистрации.</strong> С
+        <code>InstancePerLifetimeScope</code> <code>Func&lt;T&gt;</code> вернул тот же экземпляр — это доступ
+        к scoped-объекту, а не «новая фабрика каждый раз».</li>
+      <li><strong>Политики устойчивости — тоже часть регистрации фабрики.</strong> В главе 4 они надеваются
+        на именованного клиента (<code>AddStandardResilienceHandler</code>); поведение ретраев и
+        предохранителя измерено в стенде <code>scripts/probe/ResilienceProbe</code> и разобрано в главе 27.</li>
+    </ul>
+
+    <div class="box note">
+      <span class="t">Что здесь проверено, а что нет</span>
+      <p>Проверено прогоном <code>DiProbe</code>: <code>Func&lt;T&gt;</code> не резолвится в Microsoft DI без
+        регистрации; <code>IServiceScopeFactory</code> даёт новый scoped-экземпляр на scope и освобождает его
+        при закрытии; Autofac резолвит <code>Func&lt;T&gt;</code> и <code>Lazy&lt;T&gt;</code> без регистрации,
+        а <code>Lazy&lt;T&gt;</code> создаёт объект при первом обращении. Поведение политик устойчивости
+        измерялось другим прогоном — оно приведено выше по главе; в <code>DiProbe</code> его нет.</p>
     </div>
 
     <h2>Когда фабрика не нужна</h2>
@@ -539,6 +614,38 @@ public sealed class NotificationFactory(IEnumerable&lt;INotificationSender&gt; s
       <li><strong>«Фабрика на будущее»:</strong> если вариант один и не планируется второй, это лишний код.</li>
     </ul>
 
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем фабрика отличается от стратегии?»</strong> — фабрика отвечает за <em>создание</em>
+        объекта и его время жизни, стратегия — за <em>выбор алгоритма</em>; часто они соседствуют, но
+        вопросы решают разные.</li>
+      <li><strong>«Почему <code>new HttpClient()</code> на каждый вызов — авария?»</strong> — каждый экземпляр
+        тянет свой обработчик и соединения; при потоке вызовов сокеты исчерпываются, а
+        <code>IHttpClientFactory</code> переиспользует обработчики из пула.</li>
+      <li><strong>«Зачем <code>IDbContextFactory&lt;T&gt;</code>, если контекст и так есть в DI?»</strong> —
+        контекст scoped, а фоновая служба singleton; фабрика отдаёт новый контекст на операцию и не хранит
+        его в себе.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«<code>IHttpClientFactory</code> уже подключён. Нужна ли проекту ещё одна своя
+        фабрика?»</strong> <span class="tag lead">Middle</span> — только если объект нужно создать по
+        <em>данным</em> или дать ему своё время жизни; «на всякий случай» фабрика добавляет слой без пользы.
+        <br><em>Добивка:</em> «как отличить фабрику от Service Locator» — фабрика возвращает объект по
+        входным данным, а не достаёт произвольные зависимости из контейнера.</li>
+      <li><strong>«В singleton-воркере нужен scoped-репозиторий, а <code>IDbContextFactory</code> тут ни при
+        чём. Ваше решение?»</strong> <span class="tag core">Senior</span> — внедрить
+        <code>IServiceScopeFactory</code>, создавать scope на единицу работы и получать репозиторий из него;
+        <code>using</code> закрывает scope и освобождает зависимости.
+        <br><em>Добивка:</em> «что будет, если scope не закрыть» — scoped-объект не освободится: в прогоне
+        <code>Disposed</code> становится <code>True</code> только после выхода из <code>using</code>.</li>
+    </ol>
+
     <div class="box gold">
       <span class="t">★ Что запомнить из главы</span>
       <ul>
@@ -546,8 +653,8 @@ public sealed class NotificationFactory(IEnumerable&lt;INotificationSender&gt; s
         <li><code>new HttpClient()</code> на каждый вызов → исчерпание сокетов; решение —
           <code>IHttpClientFactory</code>.</li>
         <li>Scoped-объект в singleton-сервисе → <code>IDbContextFactory</code>/<code>IServiceScopeFactory</code>.</li>
-        <li>В DI контейнер сам является фабрикой: своя фабрика нужна только там, где контейнер бессилен.</li>
-        <li>Оценка: ~85 % проектов, ~25 % от всех использований паттернов.</li>
+        <li>В DI контейнер сам является фабрикой: своя фабрика нужна только там, где контейнер бессилен —
+          <code>Func&lt;T&gt;</code> он сам не выводит (проверено прогоном).</li>
       </ul>
     </div>
 
