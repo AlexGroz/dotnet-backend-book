@@ -19,6 +19,17 @@
   <div class="chapter">
     <div class="part">Паттерны · Часть II · Шесть паттернов на каждый день</div>
     <h1>Глава 5. Декоратор: добавить поведение, не меняя класс</h1>
+    <div class="box gold">
+      <span class="t">Как это спросят на интервью</span>
+      <p><strong>Вопрос:</strong> «Репозиторий нужен с кэшем и логированием. Как добавите, не меняя сам
+        класс?»</p>
+      <p><strong>Фокус ответа:</strong> обёртки того же интерфейса (<code>IProductRepository</code>),
+        надетые регистрацией — руками через фабричную лямбду или одной строкой
+        <code>Decorate&lt;IProductRepository, CachedProductRepository&gt;()</code>; порядок слоёв задаёт
+        порядок строк регистрации. <em>(Антипаттерн, на котором сыплются: «зарегистрирую декоратор как
+        <code>AddScoped&lt;IProductRepository, CachedProductRepository&gt;()</code>» — контейнер уходит по
+        кругу и падает с cyclic dependency)</em></p>
+    </div>
     <p class="sublead">Кэш, логи, метрики и ретраи поверх готового сервиса — без правки этого сервиса и без
       «класса на каждую комбинацию».</p>
     <p><span class="tag core">основная глава</span></p>
@@ -338,18 +349,66 @@ builder.Services.AddHttpClient("payments")                                      
       </tbody>
     </table>
 
+    <h2>Как это выглядит в реальном проде</h2>
+    <p>Ручную обёртку (фабричную лямбду <code>new CachedProductRepository(...)</code>) глава уже показала.
+      В проекте декораторов обычно два-три, и порядок слоёв — это то, что нельзя доверять памяти.
+      Ниже два способа написать его явно; все числа — из прогона
+      <code>dotnet run --project scripts/probe/DiProbe</code> (33 проверки, расхождений нет). В стенде
+      контракт назван <code>IPriceCalculator</code> (чтобы не тащить базу), порядок слоёв тот же.</p>
+
+    <h3>Уровень 1. Scrutor: <code>Decorate</code> вместо ручной обёртки</h3>
+    <p>Scrutor 4.2.2 даёт расширение <code>Decorate</code>: декоратор описывается отдельной строкой и не
+      требует переписывать фабрику базовой регистрации.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddScoped&lt;IPriceCalculator, EfPriceCalculator&gt;();        // базовая регистрация
+builder.Services.Decorate&lt;IPriceCalculator, CachedPriceCalculator&gt;();    // первый Decorate — ближе к базе
+builder.Services.Decorate&lt;IPriceCalculator, LoggingPriceCalculator&gt;();   // второй Decorate — снаружи</code></pre>
+    </div>
     <div class="box note">
-      <span class="t">Статистика: насколько часто</span>
-      <p><strong>Оценка:</strong> ~<strong>60 %</strong> проектов и <strong>~15 %</strong> от всех применений
-        паттернов.</p>
-      <ul>
-        <li><strong>Факт:</strong> каждый, кто работал с файлами или сжатием, использовал декоратор —
-          <code>GZipStream</code> и <code>CryptoStream</code> устроены именно так.</li>
-        <li><strong>Почему ниже стратегии и фабрики:</strong> свой декоратор пишут реже: он нужен, когда появляется
-          <em>сквозная</em> задача (кэш, логи) поверх готового интерфейса. Плюс мешает «толстый» интерфейс — тогда
-          сначала нужен ISP (разделение интерфейсов).</li>
-        <li><strong>Оговорка:</strong> оценка пропорции, а не измерение (глава 1).</li>
-      </ul>
+      <span class="t">Прогон: порядок строк <code>Decorate</code> = порядок вызовов</span>
+      <p>Снаружи оказался <strong>LoggingPriceCalculator</strong> — тот, что объявлен <em>последним</em>.
+        Журнал вызовов стенда показывает, кто кого обернул:</p>
+      <pre><code class="language-text">первый вызов:  log:begin &gt; cache:miss &gt; ef &gt; log:end
+второй вызов:  log:begin &gt; cache:hit &gt; log:end      ← в EfPriceCalculator уже не дошли</code></pre>
+      <p>Оба вызова вернули одно и то же значение (<code>1000 == 1000</code>): декоратор добавил поведение,
+        но не поменял результат.</p>
+    </div>
+    <p>Это и есть главная ловушка <code>Decorate</code>: <em>«кто оказался снаружи» решает порядок строк</em>.
+      Если переставить два <code>Decorate</code> местами, кэш окажется снаружи логирования, и в журнал
+      начнут попадать только промахи. Порядок, который важен бизнесу, стоит закрепить тестом.</p>
+
+    <h3>Способ 2. Autofac: <code>RegisterDecorator</code></h3>
+    <p>В Autofac декоратор — тоже отдельная регистрация:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">cb.RegisterType&lt;EfPriceCalculator&gt;().As&lt;IPriceCalculator&gt;().InstancePerLifetimeScope();  // база
+cb.RegisterDecorator&lt;LoggingPriceCalculator, IPriceCalculator&gt;();                       // декоратор поверх IPriceCalculator</code></pre>
+    </div>
+    <p>Прогон: <code>scope.Resolve&lt;IPriceCalculator&gt;()</code> вернул
+      <strong>LoggingPriceCalculator</strong>, а скан сборки Autofac нашёл те же <strong>3</strong>
+      реализации стратегий, что и Scrutor, — контейнеры дают одинаковый результат разными вызовами.</p>
+
+    <h3>Чем за это платишь</h3>
+    <ul>
+      <li><strong>Порядок слоёв не виден в коде класса.</strong> Он живёт в регистрациях; «кэш до
+        логирования» и «кэш после» — разные системы. Лечится тестом на порядок вызовов (как в стенде:
+        журнал <code>log:begin &gt; cache:miss &gt; ef &gt; log:end</code>).</li>
+      <li><strong>Декоратор должен знать только интерфейс.</strong> Как только в <code>inner</code> появится
+        конкретный класс <code>EfPriceCalculator</code>, цепочка перестанет собираться из других
+        реализаций — подменить базу будет нельзя.</li>
+      <li><strong>Второй контейнер — это ещё одна зависимость.</strong> Autofac даёт <code>Func&lt;T&gt;</code>,
+        <code>Lazy&lt;T&gt;</code> и <code>RegisterDecorator</code> из коробки, но captive dependency он сам не
+        ловит: в прогоне singleton, взявший scoped-аналог, не упал (<code>5c298d = 5c298d</code>), тогда
+        как стандартный контейнер с <code>ValidateScopes</code> такую ошибку ловит (глава 15).</li>
+    </ul>
+
+    <div class="box note">
+      <span class="t">Что здесь проверено</span>
+      <p>Прогоном <code>DiProbe</code>: Scrutor 4.2.2 — <code>Decorate</code> снаружи ставит последний
+        объявленный декоратор, первый вызов проходит всю цепочку, второй берёт значение из кэша; Autofac
+        8.1.1 — <code>RegisterDecorator</code> надевает декоратор, скан сборки находит три стратегии; в
+        Autofac captive dependency не ловится автоматически. Циклическая зависимость от
+        <code>AddScoped&lt;IProductRepository, CachedProductRepository&gt;()</code> и явный выбор
+        <code>inner</code> по ключу проверены выше по главе отдельным прогоном.</p>
     </div>
 
     <h2>Когда декоратор не нужен</h2>
@@ -362,6 +421,43 @@ builder.Services.AddHttpClient("payments")                                      
         задаётся в DI-регистрации, это станет источником ошибок. Иногда честнее явный сервис-оркестратор.</li>
     </ul>
 
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем декоратор отличается от адаптера и прокси?»</strong> — у всех обёртка и делегирование,
+        различает <em>цель</em>: декоратор добавляет поведение, адаптер переводит один интерфейс в другой,
+        прокси контролирует доступ.</li>
+      <li><strong>«Почему декоратор реализует тот же интерфейс, а не наследует класс?»</strong> — наследование
+        привязывает к конкретной реализации и даёт «класс на каждую комбинацию»; один и тот же декоратор
+        работает поверх любого объекта этого интерфейса.</li>
+      <li><strong>«Где декоратор уже есть в .NET?»</strong> — <code>Stream</code> (<code>GZipStream</code>,
+        <code>CryptoStream</code>), <code>DelegatingHandler</code> в конвейере <code>HttpClient</code>.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Два декоратора, кэш и логи. Какой окажется снаружи и почему?»</strong>
+        <span class="tag lead">Middle</span> — тот, что объявлен <em>последним</em>: в прогоне с
+        <code>Decorate&lt;IPriceCalculator, CachedPriceCalculator&gt;()</code>, затем
+        <code>Decorate&lt;IPriceCalculator, LoggingPriceCalculator&gt;()</code> снаружи оказался
+        <code>LoggingPriceCalculator</code>, и журнал был <code>log:begin &gt; cache:miss &gt; ef &gt;
+        log:end</code>.
+        <br><em>Добивка:</em> «как зафиксировать нужный порядок, чтобы перестановка строк его не сломала» —
+        тестом на последовательность вызовов (журнал, как в стенде) или явной фабрикой с комментарием.</li>
+      <li><strong>«Написали <code>AddScoped&lt;IProductRepository, CachedProductRepository&gt;()</code> вместо
+        фабрики. Что произойдёт?»</strong> <span class="tag core">Senior</span> — контейнер начнёт строить
+        декоратор, прося у себя тот же интерфейс, и уйдёт по кругу: прогон дал
+        <code>InvalidOperationException: A circular dependency was detected for the service of type
+        'IProductRepository'</code> с цепочкой <code>IProductRepository(CachedProductRepository) -&gt;
+        IProductRepository</code>.
+        <br><em>Добивка:</em> «как разорвать круг» — назвать в фабрике конкретный класс
+        (<code>EfProductRepository</code>) или ключ (<code>GetRequiredKeyedService&lt;IProductRepository&gt;("ef")</code>),
+        а не тот же интерфейс.</li>
+    </ol>
+
     <div class="box gold">
       <span class="t">★ Что запомнить из главы</span>
       <ul>
@@ -370,7 +466,6 @@ builder.Services.AddHttpClient("payments")                                      
         <li>В .NET декоратор — это <code>Stream</code> и <code>DelegatingHandler</code>; вы пользуетесь им, даже не
           замечая.</li>
         <li>Отличие от адаптера/прокси/фасада — в <strong>цели</strong>, а не в структуре.</li>
-        <li>Оценка: ~60 % проектов, ~15 % от всех использований паттернов.</li>
       </ul>
     </div>
 
