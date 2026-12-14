@@ -19,6 +19,16 @@
   <div class="chapter">
     <div class="part">Паттерны · Часть II · Шесть паттернов на каждый день</div>
     <h1>Глава 6. Цепочка обязанностей: как устроен конвейер ASP.NET Core</h1>
+    <div class="box gold">
+      <span class="t">Как это спросят на интервью</span>
+      <p><strong>Вопрос:</strong> «Из чего состоит конвейер ASP.NET Core и что произойдёт, если поставить
+        <code>UseAuthentication</code> после <code>UseAuthorization</code>?»</p>
+      <p><strong>Фокус ответа:</strong> middleware — звено цепочки с <code>RequestDelegate next</code>;
+        порядок регистрации = порядок выполнения, поэтому аутентификация должна стоять до авторизации, а
+        обработка ошибок — раньше всех. <em>(Антипаттерн, на котором сыплются: «соберу проверки через
+        <code>IEnumerable&lt;ICheck&gt;</code> — это же цепочка»: список звенья не связывает, и отказ
+        первого не остановит цикл)</em></p>
+    </div>
     <p class="sublead">Последовательность обработчиков, где каждый решает: обработать самому, прервать или
       передать дальше. Именно так работает каждый запрос в ASP.NET Core.</p>
     <p><span class="tag core">основная глава</span></p>
@@ -223,17 +233,80 @@ app.MapGet("/orders/{id:int}", …);                                            
       </tbody>
     </table>
 
+    <h2>Как это выглядит в реальном проде</h2>
+    <p>В главе цепочка собрана руками (<code>SetNext</code>) и показана платформенная — middleware. В проекте
+      звенья приходят <em>из контейнера</em> и часто — из библиотеки. Все числа ниже — из прогона
+      <code>dotnet run --project scripts/probe/MediatorProbe</code> (17 проверок, расхождений нет).</p>
+
+    <h3>Уровень 1. Звенья из контейнера: список — ещё не цепочка</h3>
+    <p>Первое, что делают со звеньями, — регистрируют их в DI и просят у контейнера все сразу:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddScoped&lt;IOrderCheck, LimitCheck&gt;();        // звено 1 — в порядке регистрации
+builder.Services.AddScoped&lt;IOrderCheck, FraudCheck&gt;();        // звено 2
+builder.Services.AddScoped&lt;IOrderCheck, DuplicateCheck&gt;();    // звено 3
+var checks = provider.GetServices&lt;IOrderCheck&gt;();             // все три, в порядке регистрации</code></pre>
+    </div>
+    <p>Порядок контейнер сохраняет — это проверено в <code>DiProbe</code>: <code>GetServices&lt;T&gt;()</code>
+      вернул обе зарегистрированные реализации в порядке регистрации. Но <code>IEnumerable&lt;T&gt;</code> —
+      это <strong>плоский список</strong>: у звеньев нет ссылки «следующий», и отказ первого не остановит
+      обработку остальных. Чтобы получить цепочку, нужно либо собрать её руками (<code>SetNext</code>, как
+      выше), либо взять библиотеку, которая делает это за вас.</p>
+
+    <h3>Уровень 2. Платформа: middleware</h3>
+    <p>Главный конвейер .NET — это и есть цепочка обязанностей: <code>app.Use(...)</code> принимает
+      <code>next</code>, а звено решает, вызывать его или ответить самому. Что middleware из главы работает
+      на настоящем Kestrel, проверено стендом <code>scripts/probe/RequestIdProbe</code> (глава 21):
+      присланный <code>X-Request-Id</code> возвращается тем же, а без заголовка подставляется свой.</p>
+
+    <h3>Уровень 3. MediatR: цепочка поведений <code>IPipelineBehavior&lt;,&gt;</code></h3>
+    <p>Внутри обработки запроса (не HTTP, а команды) ту же роль играют поведения MediatR 12.4.1 — это
+      звенья цепочки, которые оборачивают обработчик и могут не пустить к нему:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">services.AddMediatR(config =&gt;                                             // регистрация MediatR
+{
+    config.RegisterServicesFromAssembly(typeof(Pipeline).Assembly);     // скан обработчиков в сборке
+    config.AddOpenBehavior(typeof(AuditBehavior&lt;,&gt;));                  // первое поведение — самое внешнее
+    config.AddOpenBehavior(typeof(ValidateBehavior&lt;,&gt;));               // второе поведение — внутри аудита
+});</code></pre>
+    </div>
     <div class="box note">
-      <span class="t">Статистика: насколько часто</span>
-      <p><strong>Оценка:</strong> ~<strong>70 %</strong> проектов и <strong>~20 %</strong> от всех применений
-        паттернов.</p>
-      <ul>
-        <li><strong>Факт:</strong> в <em>любом</em> приложении ASP.NET Core есть конвейер middleware — то есть
-          цепочка обязанностей используется в 100 % веб-приложений, даже если разработчик её не писал.</li>
-        <li><strong>Почему оценка проектов ниже 100 %:</strong> в консольных утилитах, фоновых воркерах и
-          библиотеках конвейера нет; там паттерн встречается только если его написали осознанно.</li>
-        <li><strong>Оговорка:</strong> оценка пропорции, а не измерение (глава 1).</li>
-      </ul>
+      <span class="t">Прогон: порядок поведений и короткое замыкание</span>
+      <p>Стенд отправил команду <code>CreateOrder("alice", 250m)</code> и записал журнал вызовов:</p>
+      <pre><code class="language-text">audit:in &gt; validate &gt; handler &gt; audit:out      ← обычный путь: первое зарегистрированное снаружи
+audit:in &gt; validate                            ← сумма 0: валидация не пустила, handler не вызван</code></pre>
+      <p>Аудит вошёл в обоих случаях, а <code>audit:out</code> во втором нет — поведение-валидация
+        <strong>прервало цепочку</strong>, ровно как звено <code>LimitCheck</code> в ручной версии. Это та же
+        цепочка обязанностей; отличается только то, что звенья собирает библиотека.</p>
+    </div>
+    <p>Ещё из прогона <code>MediatorProbe</code>: <code>IRequestExceptionHandler</code> превращает отказ в
+      результат (<code>Guid.Empty</code>), а исключение самого обработчика доходит до вызывающего
+      (<code>boom</code>) — MediatR его не глотает и не ретраит; обработчики регистрируются transient, а
+      <code>ISender</code> и <code>IPublisher</code> — разные контракты, внедряют только нужный.</p>
+
+    <h3>Чем за это платишь</h3>
+    <ul>
+      <li><strong>Порядок — это порядок строк.</strong> Поменять местами два <code>AddOpenBehavior</code>
+        (или два <code>Decorate</code>) — значит поменять, кто снаружи; в прогоне порядок
+        <code>audit</code> → <code>validate</code> дал журнал <code>audit:in &gt; validate &gt; handler &gt;
+        audit:out</code>.</li>
+      <li><strong>Два конвейера — не один.</strong> Middleware работает с HTTP-запросом
+        (<code>HttpContext</code>), поведения MediatR — с командой внутри обработчика. Логирование запроса
+        в middleware не заменит поведение, и наоборот.</li>
+      <li><strong>Короткое замыкание меняет контракт.</strong> Поведение, не вызвавшее следующего,
+        останавливает обработку не «тихо»: в прогоне валидация бросила
+        <code>MediatRValidationException</code>, а <code>IRequestExceptionHandler</code> перехватил её и
+        вернул <code>Guid.Empty</code> — до вызывающего исключение не дошло. Для исключения самого
+        обработчика перехватчика не было, и оно дошло как есть (<code>boom</code>).</li>
+    </ul>
+
+    <div class="box note">
+      <span class="t">Что здесь проверено</span>
+      <p>Прогоном <code>MediatorProbe</code> (17 проверок): чистый C# — поведения
+        <code>log:in &gt; validate &gt; handler &gt; log:out</code> и короткое замыкание без
+        <code>handler</code>; MediatR 12.4.1 — <code>audit:in &gt; validate &gt; handler &gt;
+        audit:out</code>, отмена обработки (<code>audit:in &gt; validate</code>), обработчики transient,
+        <code>ISender</code>/<code>IPublisher</code>. Порядок <code>GetServices&lt;T&gt;()</code> — прогоном
+        <code>DiProbe</code>. Живой Kestrel — прогоном <code>RequestIdProbe</code> (глава 21).</p>
     </div>
 
     <h2>Когда цепочка не нужна</h2>
@@ -245,6 +318,42 @@ app.MapGet("/orders/{id:int}", …);                                            
         трудноуловимых ошибок. Порядок должен быть виден в одном месте.</li>
     </ul>
 
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем цепочка обязанностей отличается от декоратора?»</strong> — декоратор всегда вызывает
+        вложенный объект и добавляет поведение; звено цепочки может <em>не</em> передать запрос дальше и тем
+        самым выбрать, кто обработает.</li>
+      <li><strong>«Что будет, если middleware не вызовет <code>next</code>?»</strong> — запрос остановится
+        здесь: следующие компоненты не выполнятся, ответ сформирует это звено (так работают короткое
+        замыкание, авторизация, ответ из кэша).</li>
+      <li><strong>«Почему порядок <code>Use...</code> важен?»</strong> — порядок регистрации = порядок
+        выполнения: обработка ошибок ставится раньше всех, аутентификация — до авторизации; иначе звено не
+        увидит исключений или не будет знать, кто пришёл.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Заказ проверяется тремя правилами. Как добавить четвёртое, не трогая существующие?»</strong>
+        <span class="tag lead">Middle</span> — новый класс-звено и одна строка в композиционном корне
+        (<code>limit.SetNext(fraud).SetNext(duplicate).SetNext(newCheck)</code>); порядок проверок виден в
+        одном месте, каждое звено тестируется отдельно.
+        <br><em>Добивка:</em> «а если правила придут из DI списком <code>IEnumerable&lt;ICheck&gt;</code>» —
+        это уже не цепочка: контейнер отдаёт реализации в порядке регистрации, но звенья между собой не
+        связаны, и отказ первого не остановит остальные.</li>
+      <li><strong>«Валидацию команды положили в <code>IPipelineBehavior</code>. Что произойдёт с запросом и
+        что вернётся вызывающему, если сумма нулевая?»</strong> <span class="tag core">Senior</span> —
+        поведение стоит в цепочке снаружи обработчика: в прогоне журнал был
+        <code>audit:in &gt; validate</code>, обработчик не вызывался; исключение валидации перехватил
+        <code>IRequestExceptionHandler</code> и вернул <code>Guid.Empty</code>.
+        <br><em>Добивка:</em> «как сделать, чтобы порядок поведений не сломали перестановкой строк» — порядок
+        задаётся порядком <code>AddOpenBehavior</code> (первое — самое внешнее: <code>audit:in &gt; validate
+        &gt; handler &gt; audit:out</code>), значит его фиксируют тестом на журнал вызовов.</li>
+    </ol>
+
     <div class="box gold">
       <span class="t">★ Что запомнить из главы</span>
       <ul>
@@ -254,7 +363,6 @@ app.MapGet("/orders/{id:int}", …);                                            
         <li>Отличие от декоратора: декоратор <strong>добавляет</strong> поведение, цепочка <strong>выбирает
           обработчика</strong> и может остановить запрос.</li>
         <li>Плюсы: каждый шаг отдельно тестируется, новый шаг не меняет существующие.</li>
-        <li>Оценка: ~70 % проектов, ~20 % от всех использований паттернов (в веб-приложениях — фактически 100 %).</li>
       </ul>
     </div>
 
