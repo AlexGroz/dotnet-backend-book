@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 10 · Строитель: сборка сложных объектов и конфигураций</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="pt09-adapter.html">← Адаптер</a>
+  <span class="booktitle">Паттерны в .NET</span>
+  <a href="pt15-solid.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Паттерны · Часть III. Структурные и порождающие паттерны</div>
+    <h1>Глава 10. Строитель: сборка сложных объектов и конфигураций</h1>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Заказ собирается из восьми полей, и в тесте уже не понять, какой аргумент что
+        значит; при этом хост приложения собирается цепочкой до <code>Build()</code>. Что общего у этих мест и
+        как переписать сборку заказа?»</p>
+      <p><strong>Фокус ответа:</strong> Builder отделяет пошаговую сборку от готового объекта: Fluent Builder с
+        дефолтами и проверкой в <code>Build()</code> — тот же приём, что <code>ConfigurationBuilder</code>,
+        <code>WebApplicationBuilder</code> и <code>ModelBuilder</code> EF Core. Цена — лишняя аллокация самого
+        builder'а (в прогоне 160 Б против 80 Б у конструктора). <em>(Антипаттерн, на котором сыплются: «один
+        готовый builder на все тесты — <code>Build()</code> соберёт то, что осталось от предыдущего»)</em></p>
+    </div>
+    <p class="sublead">Конструктор на восемь параметров читается как шифр: <code>new Order(1, "Анна", "Москва",
+      "new", 100m, null, false, …)</code>. Строитель разворачивает ту же сборку в цепочку
+      <code>WithStatus("paid").WithTotal(1500m).Build()</code>. А ещё этот же паттерн — тот самый
+      <code>builder.Build()</code>, который вы вызываете в каждом <code>Program.cs</code>. Разберём, где он
+      уместен и чем за него платят.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Разминка: идея на пятнадцати строках</h2>
+    <p>Представим, что заказ — это запись с восемью полями. Обычный конструктор выглядит так:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// объект сборки: восемь полей — заголовок, клиент, город, статус, сумма, заметка, оплата, дата
+public sealed record Order(
+    int Id, string Customer, string City, string Status,
+    decimal Total, string? Note, bool IsPaid, DateOnly CreatedAt);
+
+var order = new Order(1, "Анна", "Москва", "new", 100m, null, false, new DateOnly(2024, 1, 10)); // что здесь что?</code></pre>
+    </div>
+    <p>Что такое <code>false</code> и <code>null</code> — приходится вспоминать по порядку параметров, а поменять
+      одно поле, не зная всех остальных, нельзя. Строитель переворачивает сборку: сначала задаём только то, что
+      важно, остальное берётся из дефолтов, а готовый объект возвращает <code>Build()</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var order = new OrderBuilder()                                          // пустой builder — уже валиден
+    .WithTotal(1500m)                                                   // меняем только сумму
+    .WithStatus("paid")                                                 // меняем только статус
+    .Build();                                                           // собрали готовый Order</code></pre>
+    </div>
+    <p>Идея в одной фразе: <strong>сборка сложного объекта отделена от самого объекта</strong>, идёт шагами и
+      заканчивается финальным вызовом, который возвращает готовый результат.</p>
+    <div class="box note">
+      <span class="t">Строитель — это не «объект с сеттерами»</span>
+      <p>Сеттеры меняют уже существующий объект: он может оказаться недостроенным, и кто угодно может изменить его
+        посреди работы. Строитель собирает детали <em>у себя</em>, а <code>Build()</code> проверяет их и выдаёт
+        объект с уже заполненными полями — то есть валидный с первой секунды существования.</p>
+    </div>
+    <h2>Проблема в реальном проекте: «простыня» параметров</h2>
+    <p>В реальном коде заказ — не восемь полей, а восемнадцать: клиент, город доставки, статус, сумма, скидка,
+      комментарий, признак оплаты, дата, менеджер… Дальше начинается то, что видно в каждом легаси-проекте:</p>
+    <ul>
+      <li>конструктор растёт, а порядок аргументов помнит только пара человек в команде;</li>
+      <li>в тестах пишут <code>new Order(0, "x", "", "new", 0m, null, false, default)</code> — половина значений
+        бессмысленна, но обязательна;</li>
+      <li>проверка «сумма не может быть отрицательной» живёт в конструкторе, и непонятно, какой из восьми
+        аргументов виноват;</li>
+      <li>добавили девятое поле — правим все <code>new Order(...)</code> в проекте.</li>
+    </ul>
+    <p>Строитель решает это одним приёмом: у builder'а есть <strong>дефолты</strong> для всех полей, поэтому тест
+      пишет только то, что проверяет, а <code>Build()</code> — единственная точка, где объект проверяется и
+      создаётся.</p>
+    <div class="box tip">
+      <span class="t">Два уровня одной идеи</span>
+      <p><strong>Классический Builder</strong> (GoF) добавляет к сборке <em>директора</em>: он знает порядок шагов
+        и работает с любым конкретным строителем. <strong>Fluent Builder</strong> директора убирает: шаги
+        вызываются цепочкой <code>With…()</code>, и именно этот вариант вы видите в
+        <code>ConfigurationBuilder</code> и <code>WebApplicationBuilder</code>.</p>
+    </div>
+
+    <h2>Fluent Builder: дефолты, шаги и <code>Build()</code> с проверкой</h2>
+    <p>Начнём с объекта сборки и билдера, который даёт валидный заказ без единого шага. Это и есть основа
+      <strong>Test Data Builder</strong>: тест указывает только то, что относится к проверке.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// объект сборки: восемь полей — заголовок, клиент, город, статус, сумма, заметка, оплата, дата
+public sealed record Order(
+    int Id, string Customer, string City, string Status,
+    decimal Total, string? Note, bool IsPaid, DateOnly CreatedAt);
+
+public sealed class OrderBuilder                             // Fluent Builder: дефолты, шаги, валидация
+{
+    private int _id = 1;                                     // дефолт: номер заказа
+    private string _customer = "Анна";                       // дефолт: клиент
+    private string _city = "Москва";                         // дефолт: город
+    private string _status = "new";                          // дефолт: статус
+    private decimal _total = 100m;                           // дефолт: сумма
+    private string? _note;                                   // дефолт: заметки нет
+    private bool _isPaid;                                    // дефолт: не оплачен
+    private DateOnly _createdAt = new(2024, 1, 10);          // дефолт: дата
+
+    public OrderBuilder WithTotal(decimal v) { _total = v; return this; }  // шаг: сумма
+    public OrderBuilder WithStatus(string v) { _status = v; return this; } // шаг: статус
+    public OrderBuilder WithPaid(bool v) { _isPaid = v; return this; }     // шаг: признак оплаты
+    // …остальные пять шагов With… устроены так же
+
+    public Order Build()                                     // финальный шаг: проверка и сборка
+    {
+        if (_total &lt; 0) throw new InvalidOperationException("Total не может быть отрицательным"); // валидация
+        return new Order(_id, _customer, _city, _status, _total, _note, _isPaid, _createdAt); // новый объект
+    }
+}</code></pre>
+    </div>
+    <ul>
+      <li><code>private … = дефолт;</code> — <strong>все поля заполнены сразу</strong>. Это то, что отличает
+        Test Data Builder от «конструктора с опциями»: объект валиден ещё до первого <code>With…</code>.</li>
+      <li><code>WithTotal(decimal v) { _total = v; return this; }</code> — шаг меняет одно поле и возвращает
+        <code>this</code>; именно возврат <code>this</code> делает вызов цепочкой (fluent-интерфейс).</li>
+      <li><code>Build()</code> — <strong>единственное место, где создаётся <code>Order</code></strong>: сюда же
+        переносится проверка инвариантов. Прогон: <code>WithTotal(-5m).Build()</code> даёт
+        <code>InvalidOperationException</code> с сообщением <code>Total не может быть отрицательным</code>.</li>
+      <li><code>return new Order(…)</code> — каждый <code>Build()</code> отдаёт <strong>новый</strong> объект:
+        в прогоне <code>first=100 second=999 same=False</code> — ранее собранный заказ не изменился.</li>
+      <li>Цепочка копий не создаёт: <code>WithTotal</code> вернул тот же объект
+        (<code>ReferenceEquals=True</code>). Это одновременно удобно и ловушка — см. ниже.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Fluent Builder мутабелен: «черновики» — один объект</span>
+      <p><code>var draft1 = builder; var draft2 = builder.WithTotal(5m);</code> — <code>ReferenceEquals</code>
+        истинно: <code>WithTotal</code> не копирует билдер, а меняет его. Снимком состояния является только
+        результат <code>Build()</code>; сам билдер держит последние значения. Отсюда правило: не храните готовый
+        builder в статическом поле «чтобы не создавать каждый раз» — <code>Build()</code> соберёт то, что осталось
+        от предыдущего использования.</p>
+    </div>
+    <div class="box note">
+      <span class="t">Test Data Builder — как читается тест</span>
+      <p>Класс с дефолтами и <code>With…</code> для тестов называется <strong>Test Data Builder</strong>. Тест
+        читается как требование: <code>new OrderBuilder().WithStatus("paid").WithTotal(1500m).Build()</code> —
+        «оплаченный заказ на 1500»; остальные поля намеренно не важны и взяты из дефолтов (в прогоне —
+        <code>customer=Анна</code>).</p>
+    </div>
+
+    <h2>Классический Builder: директор и порядок шагов</h2>
+    <p>В GoF у паттерна два участника: строитель, который умеет собирать детали, и <strong>директор</strong> —
+      он знает, <em>в каком порядке</em> их вызывать. Директор отделяет сценарий сборки от конкретного формата:
+      один и тот же сценарий даёт HTML или простой текст.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">interface IReportBuilder                                     // абстрактный строитель: шаги сборки
+{
+    void Title(string value);                                // шаг 1 — заголовок
+    void Body(string value);                                 // шаг 2 — тело
+    void Footer(string value);                               // шаг 3 — подвал
+    string Build();                                          // финальный шаг — результат
+}
+
+sealed class ReportDirector                                  // директор: один сценарий сборки на всех
+{
+    private readonly IReportBuilder _builder;                // конкретный строитель
+    public ReportDirector(IReportBuilder builder) =&gt; _builder = builder; // строитель приходит снаружи
+    public string Build()                                    // директор сам решает порядок шагов
+    {
+        _builder.Title("Отчёт");                             // сначала заголовок
+        _builder.Body("Продажи выросли");                    // затем тело
+        _builder.Footer("2024");                             // и в конце подвал
+        return _builder.Build();                             // готовый результат
+    }
+}</code></pre>
+    </div>
+    <p>Конкретных строителей два — <code>HtmlReportBuilder</code> (оборачивает детали в теги) и
+      <code>TextReportBuilder</code> (склеивает переводом строки). Директор их не различает, что и показывает
+      прогон:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">ok   | директор задаёт порядок шагов, а не клиент | &lt;h1&gt;Отчёт&lt;/h1&gt;&lt;p&gt;Продажи выросли&lt;/p&gt;&lt;footer&gt;2024&lt;/footer&gt;
+ok   | директор не знает конкретный Builder: тот же сценарий, другой формат | Отчёт / Продажи выросли / 2024</code></pre>
+    </div>
+    <ul>
+      <li><strong>Первая строка</strong> — <code>ReportDirector(new HtmlReportBuilder()).Build()</code>: директор
+        вызвал шаги в порядке <code>Title → Body → Footer</code>, а склейку сделал конкретный строитель.</li>
+      <li><strong>Вторая строка</strong> — тот же директор с <code>TextReportBuilder</code>: сценарий не изменился,
+        формат другой. В этом и смысл директора — <strong>порядок шагов задаёт не клиент</strong>.</li>
+    </ul>
+    <div class="box note">
+      <span class="t">Где директор остаётся в .NET, а где его нет</span>
+      <p>Роль директора в .NET чаще играет метод-фабрика или endpoint, вызывающий шаги строителя в нужном порядке,
+        а не отдельный класс. В <code>ConfigurationBuilder</code> директора нет вообще: источники добавляет
+        клиент цепочкой <code>Add…</code>, и порядок этих вызовов — и есть сценарий.</p>
+    </div>
+    <h2>Цена: аллокации и время</h2>
+    <p>Строитель — это ещё один объект в куче. Прогон измеряет это напрямую:
+      <code>GC.GetAllocatedBytesForCurrentThread()</code> до и после 200 000 сборок, затем делит разницу на число
+      итераций; результат — байты на один собранный объект.</p>
+    <div class="codewrap">
+      <pre><code class="language-text">ok   | аллокации: конструктор с восемью параметрами — одна аллокация | конструктор 80 Б на объект
+ok   | аллокации: Fluent Builder с новым builder'ом на сборку дороже конструктора | builder 160 Б против конструктора 80 Б
+ok   | аллокации: переиспользованный builder добавляет только объект | переиспользованный 80 Б, конструктор 80 Б
+ok   | аллокации: record with даёт копию ценой одного объекта, без builder'а | with 80 Б, конструктор 80 Б
+ok   | время: Fluent Builder медленнее конструктора, но не на порядок | конструктор 18.1 мс, builder 15.5 мс на 200000 сборок</code></pre>
+    </div>
+    <ul>
+      <li><strong>80 Б — размер одного <code>Order</code></strong>: заголовок объекта плюс восемь полей. Сборка
+        через <code>new Order(…)</code> — ровно одна аллокация.</li>
+      <li><strong>160 Б у Fluent Builder</strong>: <code>new OrderBuilder()</code> плюс сам <code>Order</code>.
+        Вторая аллокация — плата за читаемость; она <em>не зависит</em> от длины цепочки: сколько бы ни было
+        <code>With…</code>, builder создаётся один раз на сборку.</li>
+      <li><strong>Переиспользованный builder — снова 80 Б</strong>: если билдер уже есть, <code>Build()</code>
+        добавляет только объект. Но помните ловушку выше: переиспользование допустимо лишь когда вы
+        контролируете, что билдер не «загрязнён» предыдущими шагами.</li>
+      <li><strong><code>record with</code> — тоже 80 Б</strong>: копия записи с изменённым полем стоит столько же,
+        сколько новый объект, и builder'а не требует вовсе.</li>
+      <li><strong>Время — в пределах шума</strong>: 18.1 и 15.5 мс на 200 000 сборок, то есть ~0.08–0.09 мкс на
+        сборку. Замер времени в консольном стенде гуляет от запуска к запуску, поэтому в главе он приводится как
+        факт «порядок величины один», а не как «builder быстрее». Настоящая цена Builder — <em>аллокация</em>
+        (и код), а не процессор.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Где Builder не нужен</span>
+      <ul>
+        <li><strong>Два-три поля</strong> — обычный конструктор или инициализатор объекта
+          (<code>new Order { Total = 1500m }</code>) короче и не аллоцирует builder.</li>
+        <li><strong>Копия с изменением поля</strong> — <code>source with { Total = 200m }</code> у записи или
+          <code>with</code>-выражение: 80 Б против 160 Б, и без класса-билдера в проекте.</li>
+        <li><strong>Горячий путь</strong> (миллионы объектов в секунду) — лишняя аллокация на объект означает лишнее
+          давление на GC; там Builder оправдан только если без него код перестаёт читаться.</li>
+      </ul>
+    </div>
+
+    <h2>Где это работает в .NET</h2>
+    <p>Строитель — один из самых встроенных паттернов платформы: им собираются конфигурация, хост приложения и
+      модель EF Core. Все четыре примера ниже прогнаны стендом.</p>
+    <table>
+      <thead><tr><th>Что</th><th>Что собирает</th><th>Шаги</th><th>Что возвращает <code>Build()</code></th></tr></thead>
+      <tbody>
+        <tr><td><code>ConfigurationBuilder</code></td><td>конфигурацию из источников</td>
+          <td><code>Add…</code>: в прогоне — <code>AddInMemoryCollection</code></td>
+          <td><code>IConfigurationRoot</code> (в прогоне — тип <code>ConfigurationRoot</code>)</td></tr>
+        <tr><td><code>WebApplicationBuilder</code></td><td>хост приложения: сервисы, конфигурацию, конвейер</td>
+          <td><code>builder.Services.Add…</code>, <code>builder.Configuration…</code></td>
+          <td><code>WebApplication</code> — с собранным контейнером в <code>app.Services</code></td></tr>
+        <tr><td><code>ModelBuilder</code> (EF Core)</td><td>модель данных для <code>DbContext</code></td>
+          <td><code>Entity&lt;T&gt;().Property(…).HasMaxLength(…)</code> в <code>OnModelCreating</code></td>
+          <td>метаданные модели: <code>db.Model</code></td></tr>
+        <tr><td><code>StringBuilder</code></td><td>изменяемую строку-буфер</td>
+          <td><code>Append</code>, <code>Insert</code></td>
+          <td>строку <code>ToString()</code> — но это <strong>не</strong> Builder (ниже)</td></tr>
+      </tbody>
+    </table>
+    <div class="box note">
+      <span class="t"><code>StringBuilder</code> — fluent-интерфейс, а не паттерн Builder</span>
+      <p>У <code>StringBuilder</code> тот же синтаксис цепочки, но другой смысл: он <em>изменяет сам себя</em> и не
+        отдаёт готовый объект отдельным шагом. Прогон:
+        <code>ReferenceEquals(sb, sb.Append("Отчёт").Append(' ').Append(2024))</code> — <code>True</code>, строка
+        <code>Отчёт 2024</code>. Это буфер, а не сборка объекта: нет ни дефолтов, ни валидации, ни нового объекта на
+        выходе <code>Build()</code>.</p>
+    </div>
+    <h2>Как это выглядит в реальном проде</h2>
+    <p>В главе строитель собирал заказ. В проекте на том же приёме держится вся инициализация: конфигурация,
+      хост, модель EF Core и правила валидации. Всё ниже прогнано стендом
+      <code>dotnet run --project scripts/probe/BuilderProbe</code> (25 проверок, расхождений нет) на .NET 8,
+      Microsoft.EntityFrameworkCore.Sqlite 8.0.13 и FluentValidation 12.2.0.</p>
+
+    <h3>Уровень 1: <code>ConfigurationBuilder</code> — порядок источников и есть сценарий</h3>
+    <p>Конфигурация в .NET собирается ровно как в главе: шаги <code>Add…</code> добавляют источники,
+      <code>Build()</code> возвращает готовый объект.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var configuration = new ConfigurationBuilder()                    // fluent-интерфейс из BCL
+    .AddInMemoryCollection(new Dictionary&lt;string, string?&gt; { ["Shop:Name"] = "Первый магазин", ["Shop:Currency"] = "EUR" }) // источник №1
+    .AddInMemoryCollection(new Dictionary&lt;string, string?&gt; { ["Shop:Name"] = "Второй магазин" }) // источник №2: перекрывает ключ
+    .Build();                                                     // Build() собирает источники в один объект</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: побеждает последний источник</span>
+      <ul>
+        <li><code>configuration["Shop:Name"]</code> → <code>Второй магазин</code>: источник №2 добавлен позже и
+          перекрыл ключ из №1.</li>
+        <li><code>configuration["Shop:Currency"]</code> → <code>EUR</code>: ключ есть только в №1, он и читается.</li>
+        <li>Тип результата <code>Build()</code> — <code>ConfigurationRoot</code> (реализует
+          <code>IConfigurationRoot</code>).</li>
+      </ul>
+      <p>Отсюда правило прода: порядок <code>Add…</code> — это приоритет. Источник, добавленный последним, побеждает
+        предыдущие — приоритет задаётся порядком вызовов, а не отдельной настройкой.</p>
+    </div>
+
+    <h3>Уровень 2: <code>WebApplicationBuilder</code> — регистрация до <code>Build()</code>, сервис после</h3>
+    <p>Тот самый <code>var builder = WebApplication.CreateBuilder(args);</code> из каждого <code>Program.cs</code> —
+      это Builder: у него есть конфигурация и <code>Services</code> до сборки, а <code>Build()</code> отдаёт
+      приложение с собранным контейнером.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var builder = WebApplication.CreateBuilder(new string[0]);        // тот самый builder из Program.cs
+builder.Configuration.AddInMemoryCollection(new Dictionary&lt;string, string?&gt; { ["Shop:Name"] = "Магазин из хоста" }); // настройка до Build()
+builder.Services.AddSingleton(new ShopSettings(builder.Configuration["Shop:Name"] ?? "?")); // сервис регистрируется до Build()
+var nameBeforeBuild = builder.Configuration["Shop:Name"];        // конфигурация доступна уже у строителя
+await using var app = builder.Build();                            // Build() собирает контейнер и конвейер
+var settings = app.Services.GetRequiredService&lt;ShopSettings&gt;();  // сервис доступен только после Build()</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: что доступно до и после <code>Build()</code></span>
+      <ul>
+        <li><strong>До сборки</strong> читается конфигурация: <code>builder.Configuration["Shop:Name"]</code> →
+          <code>Магазин из хоста</code>. Поэтому настройки можно использовать прямо в строке регистрации
+          сервиса.</li>
+        <li><strong>После сборки</strong> доступен контейнер: <code>app.Services.GetRequiredService&lt;ShopSettings&gt;()</code>
+          вернул сервис с тем же именем — <code>ShopSettings: Магазин из хоста</code>.</li>
+        <li><strong>Окружение по умолчанию</strong> — <code>Production</code>: <code>EnvironmentName</code> без
+          настроек и переменных равно <code>Production</code>.</li>
+      </ul>
+    </div>
+    <h3>Уровень 3: <code>ModelBuilder</code> EF Core — сборка модели до первой строки SQL</h3>
+    <p>В <code>OnModelCreating</code> EF Core передаёт <code>ModelBuilder</code> — тот же строитель: шаги
+      <code>Entity&lt;T&gt;().Property(…)</code> описывают модель, а результат виден в метаданных
+      <code>db.Model</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class ShopDb(DbContextOptions&lt;ShopDb&gt; options) : DbContext(options) // контекст
+{
+    public DbSet&lt;DbOrder&gt; Orders =&gt; Set&lt;DbOrder&gt;();          // таблица заказов
+    protected override void OnModelCreating(ModelBuilder modelBuilder) // здесь и работает ModelBuilder
+    {
+        modelBuilder.Entity&lt;DbOrder&gt;().Property(o =&gt; o.Note).HasMaxLength(200);  // длина строки — 200
+        modelBuilder.Entity&lt;DbOrder&gt;().Property(o =&gt; o.Total).HasPrecision(10, 2); // decimal(10, 2)
+    }
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: настройки сборки попали в метаданные модели</span>
+      <ul>
+        <li><code>Note.GetMaxLength()</code> → <code>200</code>: <code>HasMaxLength(200)</code> — это шаг сборки
+          модели.</li>
+        <li><code>Total.GetPrecision()</code> → <code>10</code>, <code>Total.GetScale()</code> → <code>2</code>:
+          <code>HasPrecision(10, 2)</code>.</li>
+        <li><code>Id.GetMaxLength()</code> → <code>null</code>: свойство, которое не настраивали, осталось без
+          ограничения — сборка затрагивает ровно те шаги, что вызвали.</li>
+      </ul>
+      <p>Модель строится без подключения к базе: в стенде хватило SQLite-строки <code>Data Source=:memory:</code>,
+        а метаданные читаются из <code>db.Model</code>.</p>
+    </div>
+
+    <h3>Уровень 4: FluentValidation — тот же fluent-стиль для правил</h3>
+    <p>FluentValidation строит не объект, а <em>набор правил</em>: <code>RuleFor(…).GreaterThan(0)</code> — это тот
+      же fluent-интерфейс, что <code>WithTotal(…)</code>, только «шагами» описывается валидация, а
+      <code>Validate(…)</code> возвращает результат со списком ошибок.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class OrderValidator : AbstractValidator&lt;Order&gt; // построитель правил для Order
+{
+    public OrderValidator()                                  // правила задаются fluent-цепочкой
+    {
+        RuleFor(o =&gt; o.Total).GreaterThan(0m).WithMessage("Сумма должна быть больше нуля"); // правило №1
+        RuleFor(o =&gt; o.Status).Must(s =&gt; s is "new" or "paid").WithMessage("Статус: new или paid"); // правило №2
+        RuleFor(o =&gt; o.Note).MaximumLength(200).When(o =&gt; o.Note is not null); // правило №3: только если заметка есть
+    }
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: валидатор собран из правил и возвращает ошибки свойствами</span>
+      <ul>
+        <li>Валидный заказ: <code>IsValid=True</code>, <code>ошибок=0</code>.</li>
+        <li>Отрицательная сумма: <code>Total: Сумма должна быть больше нуля</code> — ошибка привязана к свойству
+          <code>Total</code>, а не «вообще к объекту».</li>
+        <li>Два нарушения: <code>ошибок=2: Total, Status</code> — все ошибки за один вызов, а не по одной.</li>
+        <li>Цена проверки: <code>632 Б</code> аллокаций на одну валидацию валидного объекта — <code>Validate()</code>
+          не «бесплатный getter»: результат проверки тоже объект.</li>
+      </ul>
+    </div>
+
+    <h3>Чем за это платишь</h3>
+    <ul>
+      <li><strong>Лишняя аллокация</strong>: 160 Б против 80 Б на объект, когда builder создаётся на каждую сборку
+        (прогон выше). На горячем пути это давление на GC.</li>
+      <li><strong>Больше кода</strong>: восемь полей — восемь <code>With…</code> и восемь дефолтов. Оправдано, если
+        полей много, есть валидация или объект собирается в тестах десятки раз.</li>
+      <li><strong>Мутабельность</strong>: fluent-билдер меняется на месте. Один экземпляр на несколько «черновиков»
+        — ошибка; статическое поле с билдером — ошибка.</li>
+      <li><strong>Порядок в <code>ConfigurationBuilder</code></strong>: перепутали порядок <code>Add…</code> — ключ
+        молча перекрыт другим источником, и «почему на проде другое значение» выясняется долго.</li>
+      <li><strong>Скрытые шаги в <code>ModelBuilder</code></strong>: конфигурация в <code>OnModelCreating</code> не
+        видна рядом с классом сущности; если правила размазаны по <code>IEntityTypeConfiguration</code>, искать
+        «кто поставил длину 200» приходится по всему проекту.</li>
+    </ul>
+    <h2>Как не путать с соседними паттернами</h2>
+    <table>
+      <thead><tr><th>Паттерн</th><th>Что делает</th><th>Чем отличается от Строителя</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Строитель</strong></td><td>собирает сложный объект по шагам</td>
+          <td><code>Build()</code> возвращает готовый объект; дефолты и валидация — в билдере</td></tr>
+        <tr><td>Фабрика (гл. 4)</td><td>решает, <em>какой</em> класс создать, и отдаёт его сразу</td>
+          <td>шагов сборки нет: клиент не настраивает поля по одному. Нужно «выбрать реализацию» — фабрика;
+          «задать десять полей» — строитель</td></tr>
+        <tr><td>Адаптер (гл. 9)</td><td>переводит чужой интерфейс в наш</td>
+          <td>объект уже существует; паттерн меняет способ <em>вызова</em>, а не способ <em>создания</em></td></tr>
+        <tr><td>Декоратор (гл. 5)</td><td>добавляет поведение к тому же интерфейсу</td>
+          <td>оборачивает готовый объект, ничего не собирает</td></tr>
+        <tr><td><code>record with</code></td><td>копия существующего объекта с изменённым полем</td>
+          <td>нет шагов и <code>Build()</code>; в прогоне — те же 80 Б, но без класса-билдера</td></tr>
+        <tr><td>Fluent Interface</td><td>синтаксис: методы возвращают <code>this</code></td>
+          <td>это не паттерн, а приём записи. <code>StringBuilder.Append</code> тоже возвращает <code>this</code>
+          (прогон: <code>True</code>), но готовый объект не собирает</td></tr>
+      </tbody>
+    </table>
+    <p>Два практических теста. Первый: есть ли у класса <code>Build()</code>, который отдаёт <em>другой</em> готовый
+      объект? Нет — это не Builder. Второй: кто решает, какой класс создать — фабрика или цепочка шагов клиента?
+      Решает фабрика — Фабрика; шаги клиента — Строитель.</p>
+
+    <h2>Ловушки</h2>
+    <ul>
+      <li><strong>Общий билдер между тестами.</strong> Fluent-билдер мутабелен: <code>WithTotal</code> возвращает
+        <code>this</code> (прогон: <code>ReferenceEquals=True</code>). Если билдер лежит в статическом поле или
+        шарится между тестами, <code>Build()</code> соберёт то, что осталось от предыдущего: заказ с чужим
+        <code>total</code> и <code>status</code>. Билдер живёт внутри одного теста или создаётся заново.</li>
+      <li><strong>«Снимок» из переиспользуемого билдера.</strong> <code>var first = b.Build(); b.WithTotal(999m);</code>
+        безопасен только потому, что <code>Build()</code> создаёт <strong>новый</strong> объект (прогон:
+        <code>same=False</code>, <code>first</code> остался <code>100</code>). Если <code>Build()</code> начнёт
+        отдавать тот же экземпляр, который копит билдер, «снимок» перестанет быть снимком.</li>
+      <li><strong>Валидация в двух местах.</strong> Часть проверок в <code>With…</code>, часть в конструкторе объекта
+        — ошибка всплывает то на шаге, то на <code>Build()</code>, и непонятно, где её ловить. Одна точка —
+        <code>Build()</code>: в прогоне отрицательная сумма отклоняется именно там, сообщением
+        <code>Total не может быть отрицательным</code>.</li>
+      <li><strong>Builder для двух-трёх полей.</strong> Платим 160 Б вместо 80 Б и класс с восемью методами ради
+        <code>new Order { Total = 1500m }</code>. Если нет дефолтов, валидации и тестовой сборки — строитель лишний.</li>
+      <li><strong>«<code>StringBuilder</code> — это же Builder».</strong> Нет: это буфер изменяемой строки. Цепочка
+        <code>Append</code> возвращает тот же объект (прогон: <code>тот же=True</code>), а результата-объекта,
+        дефолтов и проверки в отдельном <code>Build()</code> нет.</li>
+      <li><strong>Порядок источников в <code>ConfigurationBuilder</code>.</strong> Побеждает последний добавленный:
+        в прогоне <code>Shop:Name</code> стал <code>Второй магазин</code>. Перестановка двух <code>Add…</code>
+        меняет конфигурацию молча.</li>
+      <li><strong>Ожидание, что <code>ModelBuilder</code> «настроит всё».</strong> Настраивается ровно то, что
+        вызвали: <code>Id.GetMaxLength()</code> остался <code>null</code>, хотя <code>Note</code> получил
+        <code>200</code>.</li>
+    </ul>
+
+    <h2>Чек-лист перед тем, как писать строитель</h2>
+    <ol>
+      <li>Полей или параметров больше четырёх, либо есть дефолты, которые нельзя выразить конструктором?</li>
+      <li>Есть <code>Build()</code>, который возвращает <em>готовый</em> объект (а не <code>this</code>)?</li>
+      <li>Все дефолты заданы в билдере — <code>new OrderBuilder().Build()</code> даёт валидный объект?</li>
+      <li>Валидация инвариантов — в <code>Build()</code>, в одном месте, с понятным сообщением?</li>
+      <li>Каждый вызов <code>Build()</code> возвращает новый объект, а не ссылку на внутреннее состояние?</li>
+      <li>Билдер создаётся заново на тест (не статическое поле, не общий экземпляр)?</li>
+      <li>Проверено, что обычный конструктор или <code>record with</code> здесь не короче и не дешевле?</li>
+      <li>Если это <code>ConfigurationBuilder</code> — порядок <code>Add…</code> соответствует приоритету
+        источников?</li>
+    </ol>
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем Строитель отличается от Фабрики?»</strong> — фабрика решает, <em>какой</em> класс создать, и
+        отдаёт объект сразу; шагов настройки полей у неё нет. Строитель собирает <em>один</em> сложный объект по
+        шагам: дефолты, <code>With…</code>, <code>Build()</code> с валидацией. <code>IHttpClientFactory</code> —
+        фабрика (глава 4), <code>ConfigurationBuilder</code> — строитель.</li>
+      <li><strong>«Чем Fluent Builder отличается от классического Builder из GoF?»</strong> — в классическом есть
+        <em>директор</em>, который задаёт порядок шагов и не знает конкретного строителя (в прогоне один
+        <code>ReportDirector</code> даёт и HTML, и текст). Fluent-вариант директора убирает: клиент сам вызывает
+        шаги цепочкой <code>With…</code>, потому что каждый шаг возвращает <code>this</code>.</li>
+      <li><strong>«Почему <code>Build()</code> лучше набора сеттеров?»</strong> — сеттеры оставляют объект
+        недостроенным, и его можно менять когда угодно. <code>Build()</code> — единственная точка создания:
+        здесь проверяются инварианты (в прогоне отрицательная сумма даёт
+        <code>InvalidOperationException</code>), и наружу уходит объект, валидный с первой секунды.</li>
+      <li><strong>«Сколько стоит Builder?»</strong> — лишняя аллокация: в прогоне 160 Б на сборку против 80 Б у
+        конструктора, потому что к объекту добавляется сам builder. От длины цепочки цена не зависит; у
+        переиспользованного билдера — снова 80 Б, а у <code>record with</code> — 80 Б вообще без билдера.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и Senior.</p>
+    <ol>
+      <li><strong>«В тестах объект собирают как <code>new Order(1, "x", "", "new", 0m, null, false, default)</code>.
+        Как переписать?»</strong> <span class="tag lead">Middle</span> — Test Data Builder: дефолты на все поля и
+        шаги только для нужного. В прогоне <code>new OrderBuilder().Build()</code> без единого шага даёт валидный
+        заказ (<code>id=1 customer=Анна status=new total=100</code>), а цепочка
+        <code>WithTotal(1500m).WithStatus("paid").WithPaid(true)</code> меняет ровно эти поля
+        (<code>total=1500 status=paid paid=True customer=Анна</code>).
+        <br><em>Добивка:</em> «Что будет, если билдер один на весь тестовый класс?» — состояние протекает:
+        <code>WithTotal</code> меняет тот же объект (<code>ReferenceEquals=True</code>), поэтому
+        <code>Build()</code> в следующем тесте соберёт остаток предыдущего.</li>
+      <li><strong>«Отчёт нужен в двух форматах, но сценарий шагов один. Что поставите?»</strong>
+        <span class="tag lead">Middle</span> — классический Builder с директором: <code>ReportDirector</code>
+        вызывает <code>Title → Body → Footer</code>, а <code>HtmlReportBuilder</code> и
+        <code>TextReportBuilder</code> дают разный результат — в прогоне
+        <code>&lt;h1&gt;Отчёт&lt;/h1&gt;&lt;p&gt;Продажи выросли&lt;/p&gt;&lt;footer&gt;2024&lt;/footer&gt;</code> и
+        <code>Отчёт / Продажи выросли / 2024</code>.
+        <br><em>Добивка:</em> «А если директора убрать?» — тогда порядок шагов задаёт клиент цепочкой вызовов, как
+        <code>Add…</code> в <code>ConfigurationBuilder</code>; сценарий больше нигде не закреплён.</li>
+      <li><strong>«Конфигурация из двух источников даёт неожиданное значение. Где искать?»</strong>
+        <span class="tag core">Senior</span> — в порядке <code>Add…</code>: побеждает последний добавленный. В
+        прогоне после второго источника <code>Shop:Name</code> стало <code>Второй магазин</code>, а
+        <code>Shop:Currency</code> осталось <code>EUR</code> — ключ есть только в первом источнике.
+        <br><em>Добивка:</em> «Почему приоритет источников — это не настройка?» — это порядок вызовов: источник,
+        добавленный позже, перекрывает предыдущие; переставили строки — поменялся приоритет.</li>
+      <li><strong>«В <code>Program.cs</code> сервис регистрируется значением из конфигурации. Что доступно до
+        <code>Build()</code>, а что после?»</strong> <span class="tag core">Senior</span> — конфигурация читается
+        уже у строителя (<code>builder.Configuration["Shop:Name"]</code> → <code>Магазин из хоста</code>), а
+        сервисы — из собранного контейнера после <code>Build()</code> (<code>app.Services</code> →
+        <code>ShopSettings: Магазин из хоста</code>); окружение по умолчанию — <code>Production</code>.
+        <br><em>Добивка:</em> «А где в этой цепочке место модели данных?» — в <code>ModelBuilder</code> из
+        <code>OnModelCreating</code>: <code>HasMaxLength(200)</code> даёт
+        <code>Note.GetMaxLength()=200</code>, <code>HasPrecision(10, 2)</code> — <code>Precision=10, Scale=2</code>,
+        а ненастроенное <code>Id</code> остаётся <code>null</code>.</li>
+    </ol>
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>Строитель отделяет пошаговую сборку от объекта: дефолты → <code>With…</code> → <code>Build()</code>;
+          <code>Build()</code> возвращает <strong>новый</strong> готовый объект и проверяет инварианты в одном месте.</li>
+        <li>Fluent-билдер мутабелен: <code>With…</code> возвращает <code>this</code>. Общий или статический билдер —
+          источник протекающего состояния между тестами.</li>
+        <li>Цена — одна лишняя аллокация: 160 Б против 80 Б на сборку; время в пределах шума (18.1 и 15.5 мс на
+          200 000 сборок). <code>record with</code> — 80 Б и без билдера; для двух-трёх полей Builder не нужен.</li>
+        <li>В .NET строители встроены: <code>ConfigurationBuilder</code> (порядок <code>Add…</code> = приоритет,
+          побеждает последний), <code>WebApplicationBuilder</code> (конфигурация до <code>Build()</code>, сервисы
+          после), <code>ModelBuilder</code> (метаданные модели: 200, 10 и 2, <code>null</code>).</li>
+        <li><code>StringBuilder</code> — fluent-интерфейс, но не Builder: <code>Append</code> возвращает тот же
+          объект, готового результата-объекта и <code>Build()</code> нет.</li>
+        <li>FluentValidation — тот же стиль для правил: ошибки привязаны к свойствам, все за один вызов, цена —
+          632 Б аллокаций на валидацию.</li>
+      </ul>
+    </div>
+    <div class="pager">
+      <a href="pt09-adapter.html">← <span class="sp">Глава 9. Адаптер: как подружить чужой SDK с вашим кодом</span></a>
+      <a href="pt15-solid.html"><span class="sp">Глава 15. SOLID: пять принципов, которые чаще нарушают, чем применяют</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>

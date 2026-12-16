@@ -113,7 +113,7 @@ dotnet run --project scripts/probe/DddProbe
 dotnet run --project scripts/probe/CaseProbe
 ```
 
-`SolidProbe` (16 проверок, глава 10 раздела «Паттерны»):
+`SolidProbe` (16 проверок, глава 15 раздела «Паттерны»):
 
 1. Запись `int` в `string[]`, выданный как `object[]` — `ArrayTypeMismatchException` и его дословный текст.
 2. `ReadOnlyCollection<int>`: `Add` через `IList<T>` бросает `NotSupportedException`, чтение работает.
@@ -126,7 +126,7 @@ dotnet run --project scripts/probe/CaseProbe
 6. Квадрат, выданный за прямоугольник: площадь 16 вместо 20.
 7. Подмена реализации за интерфейсом: тип параметра конструктора — интерфейс, суммы 1000 и 800.
 
-`DddProbe` (19 проверок, глава 11):
+`DddProbe` (19 проверок, глава 16):
 
 1. `record` против класса: равенство по значениям, `ReferenceEquals` = False, хеши совпадают.
 2. Правила внутри value object: разные валюты и отрицательная сумма отвергаются.
@@ -717,6 +717,41 @@ Microsoft.Extensions.DependencyInjection 8.0.1 и Scrutor 4.2.2:
    из 3); обратный адаптер `ToBlockingEnumerable()` в .NET 8 есть (2 элемента).
 8. **BCL** — `StreamReader` превращает байтовый `Stream` в текстовый `TextReader`
    (`первая / вторая`), `BaseStream` — тот же поток.
+
+## Строитель: BuilderProbe
+
+```bash
+bash scripts/probe/BuilderProbe/run.sh
+```
+
+Двадцать пять проверок, глава 10 раздела «Паттерны» («Строитель»), .NET 8,
+Microsoft.EntityFrameworkCore.Sqlite 8.0.13 и FluentValidation 12.2.0:
+
+1. **Классический Builder с директором** — один `ReportDirector` с `HtmlReportBuilder` даёт
+   `<h1>Отчёт</h1><p>Продажи выросли</p><footer>2024</footer>`, с `TextReportBuilder` —
+   `Отчёт / Продажи выросли / 2024`: порядок шагов задаёт директор, а не клиент.
+2. **Fluent Builder и Test Data Builder** — `new OrderBuilder().Build()` без шагов даёт валидный заказ
+   (`id=1 customer=Анна status=new total=100`); три шага `With…` меняют только указанные поля
+   (`total=1500 status=paid paid=True customer=Анна`); `WithTotal(-5m).Build()` бросает
+   `InvalidOperationException` («Total не может быть отрицательным»).
+3. **Снимок и мутабельность** — `Build()` создаёт новый объект (`first=100 second=999 same=False`), а
+   `WithTotal` возвращает `this`: два «черновика» — один объект (`ReferenceEquals=True`).
+4. **Аллокации и время** — `GC.GetAllocatedBytesForCurrentThread()` на 200 000 сборок: конструктор 80 Б,
+   Fluent Builder с новым builder'ом 160 Б, переиспользованный builder 80 Б, `record with` 80 Б; время
+   18.1 и 15.5 мс — в пределах шума.
+5. **`ConfigurationBuilder`** — побеждает последний источник: `Shop:Name` = `Второй магазин`,
+   `Shop:Currency` = `EUR`; `Build()` возвращает `ConfigurationRoot` (`IConfigurationRoot`).
+6. **`WebApplicationBuilder`** — конфигурация читается до `Build()` (`Shop:Name=Магазин из хоста`),
+   сервис из `app.Services` доступен после (`ShopSettings: Магазин из хоста`), окружение по умолчанию —
+   `Production`.
+7. **`ModelBuilder` EF Core** — `HasMaxLength(200)` → `Note.GetMaxLength()=200`, `HasPrecision(10, 2)` →
+   `Precision=10, Scale=2`, ненастроенное `Id.GetMaxLength()=null`; модель строится без реальной базы
+   (`Data Source=:memory:`).
+8. **FluentValidation** — валидный заказ `IsValid=True, ошибок=0`; отрицательная сумма — ошибка
+   `Total: Сумма должна быть больше нуля`; два нарушения — `ошибок=2: Total, Status`; `Validate()`
+   аллоцирует 632 Б на вызов.
+9. **`StringBuilder` — не Builder** — `Append` возвращает тот же объект (`тот же=True`), строка
+   `Отчёт 2024`.
 
 ## Подсветка C#-блоков
 
