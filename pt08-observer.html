@@ -19,6 +19,19 @@
   <div class="chapter">
     <div class="part">Паттерны · Часть II · Шесть паттернов на каждый день</div>
     <h1>Глава 8. Наблюдатель: события, подписки и доменные события</h1>
+    <div class="box gold">
+      <span class="t">Как это спросят на интервью</span>
+      <p><strong>Вопрос:</strong> «Заказ оплачен, и об этом должны узнать письмо, склад и аналитика. Как сервис
+        оплаты сделает это, не зная о подписчиках?»</p>
+      <p><strong>Фокус ответа:</strong> событие-факт (<code>record OrderPaid</code>), подписчики — отдельные
+        классы за одним интерфейсом, контейнер отдаёт их списком
+        (<code>IEnumerable&lt;IOrderPaidHandler&gt;</code>), в прикладном коде — <code>INotification</code> и
+        <code>IPublisher.Publish</code> из MediatR; публиковать <strong>после</strong>
+        <code>SaveChanges</code> — до него обработчик прочитает старую строку. <em>(Антипаттерн, на котором
+        сыплются: «подпишу обработчики <code>+=</code> в конструкторе сервиса и подниму событие прямо в
+        <code>PayAsync</code> до <code>SaveChanges</code>» — письма уходят о том, что ещё не зафиксировано, а
+        упавший <code>SaveChanges</code> потом откатывает заказ)</em></p>
+    </div>
     <p class="sublead">Один объект изменился — об этом должны узнать другие, но он <strong>не должен знать,
       кто именно</strong>. Разберём <code>event</code> в C#, доменные события и главную ловушку: публикацию до
       <code>SaveChanges</code>.</p>
@@ -396,6 +409,240 @@ public sealed class PriceView : IDisposable
       <tr><td><strong>Декоратор</strong> (глава 5)</td><td>обёртка вокруг одного</td><td>Вызов один, но
         с дополнительным поведением до/после</td></tr>
     </table>
+
+    <h2>Как это выглядит в реальном проде</h2>
+    <p>В главе подписчиков вызывает сам сервис — <code>foreach</code> по
+      <code>IEnumerable&lt;IOrderPaidHandler&gt;</code>. В проекте к этому добавляются две вещи: <code>event</code>,
+      на который подписываются из любого места, и библиотека, которая находит обработчики по соглашению (MediatR).
+      Всё ниже прогнано стендом <code>dotnet run --project scripts/probe/ObserverProbe</code> (13 проверок,
+      расхождений нет) на .NET 8, MediatR 12.4.1 и EF Core 9 + SQLite.</p>
+
+    <h3>Уровень 1: подписка на событие — это сильная ссылка</h3>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public static class PriceCache                                  // «долгоживущий» издатель: живёт всё приложение
+{
+    public static event EventHandler? Invalidated;              // событие, на которое подписываются
+    public static int SubscriberCount                           // сколько подписчиков держит событие
+        =&gt; Invalidated?.GetInvocationList().Length ?? 0;      // список делегатов внутри события
+}
+
+public sealed class PriceView                                   // подписчик: вид, который хочет знать об изменениях
+{
+    public void OnInvalidated(object? sender, EventArgs e) { }  // обработчик события
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: подписчика собирает только отписка</span>
+      <ul>
+        <li><strong>Подписан — жив:</strong> после трёх <code>GC.Collect()</code> с
+          <code>WaitForPendingFinalizers()</code> <code>WeakReference.IsAlive</code> всё ещё <code>True</code>,
+          <code>SubscriberCount</code> = 1.</li>
+        <li><strong>После <code>-=</code> — собран:</strong> <code>IsAlive=False</code>, подписчиков 0. Событие
+          держит обработчика сильной ссылкой, пока подписка не снята; <code>Dispose</code> с <code>-=</code> —
+          и есть цена наблюдателя.</li>
+        <li><strong>Снимается ровно добавленный делегат:</strong> после пары <code>+=</code>/<code>-=</code> журнал
+          даёт <code>email:1500, stock, analytics</code> — трёх исходных подписчиков, четвёртого в нём нет.</li>
+      </ul>
+    </div>
+
+    <h3>Уровень 2: обработчики приходят из контейнера списком</h3>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddScoped&lt;IOrderPaidHandler, EmailOnPaid&gt;();     // подписчик 1: письмо
+builder.Services.AddScoped&lt;IOrderPaidHandler, StockOnPaid&gt;();     // подписчик 2: склад
+builder.Services.AddScoped&lt;IOrderPaidHandler, AnalyticsOnPaid&gt;(); // подписчик 3: аналитика
+builder.Services.AddScoped&lt;PaidOrderService&gt;();                 // сервис получает список целиком
+
+public sealed class PaidOrderService(IEnumerable&lt;IOrderPaidHandler&gt; handlers) // все обработчики из контейнера
+{
+    public async Task PayAsync(Guid orderId)                                   // оплата: факт + обход подписчиков
+    {
+        var e = new OrderPaidMessage(orderId);                                 // событие-конверт
+        foreach (var handler in handlers)                                      // порядок = порядок регистрации
+            await handler.HandleAsync(e, CancellationToken.None);              // одна реакция одного класса
+    }
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: список, а не цепочка</span>
+      <ul>
+        <li><strong>Порядок = порядок регистрации:</strong> журнал <code>email &gt; stock &gt; analytics</code>.</li>
+        <li><strong>Пустой список — не ошибка:</strong> без единой регистрации <code>IEnumerable&lt;T&gt;</code>
+          пуст, <code>вызовов: 0</code>, исключения нет. Новая реакция — новая строка регистрации, сервис
+          оплаты не меняется.</li>
+      </ul>
+    </div>
+    <h3>Уровень 3: MediatR — <code>INotification</code> вместо ручного списка</h3>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddMediatR(cfg =&gt;                                   // MediatR сам находит обработчики,
+    cfg.RegisterServicesFromAssembly(typeof(OrderShipped).Assembly)); // просканировав сборку приложения
+
+public sealed record OrderShipped(Guid OrderId) : INotification; // событие «заказ отправлен»: конверт с данными
+
+public sealed class EmailOnShipped(EventLog log) : INotificationHandler&lt;OrderShipped&gt; // обработчик 1: письмо
+{
+    public Task Handle(OrderShipped notification, CancellationToken ct) // сигнатура интерфейса
+    {
+        log.Items.Add("email");                                  // отмечаем реакцию
+        return Task.CompletedTask;                               // асинхронной работы нет
+    }
+}
+
+public sealed class AuditOnShipped(EventLog log) : INotificationHandler&lt;OrderShipped&gt; // обработчик 2: аудит
+{
+    public Task Handle(OrderShipped notification, CancellationToken ct) // сигнатура интерфейса
+    {
+        log.Items.Add("audit");                                  // отмечаем реакцию
+        return Task.CompletedTask;                               // асинхронной работы нет
+    }
+}
+
+await publisher.Publish(new OrderShipped(orderId));              // одно уведомление — всем обработчикам</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: доставка всем, исключение — наружу</span>
+      <ul>
+        <li><strong>Доставляет всем:</strong> журнал <code>email, audit</code>; <code>IEnumerable&lt;&gt;</code> и
+          <code>foreach</code> из главы исчезли из сервиса — список собирает библиотека.</li>
+        <li><strong>Исключение обработчика доходит до вызывающего:</strong> обработчик бросил — <code>Publish</code>
+          отдал <code>boom</code> наверх. Политика «каждый сам за себя» — это <code>try/catch</code> внутри
+          <code>Handle</code>, а не поведение библиотеки.</li>
+        <li><strong>По очереди, а не параллельно:</strong> прогон <code>MediatorProbe</code> (17 проверок) — две
+          задержки по 100 мс заняли больше 200 мс. Медленный обработчик держит и остальных, и ответ клиенту.</li>
+      </ul>
+    </div>
+    <h3>Уровень 4: публиковать после <code>SaveChanges</code> — или до?</h3>
+    <p>Та самая ловушка из таблицы выше, и у порядка есть цена в обе стороны. Сервис оплаты и обработчик, читающий
+      базу, в стенде выглядят так:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class PaymentService(ShopDb db, IPublisher publisher) // сервис оплаты: транзакция + событие
+{
+    public async Task PayAfterCommitAsync(Guid orderId)                  // ✔ сначала фиксация
+    {
+        var order = await db.Orders.SingleAsync(o =&gt; o.Id == orderId);   // загружаем заказ
+        order.MarkAsPaid();                                              // правило живёт в сущности
+        await db.SaveChangesAsync();                                     // 1) COMMIT
+        await publisher.Publish(new OrderPaidEvent(orderId));            // 2) событие: обработчики видят Paid
+    }
+
+    public async Task PayBeforeCommitAsync(Guid orderId)                 // ✘ сначала событие
+    {
+        var order = await db.Orders.SingleAsync(o =&gt; o.Id == orderId);   // загружаем заказ
+        order.MarkAsPaid();                                              // статус изменён только в памяти
+        await publisher.Publish(new OrderPaidEvent(orderId));            // 1) обработчики читают старую строку
+        await db.SaveChangesAsync();                                     // 2) COMMIT уже после публикации
+    }
+}
+
+public sealed class StatusReader(IServiceScopeFactory scopes, EventLog log) // обработчик, читающий базу
+    : INotificationHandler&lt;OrderPaidEvent&gt;                                  // контракт MediatR
+{
+    public async Task Handle(OrderPaidEvent e, CancellationToken ct)        // вызывается Publish
+    {
+        log.Items.Add("handled");                                           // факт вызова виден в журнале
+        using var scope = scopes.CreateScope();                             // свой scope: свежий DbContext
+        var db = scope.ServiceProvider.GetRequiredService&lt;ShopDb&gt;();       // контекст только на чтение
+        var status = await db.Orders.Where(o =&gt; o.Id == e.OrderId)          // тот же заказ
+            .Select(o =&gt; o.Status).SingleAsync(ct);                         // только колонка Status
+        log.Items.Add($"status:{status}");                                  // что реально лежит в базе
+    }
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: три порядка публикации</span>
+      <ul>
+        <li><strong>После <code>SaveChanges</code> — верно:</strong> журнал <code>handled, status:Paid</code> —
+          обработчик видит строку, которую уже можно показать другому запросу.</li>
+        <li><strong>До <code>SaveChanges</code> — старая строка:</strong> журнал <code>handled, status:New</code>,
+          хотя после COMMIT в базе уже <code>Paid</code>. Обработчик прочитал базу раньше, чем туда доехал
+          статус.</li>
+        <li><strong>Публикация до <code>SaveChanges</code>, а <code>SaveChanges</code> упал</strong> (дубликат
+          ключа в чеке): <code>DbUpdateException</code>, в базе остался <code>New</code>, а журнал —
+          <code>handled, status:New</code>. Событие улетело о том, чего не случилось; откат транзакции его не
+          отменяет.</li>
+      </ul>
+    </div>
+
+    <h3>Чем за это платишь</h3>
+    <ul>
+      <li><strong>У обработчика свой scope.</strong> <code>StatusReader</code> берёт
+        <code>IServiceScopeFactory</code> и создаёт scope: свежий <code>DbContext</code>, своя единица работы.
+        Поэтому он и видит только базу (<code>status:New</code> до COMMIT) — несохранённых изменений у него
+        нет.</li>
+      <li><strong>Два шага не атомарны.</strong> <code>SaveChangesAsync</code> и <code>Publish</code> — разные
+        операции; прогон фиксирует поведение каждого порядка, а разрыв между ними (процесс упал после COMMIT,
+        до <code>Publish</code>) закрывает Outbox — «Backend на .NET», глава 37.</li>
+      <li><strong>Порядок реакций задаёт регистрация.</strong> В DI-списке журнал
+        <code>email &gt; stock &gt; analytics</code>: переставили строки регистрации — переставили реакции.
+        Зависимость «скидка после письма» так не выразить — она должна жить внутри одной реакции.</li>
+      <li><strong>Каждый обработчик — класс и своя единица работы.</strong> Пятая реакция — пятый класс,
+        регистрация и scope; это цена того, что сервис оплаты не знает о подписчиках.</li>
+    </ul>
+
+    <div class="box note">
+      <span class="t">Что здесь проверено</span>
+      <p>Прогоном <code>ObserverProbe</code> (13 проверок; .NET 8, MediatR 12.4.1, EF Core 9 на SQLite): порядок
+        подписчиков события (<code>email:1500 &gt; stock &gt; analytics</code>), <code>-=</code> (четвёртый
+        подписчик не вызвался), <code>WeakReference</code> до и после отписки (<code>IsAlive=True</code> →
+        <code>False</code>, <code>SubscriberCount</code> 1 → 0), список обработчиков из DI (порядок регистрации;
+        пустой список — <code>вызовов: 0</code>), <code>Publish</code> всем обработчикам (<code>email, audit</code>)
+        и исключение наружу (<code>boom</code>), публикация после и до <code>SaveChanges</code>
+        (<code>status:Paid</code> / <code>status:New</code>) и падение <code>SaveChanges</code>
+        (<code>DbUpdateException</code>, в базе <code>New</code>, журнал <code>handled, status:New</code>).
+        Последовательность вызова обработчиков <code>Publish</code> — прогоном <code>MediatorProbe</code>
+        (17 проверок).</p>
+    </div>
+
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем наблюдатель отличается от цепочки обязанностей?»</strong> — у наблюдателя один издатель и
+        много независимых подписчиков: каждый реагирует сам, издатель о них не знает. В цепочке запрос идёт по
+        одному звену дальше, пока звено не обработает его или не прервёт (глава 6).</li>
+      <li><strong>«Чем <code>event</code> отличается от поля-делегата?»</strong> — снаружи доступны только
+        <code>+=</code> и <code>-=</code>; вызвать событие (<code>Invoke</code>) может только класс-владелец.
+        Поле-делегат любой желающий может и переназначить, и вызвать.</li>
+      <li><strong>«Почему доменное событие — <code>record</code> без поведения?»</strong> — это факт, который уже
+        случился («заказ оплачен»); конверт несёт данные для обработчиков, а решения принимают они. Данные
+        события <code>init</code>-свойствами фиксируются при создании и дальше не меняются.</li>
+      <li><strong>«Чем <code>INotification</code> отличается от <code>IRequest</code> в MediatR?»</strong> — у
+        уведомления обработчиков может быть много, ответа нет (<code>Publish</code>); у запроса обработчик один и
+        есть результат (<code>Send</code>, глава 6).</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и Senior.</p>
+    <ol>
+      <li><strong>«Заказ оплачен: письмо, склад, аналитика. Как перевести три вызова в события, чтобы новая
+        реакция не меняла сервис оплаты?»</strong> <span class="tag lead">Middle</span> — событие-конверт
+        (<code>record OrderPaid</code>), интерфейс обработчика, три регистрации
+        <code>AddScoped&lt;IOrderPaidHandler, …&gt;()</code>; сервис получает
+        <code>IEnumerable&lt;IOrderPaidHandler&gt;</code> и обходит его. В прогоне порядок обхода равен порядку
+        регистрации (<code>email &gt; stock &gt; analytics</code>), а пустой список — не ошибка
+        (<code>вызовов: 0</code>). В прикладном слое то же даёт MediatR: <code>Publish</code> доставляет
+        <code>INotification</code> всем обработчикам (<code>email, audit</code>).
+        <br><em>Добивка:</em> «а если один обработчик тормозит на 100 мс — что с остальными?» — <code>Publish</code>
+        вызывает их последовательно: две задержки по 100 мс заняли больше 200 мс (прогон <code>MediatorProbe</code>),
+        так что медленный обработчик держит и остальных, и ответ клиенту.</li>
+      <li><strong>«Событие опубликовали до <code>SaveChanges</code>. Что увидит обработчик и что будет, если
+        <code>SaveChanges</code> упадёт?»</strong> <span class="tag core">Senior</span> — до COMMIT обработчик
+        читает старую строку (<code>status:New</code>), хотя после <code>SaveChanges</code> в базе уже
+        <code>Paid</code>. Если <code>SaveChanges</code> упал на дубликате ключа, транзакция откатывается
+        (<code>DbUpdateException</code>, в базе <code>New</code>), а журнал обработчика уже полон:
+        <code>handled, status:New</code> — письмо ушло об отменённом заказе. Правильный порядок — сначала COMMIT,
+        потом <code>Publish</code> (<code>handled, status:Paid</code>).
+        <br><em>Добивка:</em> «а если процесс упадёт между COMMIT и <code>Publish</code>?» — два шага не одна
+        транзакция, поэтому событие не доедет; доставку гарантирует Outbox: событие пишется в ту же транзакцию и
+        отправляется отдельно («Backend на .NET», глава 37).</li>
+      <li><strong>«Подписчик подписался на событие синглтона и удалил ссылку на себя. Почему он не собирается
+        GC?»</strong> <span class="tag core">Senior</span> — событие держит делегат, делегат — сильную ссылку на
+        целевой объект, а издатель-синглтон живёт всё приложение. В прогоне после трёх <code>GC.Collect()</code>
+        <code>WeakReference.IsAlive</code> остаётся <code>True</code>, <code>SubscriberCount</code> = 1; после
+        <code>-=</code> — <code>IsAlive=False</code>, подписчиков 0.
+        <br><em>Добивка:</em> «где отписываться в реальном коде?» — в <code>Dispose</code> подписчика; отписка
+        должна быть парной к подписке, иначе слушатель живёт столько же, сколько издатель.</li>
+    </ol>
 
     <div class="box gold">
       <span class="t">★ Что запомнить</span>
