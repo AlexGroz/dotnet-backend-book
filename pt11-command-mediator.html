@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 11 · Команда и Медиатор: CQRS на практике</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="pt10-builder.html">← Строитель</a>
+  <span class="booktitle">Паттерны в .NET</span>
+  <a href="pt15-solid.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Паттерны · Часть III. Структурные и порождающие паттерны</div>
+    <h1>Глава 11. Команда и Медиатор: CQRS на практике</h1>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Есть толстый <code>OrderService</code>: создать заказ, применить скидку,
+        прочитать сумму — всё в одном классе. Как разнести его на команды и запросы и что выбрать —
+        <code>Send</code> или <code>Publish</code>?»</p>
+      <p><strong>Фокус ответа:</strong> команда и запрос — это объекты <code>IRequest&lt;T&gt;</code>, у каждого
+        свой <code>IRequestHandler&lt;,&gt;</code>, а медиатор находит обработчика по типу запроса; <code>Send</code>
+        вызывает <em>одного</em> обработчика, <code>Publish</code> — <em>всех</em> подписчиков события. Цена
+        косвенности видна в прогоне: 312 Б против 72 Б на вызов и 5 кадров стека против 2.
+        <em>(Антипаттерн, на котором сыплются: «перенесу все методы толстого сервиса в один хендлер — и это будет
+        CQRS»)</em></p>
+    </div>
+    <p class="sublead">Паттернов здесь два, и они ходят парой. <strong>Команда</strong> — это объект-запрос:
+      параметры операции лежат в одном <code>record</code>-классе. <strong>Медиатор</strong> — тот, кто по типу
+      этого объекта находит обработчика. Вместе они дают CQRS в одном процессе: запись и чтение — разные методы
+      с разными классами, а не двенадцать методов в одном сервисе.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Разминка: идея на пятнадцати строках</h2>
+    <p>Сценарий один на всю главу: <em>создать заказ со скидкой ×0.9 и потом прочитать его сумму</em>. На
+      MediatR 12.4.1 он выглядит так:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed record CreateOrderCommand(decimal Total) : IRequest&lt;int&gt;;  // команда: меняет состояние, возвращает id
+public sealed record GetTotalQuery(int OrderId) : IRequest&lt;decimal&gt;;     // запрос: читает и ничего не меняет
+
+public sealed class CreateOrderHandler : IRequestHandler&lt;CreateOrderCommand, int&gt; // обработчик команды
+{
+    private readonly OrderStore _store;                      // хранилище
+    public CreateOrderHandler(OrderStore store) =&gt; _store = store; // зависимость приходит из контейнера
+    public Task&lt;int&gt; Handle(CreateOrderCommand request, CancellationToken ct) // сама операция
+        =&gt; Task.FromResult(_store.Create(Math.Round(request.Total * 0.9m, 2))); // скидка ×0.9 и новая строка
+}
+
+// вызов из контроллера или endpoint:
+var id = await sender.Send(new CreateOrderCommand(1000m));   // медиатор сам найдёт CreateOrderHandler</code></pre>
+    </div>
+    <p>Четыре шага без единого <code>new CreateOrderHandler</code> в вызывающем коде:</p>
+    <ol>
+      <li><strong>Команда</strong> — <code>record</code> с параметрами операции и типом ответа
+        (<code>IRequest&lt;int&gt;</code>). Это и есть паттерн «Команда»: операция стала объектом.</li>
+      <li><strong>Обработчик</strong> — класс, который умеет выполнить эту команду
+        (<code>IRequestHandler&lt;CreateOrderCommand, int&gt;</code>). Один класс на одну операцию.</li>
+      <li><strong>Медиатор</strong> — <code>ISender</code>: получает объект команды и находит её обработчика. Это
+        второй паттерн — «Медиатор»: вызывающий знает только «отправь запрос», а не «вызови конкретный класс».</li>
+      <li><strong>Запрос</strong> — то же самое для чтения: <code>GetTotalQuery</code> и его обработчик ничего не
+        меняют.</li>
+    </ol>
+    <div class="box note">
+      <span class="t">Команда — это не «метод сервиса в другом месте»</span>
+      <p>У команды есть <strong>параметры операции</strong>, и она сама — единица работы. Вместо
+        <code>service.ApplyDiscount(id, 0.9m, notify: true)</code> вызывающий создаёт
+        <code>new ApplyDiscountCommand(id)</code>: всё, что нужно операции, лежит в одном объекте, и его видно
+        в отладчике и в логах.</p>
+    </div>
+    <h2>Проблема в реальном проекте: толстый сервис</h2>
+    <p>Тот же сценарий «как пишут обычно» умещается в одном классе. Пока методов три — всё хорошо:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class OrderService                            // «толстый» сервис: всё в одном классе
+{
+    private readonly OrderStore _store;                      // хранилище
+    public OrderService(OrderStore store) =&gt; _store = store; // зависимость снаружи
+    public int CreateOrder(decimal total, bool withDiscount) // создание заказа
+    {
+        if (total &lt;= 0) throw new ArgumentOutOfRangeException(nameof(total)); // проверка
+        var id = _store.Create(total);                       // сохранили
+        if (withDiscount) _store.Apply(id, 0.9m);            // скидка ×0.9, если просили
+        return id;                                           // вернули id
+    }
+    public void ApplyDiscount(int id) =&gt; _store.Apply(id, 0.9m); // скидка отдельным методом
+    public decimal GetTotal(int id) =&gt; _store.Get(id);       // чтение суммы
+}</code></pre>
+    </div>
+    <p>Прогон подтверждает: <code>CreateOrder(1000m, withDiscount: true)</code> → <code>id=1</code>,
+      <code>GetTotal(1)</code> → <code>900.0</code>. Беда не в результате, а в том, что происходит дальше:</p>
+    <ul>
+      <li><strong>класс растёт в одном месте</strong>: создание, скидка, отмена, отчёт, экспорт — каждый метод
+        добавляет свои зависимости в конструктор, и через месяц у сервиса двенадцать полей, а нужен из них
+        одному методу — один;</li>
+      <li><strong>чтение и запись перемешаны</strong>: <code>GetTotal</code> живёт рядом с
+        <code>CreateOrder</code>, и по сигнатуре не всегда видно, что метод только читает (а он может случайно и
+        записать);</li>
+      <li><strong>тесты разрастаются</strong>: чтобы проверить скидку, поднимают весь сервис с его двенадцатью
+        зависимостями;</li>
+      <li><strong>изменения задевают всех</strong>: правка в «создании» требует пересборки тестов всего класса.</li>
+    </ul>
+    <div class="box tip">
+      <span class="t">Что даёт пара «Команда + Медиатор»</span>
+      <p>Каждая операция становится <strong>своим классом-обработчиком</strong> с нужными ему зависимостями, а
+        вызывающий код перестаёт знать, <em>какой</em> класс выполняет работу: он отдаёт объект-команду
+        посреднику. Добавили операцию — добавили пару файлов, а не метод в общий класс.</p>
+    </div>
+
+    <h2>Решение: команда, запрос и обработчик</h2>
+    <p>Разделим тот же сценарий на два обработчика. Команда меняет состояние и возвращает <code>id</code>;
+      запрос только читает сумму:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed record CreateOrderCommand(decimal Total) : IRequest&lt;int&gt;;  // команда: меняет состояние, возвращает id
+public sealed record GetTotalQuery(int OrderId) : IRequest&lt;decimal&gt;;     // запрос: читает и ничего не меняет
+
+public sealed class CreateOrderHandler : IRequestHandler&lt;CreateOrderCommand, int&gt; // обработчик команды
+{
+    private readonly OrderStore _store;                      // хранилище
+    private readonly IPublisher _publisher;                  // публикация события
+    public CreateOrderHandler(OrderStore store, IPublisher publisher) // оба приходят из контейнера
+    {
+        _store = store;                                      // запоминаем хранилище
+        _publisher = publisher;                              // запоминаем публикатор
+    }
+    public async Task&lt;int&gt; Handle(CreateOrderCommand request, CancellationToken ct) // обработка команды
+    {
+        var total = Math.Round(request.Total * 0.9m, 2);     // скидка ×0.9 — правило команды
+        var id = _store.Create(total);                       // изменили состояние
+        await _publisher.Publish(new OrderCreated(id, total), ct); // уведомили подписчиков
+        return id;                                           // вернули id
+    }
+}
+
+public sealed class GetTotalHandler : IRequestHandler&lt;GetTotalQuery, decimal&gt; // обработчик запроса
+{
+    private readonly OrderStore _store;                      // хранилище
+    public GetTotalHandler(OrderStore store) =&gt; _store = store; // DI
+    public Task&lt;decimal&gt; Handle(GetTotalQuery request, CancellationToken ct) // только чтение
+        =&gt; Task.FromResult(_store.Get(request.OrderId));     // состояние не меняется
+}</code></pre>
+    </div>
+    <ul>
+      <li><code>: IRequest&lt;int&gt;</code> — <strong>команда</strong>: объект с параметрами операции и типом
+        ответа. <code>IRequest&lt;decimal&gt;</code> — <strong>запрос</strong>: тот же контракт, но обработчик
+        ничего не меняет.</li>
+      <li><code>: IRequestHandler&lt;CreateOrderCommand, int&gt;</code> — <strong>обработчик команды</strong>:
+        один класс на одну операцию, со своими зависимостями (<code>OrderStore</code> и
+        <code>IPublisher</code> — только те, что нужны именно ей).</li>
+      <li><code>Handle(…, CancellationToken ct)</code> — сигнатура MediatR: запрос и токен отмены на входе,
+        <code>Task&lt;TResponse&gt;</code> на выходе.</li>
+      <li><code>Math.Round(request.Total * 0.9m, 2)</code> — бизнес-правило команды на месте: скидка ×0.9 и
+        округление до копеек. Прогон: <code>CreateOrderCommand(1000m)</code> → <code>id=1</code>, сумма
+        <code>900.0</code>.</li>
+      <li><code>_publisher.Publish(new OrderCreated(id, total), ct)</code> — событие «заказ создан» уходит
+        подписчикам: это <strong>не</strong> команда, у уведомления может быть сколько угодно обработчиков.</li>
+      <li><code>Task.FromResult(_store.Get(…))</code> — запрос <code>GetTotalQuery</code> только читает и
+        возвращает <code>900.0</code>; прогон подтверждает, что число заказов до и после запроса одинаково.</li>
+    </ul>
+    <div class="box note">
+      <span class="t">Регистрация: одна строка на всю сборку</span>
+      <p><code>services.AddMediatR(cfg =&gt; cfg.RegisterServicesFromAssembly(typeof(MiniDispatcher).Assembly))</code>
+        находит в сборке все <code>IRequestHandler&lt;,&gt;</code> и <code>INotificationHandler&lt;&gt;</code>.
+        Прогон: <code>Send(new CreateOrderCommand(1000m))</code> → <code>id=1, заказов=1</code>;
+        <code>Send(new GetTotalQuery(1))</code> → <code>total=900.0</code>; обработчики живут <strong>transient</strong>
+        — два resolve <code>IRequestHandler&lt;PingCommand, int&gt;</code> дали разные экземпляры
+        (<code>тот же экземпляр: False</code>).</p>
+    </div>
+    <h2>Свой мини-диспетчер: из чего сделан медиатор</h2>
+    <p>Медиатор — это не магия: таблица «тип запроса → вызов обработчика» и один метод <code>Send</code>. Вот
+      он целиком:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class MiniDispatcher                          // посредник на словаре: тип запроса → вызов
+{
+    private readonly Dictionary&lt;Type, Func&lt;object, object?&gt;&gt; _map = new(); // таблица обработчиков
+    public void Register&lt;TRequest, TResponse&gt;(Func&lt;TRequest, TResponse&gt; handler) where TRequest : notnull // регистрация
+        =&gt; _map[typeof(TRequest)] = r =&gt; handler((TRequest)r); // ключ — тип запроса
+    public TResponse Send&lt;TResponse&gt;(object request)         // найти обработчик и вызвать
+        =&gt; (TResponse)_map[request.GetType()](request)!;     // неизвестный тип — KeyNotFoundException
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">mini.Register&lt;CreateMiniOrder, int&gt;(c =&gt; miniStore.Create(Math.Round(c.Total * 0.9m, 2))); // команда меняет состояние
+mini.Register&lt;MiniTotal, decimal&gt;(q =&gt; miniStore.Get(q.Id)); // запрос только читает
+var miniId = mini.Send&lt;int&gt;(new CreateMiniOrder(1000m));    // команда: создаёт заказ со скидкой
+var miniTotal = mini.Send&lt;decimal&gt;(new MiniTotal(miniId));  // запрос: читает сумму</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: мини-диспетчер делает то же, что MediatR</span>
+      <ul>
+        <li><code>mini.Send&lt;int&gt;(new CreateMiniOrder(1000m))</code> → <code>id=1</code>, сумма
+          <code>900.0</code>, в хранилище один заказ — как и у толстого сервиса.</li>
+        <li>Повторный запрос <code>MiniTotal</code> число заказов не меняет: <code>заказов до=1, после=1</code>.</li>
+        <li>Запрос без регистрации — <code>KeyNotFoundException</code>: словарь не нашёл ключ. MediatR на ту же
+          ситуацию отвечает своим исключением — см. ниже.</li>
+      </ul>
+      <p>Вот и вся разница уровней: свой диспетчер — 15 строк и <code>Dictionary</code>; MediatR добавляет к этому
+        поиск по сборке, пайплайн поведений (глава 6), уведомления и типизированные ответы.</p>
+    </div>
+
+    <h2>Запускаем: MediatR 12.4.1</h2>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var services = new ServiceCollection();                 // контейнер Microsoft
+services.AddMediatR(cfg =&gt; cfg.RegisterServicesFromAssembly(typeof(MiniDispatcher).Assembly)); // скан хендлеров сборки
+using var provider = services.BuildServiceProvider();   // собираем контейнер
+using var scope = provider.CreateScope();               // хендлеры живут в scope
+var sender = scope.ServiceProvider.GetRequiredService&lt;ISender&gt;();     // контракт «отправить запрос»
+var publisher = scope.ServiceProvider.GetRequiredService&lt;IPublisher&gt;(); // контракт «опубликовать событие»
+
+var id = await sender.Send(new CreateOrderCommand(1000m), CancellationToken.None); // команда через медиатор
+var total = await sender.Send(new GetTotalQuery(id), CancellationToken.None);        // запрос через медиатор
+await publisher.Publish(new OrderCreated(id, total), CancellationToken.None);        // событие подписчикам</code></pre>
+    </div>
+    <p>Реальный вывод стенда:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">ok   | MediatR Send команды: заказ создан, id получен | id=1, заказов=1
+ok   | MediatR Send запроса: возвращает сумму 900 | total=900.0
+ok   | MediatR: запрос состояние не меняет | заказов до=1, после=1
+ok   | MediatR Publish: событие дошло до обоих подписчиков | email:1, audit:1
+ok   | ISender и IPublisher — независимые интерфейсы | ISender и IPublisher не наследуют друг друга
+ok   | IMediator реализует и ISender, и IPublisher | тип: Mediator
+ok   | MediatR: обработчики зарегистрированы transient | тот же экземпляр: False
+ok   | MediatR: неизвестный запрос — понятное исключение | InvalidOperationException: No service for type 'MediatR.IRequestHandler`2[UnknownRequest,System.Int32]' has been registered.</code></pre>
+    </div>
+    <ul>
+      <li><strong><code>Send</code> команды</strong> — медиатор нашёл <code>CreateOrderHandler</code>, тот создал
+        заказ со скидкой и вернул <code>id=1</code>.</li>
+      <li><strong><code>Send</code> запроса</strong> — <code>GetTotalHandler</code> вернул <code>900.0</code>; число
+        заказов до и после одинаково: запрос ничего не меняет.</li>
+      <li><strong><code>Publish</code> события</strong> — в журнале <code>email:1</code> и <code>audit:1</code>:
+        уведомление получили оба подписчика (<code>EmailOnOrderCreated</code> и <code>AuditOnOrderCreated</code>),
+        потому что у <code>INotification</code> обработчиков может быть много.</li>
+      <li><strong>Независимые контракты</strong> — <code>ISender</code> и <code>IPublisher</code> не наследуют друг
+        друга; <code>IMediator</code> (его тип в контейнере — <code>Mediator</code>) реализует оба. В
+        конструктор обработчика можно запросить только то, что нужно: публикатор или отправитель.</li>
+      <li><strong>Обработчики transient</strong> — два resolve одного и того же типа дали разные экземпляры:
+        хранить состояние в полях обработчика нельзя.</li>
+      <li><strong>Запрос без обработчика</strong> — <code>InvalidOperationException</code> с текстом
+        <code>No service for type 'MediatR.IRequestHandler`2[UnknownRequest,System.Int32]' has been
+        registered.</code>: ошибка видна сразу и называет тип запроса.</li>
+    </ul>
+    <h2>ISender или IPublisher: две разные операции</h2>
+    <p>Имена перепутать легко, поэтому разложим по полочкам — все строки таблицы подтверждены прогоном:</p>
+    <table>
+      <thead><tr><th></th><th><code>ISender</code></th><th><code>IPublisher</code></th></tr></thead>
+      <tbody>
+        <tr><td>метод</td><td><code>Send</code></td><td><code>Publish</code></td></tr>
+        <tr><td>контракт запроса</td><td><code>IRequest&lt;T&gt;</code> (команда или запрос)</td>
+          <td><code>INotification</code> (событие)</td></tr>
+        <tr><td>сколько обработчиков</td><td><strong>один</strong>: <code>IRequestHandler&lt;,&gt;</code></td>
+          <td><strong>все</strong>: <code>INotificationHandler&lt;&gt;</code> (в прогоне — <code>email</code> и
+          <code>audit</code>)</td></tr>
+        <tr><td>что возвращает</td><td><code>TResponse</code> (<code>id=1</code>, <code>total=900.0</code>)</td>
+          <td><code>Task</code> без результата</td></tr>
+        <tr><td>когда применять</td><td>команда меняет состояние, запрос читает</td>
+          <td>событие «уже случилось», реакций может быть несколько</td></tr>
+      </tbody>
+    </table>
+    <p>В контейнере <code>ISender</code> и <code>IPublisher</code> — независимые интерфейсы (прогон: не наследуют
+      друг друга), а <code>IMediator</code> реализует оба (тип в контейнере — <code>Mediator</code>). Поэтому в
+      конструктор обработчика запрашивают ровно то, что нужно: <code>CreateOrderHandler</code> получает
+      <code>IPublisher</code>, чтобы опубликовать событие, а не тащит весь <code>IMediator</code>.</p>
+
+    <h2>Цена косвенности и отладки</h2>
+    <p>Вызов «через медиатор» — не бесплатный: вместо <code>handler.Handle(cmd)</code> происходит поиск
+      обработчика по типу и вызов через него. Прогон измеряет это на команде-пустышке
+      <code>PingCommand</code> (возвращает <code>42</code>), 200 000 вызовов:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">ok   | аллокации: прямой вызов обработчика | прямой 72 Б, Send 312 Б на вызов
+ok   | аллокации: Send не дешевле прямого вызова | Send 312 Б против прямого 72 Б
+ok   | время: Send медленнее прямого вызова | прямой 6.4 мс, Send 173.8 мс на 200000 вызовов
+ok   | стек: при Send в трассировке появляются кадры MediatR | кадров: Send 5, прямой 2
+ok   | стек: через медиатор кадров больше | Send 5 против прямого 2</code></pre>
+    </div>
+    <ul>
+      <li><strong>Аллокации: 312 Б против 72 Б.</strong> Прямой <code>Handle(cmd)</code> отдаёт готовый
+        <code>Task&lt;int&gt;</code> — 72 Б. Через <code>Send</code> к результату добавляются объекты медиатора:
+        <strong>+240 Б на каждый вызов</strong>. На одном запросе это незаметно, на горячем цикле — лишнее
+        давление на GC.</li>
+      <li><strong>Время: 173.8 мс против 6.4 мс на 200 000 вызовов</strong> — в десятки раз медленнее (в другом
+        запуске стенда было 223.3 против 6.3 — таймер в консоли шумит, порядок тот же). Для HTTP-запроса с
+        базой это доли процента, для операции «в цикле миллион раз» — уже нет.</li>
+      <li><strong>Стек: 5 кадров против 2.</strong> При исключении внутри обработчика стек через <code>Send</code>
+        содержит кадры <code>MediatR</code>, а прямой вызов — нет. В отладчике это значит, что между «упало»
+        и «кто вызвал» появляются посредники, по которым нужно пройти глазами.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Где медиатор превращается в антипаттерн</span>
+      <p>Если через <code>Send</code> вызывать обработчик из другого обработчика, связи снова становятся
+        неявными: по коду <code>CreateOrderHandler</code> не видно, какие ещё команды он запускает. Медиатор
+        развязывает <em>внешний</em> вызывающий код (контроллер, endpoint), а не прячет вызовы внутри одного
+        сценария. Обработчики, которые «знают друг о друге только через <code>ISender</code>», читаются хуже
+        обычного сервиса.</p>
+    </div>
+    <h2>Как это выглядит в реальном проде</h2>
+    <p>Один сценарий «создать заказ со скидкой и прочитать сумму» здесь проходит четыре уровня — от класса
+      с тремя методами до команды и запроса на MediatR. Всё прогнано стендом
+      <code>dotnet run --project scripts/probe/CqrsProbe</code> (17 проверок, расхождений нет) на .NET 8,
+      Microsoft.Extensions.DependencyInjection 8.0.1 и MediatR 12.4.1.</p>
+
+    <h3>Уровень 1: толстый сервис — работает, пока методов три</h3>
+    <p><code>OrderService</code> с методами <code>CreateOrder</code>, <code>ApplyDiscount</code>,
+      <code>GetTotal</code> — базовая линия. Прогон: <code>CreateOrder(1000m, withDiscount: true)</code> →
+      <code>id=1, total=900.0</code>. Тот же ответ обязан дать и любой следующий уровень — иначе «рефакторинг»
+        поменял поведение.</p>
+
+    <h3>Уровень 2: команда и запрос руками — мини-диспетчер</h3>
+    <p>Паттерн «Команда» — это <code>CreateMiniOrder</code> и <code>MiniTotal</code>: операции стали объектами.
+      Паттерн «Медиатор» — это <code>MiniDispatcher</code> на <code>Dictionary&lt;Type, Func&lt;object,
+      object?&gt;&gt;</code>. Прогон: <code>id=1, total=900.0, заказов=1</code>; запрос число заказов не меняет;
+      запрос без обработчика — <code>KeyNotFoundException</code>. Пятнадцати строк хватает, чтобы увидеть, что
+      в медиаторе нет ничего мистического.</p>
+
+    <h3>Уровень 3: MediatR — то же самое плюс инфраструктура</h3>
+    <p>MediatR 12.4.1 добавляет типизированные контракты (<code>IRequest&lt;T&gt;</code>,
+      <code>IRequestHandler&lt;,&gt;</code>, <code>INotification</code>), регистрацию сканированием сборки и
+      отдельные интерфейсы <code>ISender</code> / <code>IPublisher</code>. Прогон: <code>Send</code> команды →
+      <code>id=1, заказов=1</code>; <code>Send</code> запроса → <code>total=900.0</code>;
+      <code>Publish</code> события → <code>email:1, audit:1</code>; обработчики transient
+      (<code>тот же экземпляр: False</code>); запрос без обработчика —
+      <code>InvalidOperationException: No service for type 'MediatR.IRequestHandler`2[UnknownRequest,System.Int32]'
+      has been registered.</code></p>
+
+    <h3>Уровень 4: CQRS в одном процессе — команда пишет, запрос читает</h3>
+    <p>CQRS здесь — не про две базы и не про микросервисы, а про <strong>границу в коде</strong>: запись идёт
+      командой (<code>CreateOrderCommand</code> → <code>CreateOrderHandler</code> меняет хранилище), чтение —
+      запросом (<code>GetTotalQuery</code> → <code>GetTotalHandler</code> только читает, и прогон это
+      проверяет: <code>заказов до=1, после=1</code>). Когда чтение перестаёт помещаться в одну модель, его
+      выносят в отдельную проекцию — это уже архитектурный CQRS из раздела «Микросервисы» (глава 7).</p>
+
+    <h3>Чем за это платишь</h3>
+    <ul>
+      <li><strong>Аллокации</strong>: 312 Б на <code>Send</code> против 72 Б на прямой <code>Handle</code> —
+        медиатор добавляет 240 Б на каждый вызов.</li>
+      <li><strong>Время</strong>: 173.8 мс против 6.4 мс на 200 000 вызовов (в другом запуске — 223.3 против
+        6.3). На фоне запроса в базу эти микросекунды незаметны, в горячем цикле — уже нет.</li>
+      <li><strong>Отладка</strong>: в стеке через <code>Send</code> 5 кадров против 2 — появляются кадры
+        <code>MediatR</code>.</li>
+      <li><strong>Жизненный цикл</strong>: обработчики transient — состояние в полях хендлера не переживает
+        вызов; хранилище и журнал живут отдельно (в стенде — singleton в контейнере).</li>
+      <li><strong>Ошибка «забыли зарегистрировать»</strong> приходит не при сборке, а в рантайме —
+        <code>InvalidOperationException</code> с именем типа запроса (см. строку прогона выше).</li>
+    </ul>
+    <h2>Как не путать с соседними паттернами</h2>
+    <table>
+      <thead><tr><th>Паттерн</th><th>Что делает</th><th>Чем отличается</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Команда</strong></td><td>операция как объект с параметрами</td>
+          <td>вызывающий не знает, какой класс её выполнит; ответ приходит на <code>Send</code></td></tr>
+        <tr><td><strong>Медиатор</strong></td><td>находит обработчика по типу запроса</td>
+          <td>не выполняет работу сам: словарь «тип → вызов» (в MediatR — по сборке)</td></tr>
+        <tr><td>Стратегия (гл. 3)</td><td>алгоритм за общим интерфейсом</td>
+          <td>вызывающий <em>сам</em> выбирает реализацию; здесь выбор по типу запроса делает диспетчер</td></tr>
+        <tr><td>Цепочка обязанностей (гл. 6)</td><td>запрос проходит по очереди через звенья</td>
+          <td><code>Send</code> вызывает <strong>одного</strong> обработчика, <code>Publish</code> — <strong>всех</strong>
+          подписчиков; цепочка — это <code>IPipelineBehavior</code> (глава 6)</td></tr>
+        <tr><td>Декоратор (гл. 5)</td><td>оборачивает объект тем же интерфейсом</td>
+          <td>добавляет поведение одному; пайплайн медиатора — цепочка обёрток вокруг хендлера (глава 6)</td></tr>
+        <tr><td>Фасад</td><td>один простой вход к подсистеме</td>
+          <td>фасад не ищет исполнителя по типу: он просто скрывает несколько вызовов</td></tr>
+        <tr><td>Репозиторий (гл. 7)</td><td>доступ к данным</td>
+          <td>отвечает за хранение; обработчик <em>может</em> его использовать, но это про данные, а не про доставку
+          вызовов</td></tr>
+        <tr><td>CQRS (микросервисы, гл. 7)</td><td>разделение чтения и записи на уровне архитектуры</td>
+          <td>команда/запрос — способ организовать границу в коде; в прогоне всё в одном процессе и одном
+          хранилище</td></tr>
+      </tbody>
+    </table>
+    <p>Практический тест: если вызов должен получить <strong>один</strong> результат и изменить состояние —
+      команда и <code>Send</code>; если «после факта» должны отреагировать несколько —
+      <code>INotification</code> и <code>Publish</code>; если нужна проверка или логирование вокруг каждого
+      вызова — это уже <code>IPipelineBehavior</code> из главы 6.</p>
+
+    <h2>Ловушки</h2>
+    <ul>
+      <li><strong>Один хендлер на всё.</strong> Перенести методы <code>OrderService</code> в
+        <code>OrderServiceHandler</code> — тот же толстый сервис, только теперь за интерфейсом. Признак хорошей
+        развязки — класс на одну операцию и зависимости ровно под неё (<code>CreateOrderHandler</code> берёт
+        <code>OrderStore</code> и <code>IPublisher</code>, <code>GetTotalHandler</code> — только
+        <code>OrderStore</code>).</li>
+      <li><strong><code>Send</code> из хендлера.</strong> Тогда связи между операциями снова неявные: по коду не
+        видно, какие ещё команды запускает <code>CreateOrderHandler</code>. Медиатор развязывает внешний
+        вызывающий код, а не прячет вызовы внутри сценария.</li>
+      <li><strong>Состояние в полях хендлера.</strong> Обработчики transient: два resolve дали разные экземпляры
+        (<code>тот же экземпляр: False</code>). Хранилище и журнал живут отдельно — в стенде это singleton в
+        контейнере.</li>
+      <li><strong>«Запрос», который пишет.</strong> <code>GetTotalQuery</code> проверяется именно на это:
+        <code>заказов до=1, после=1</code>. Если чтение меняет состояние — это уже команда, и называть её
+        запросом значит вводить в заблуждение.</li>
+      <li><strong><code>Send</code> вместо <code>Publish</code>.</strong> У события свой контракт:
+        <code>OrderCreated</code> — это <code>INotification</code>, его отправляют <code>Publish</code> и
+        доставляют всем подписчикам (<code>email:1, audit:1</code>); <code>Send</code> принимает
+        <code>IRequest&lt;T&gt;</code> и вызывает одного <code>IRequestHandler</code> — типы не подходят.</li>
+      <li><strong>Забыли сборку в регистрации.</strong> Ошибка приходит в рантайме
+        <code>InvalidOperationException: No service for type 'MediatR.IRequestHandler`2[UnknownRequest,System.Int32]'
+        has been registered.</code> Текст называет тип запроса — проверьте, что сборка с хендлером попала в
+        <code>RegisterServicesFromAssembly</code>.</li>
+      <li><strong>Цена на горячем пути.</strong> 312 Б против 72 Б и 173.8 мс против 6.4 мс на 200 000 вызовов
+        (прогон) — медиатор не для миллионных циклов; на запросе с базой это незаметно.</li>
+    </ul>
+
+    <h2>Чек-лист перед тем, как вводить команды и медиатор</h2>
+    <ol>
+      <li>Сервис и правда «толстый»: операций много, зависимости у них разные?</li>
+      <li>Каждая операция — один <code>record</code>-запрос и один обработчик, а не «хендлер-комбайн»?</li>
+      <li>Запись идёт командами, чтение — запросами, и запрос действительно ничего не меняет?</li>
+      <li>Нужен ли <code>Publish</code>: реакций несколько и они не влияют на ответ команды?</li>
+      <li>Хендлеры не хранят состояние в полях (они transient)?</li>
+      <li>В хендлерах нет вызовов <code>Send</code> к другим хендлерам без крайней нужды?</li>
+      <li>Известно, чем платим: +240 Б и +3 кадра стека на вызов <code>Send</code> (прогон)?</li>
+      <li>Сборка с обработчиками передана в <code>RegisterServicesFromAssembly</code>?</li>
+    </ol>
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем команда отличается от запроса?»</strong> — действием: команда меняет состояние
+        (<code>CreateOrderCommand</code>), запрос только читает (<code>GetTotalQuery</code>). В коде оба —
+        <code>IRequest&lt;T&gt;</code>; прогон проверяет разницу буквально: число заказов до и после запроса
+        одинаково (<code>заказов до=1, после=1</code>).</li>
+      <li><strong>«Что делает медиатор и зачем он нужен?»</strong> — по типу запроса находит обработчика и
+        вызывает его: в стенде это словарь «тип → вызов» на пятнадцать строк, у MediatR —
+        <code>RegisterServicesFromAssembly</code> по сборке. Вызывающий знает только <code>ISender.Send</code>,
+        а не класс-исполнитель.</li>
+      <li><strong>«Чем <code>ISender</code> отличается от <code>IPublisher</code>?»</strong> — <code>Send</code>
+        вызывает <strong>одного</strong> <code>IRequestHandler</code> и возвращает <code>TResponse</code>
+        (<code>id=1</code>, <code>total=900.0</code>); <code>Publish</code> — <strong>всех</strong>
+        <code>INotificationHandler</code> (<code>email:1, audit:1</code>) и отдаёт <code>Task</code> без
+        результата. Интерфейсы независимы (прогон: не наследуют друг друга), <code>IMediator</code> реализует
+        оба.</li>
+      <li><strong>«Чем медиатор не является?»</strong> — не цепочкой обязанностей и не декоратором:
+        <code>Send</code> выбирает <em>одного</em> обработчика, <code>Publish</code> рассылает событие всем
+        подписчикам, а обёртки вокруг хендлера — это <code>IPipelineBehavior</code> из главы 6.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и Senior.</p>
+    <ol>
+      <li><strong>«Есть толстый <code>OrderService</code> с двадцатью методами. С чего начать разнесение?»</strong>
+        <span class="tag lead">Middle</span> — выделить операции в пары «команда/запрос + обработчик»:
+        <code>CreateOrderCommand</code> → <code>CreateOrderHandler</code>, <code>GetTotalQuery</code> →
+        <code>GetTotalHandler</code>; зависимости у каждого свои (<code>OrderStore</code> и
+        <code>IPublisher</code> у команды, только <code>OrderStore</code> у запроса). В прогоне сценарий
+        сохранён: <code>id=1, total=900.0</code>.
+        <br><em>Добивка:</em> «А если перенести все методы в один хендлер?» — это тот же толстый сервис, только
+        за интерфейсом: один класс на все операции и конструктор со всеми зависимостями сразу.</li>
+      <li><strong>«После создания заказа нужно отправить письмо и записать аудит. <code>Send</code> или
+        <code>Publish</code>?»</strong> <span class="tag lead">Middle</span> — <code>Publish</code>:
+        <code>OrderCreated</code> — это <code>INotification</code>, подписчиков два
+        (<code>EmailOnOrderCreated</code>, <code>AuditOnOrderCreated</code>), прогон:
+        <code>email:1, audit:1</code>. Событие не отправляют через <code>Send</code>: <code>OrderCreated</code>
+        реализует <code>INotification</code>, а не <code>IRequest&lt;T&gt;</code>, и обработчики у него —
+        <code>INotificationHandler&lt;&gt;</code>.
+        <br><em>Добивка:</em> «Что вернёт <code>Publish</code>?» — <code>Task</code> без результата: ответ
+        команды приходит из <code>Send</code> (<code>id=1</code>), а не из уведомлений.</li>
+      <li><strong>«Чем мы платим за медиатор на горячем пути?»</strong> <span class="tag core">Senior</span> —
+        в прогоне на команде-пустышке: <code>312 Б</code> против <code>72 Б</code> на вызов (медиатор добавляет
+        240 Б), <code>173.8 мс</code> против <code>6.4 мс</code> на 200 000 вызовов (в другом запуске — 223.3
+        против 6.3), стек <code>5</code> кадров против <code>2</code> — в трассировке появляются кадры
+        <code>MediatR</code>.
+        <br><em>Добивка:</em> «А можно ли хранить состояние в поле хендлера?» — нет: обработчики
+        регистрируются transient, два resolve дали разные экземпляры (<code>тот же экземпляр: False</code>);
+        состояние живёт в отдельном сервисе-синглтоне.</li>
+      <li><strong>«Что увидит разработчик, если забыли зарегистрировать обработчик?»</strong>
+        <span class="tag core">Senior</span> — ошибка приходит в рантайме:
+        <code>InvalidOperationException: No service for type 'MediatR.IRequestHandler`2[UnknownRequest,System.Int32]'
+        has been registered.</code> Текст называет тип запроса; у своего мини-диспетчера на ту же ситуацию —
+        <code>KeyNotFoundException</code>.
+        <br><em>Добивка:</em> «Что проверить в первую очередь?» — попала ли сборка с обработчиком в
+        <code>RegisterServicesFromAssembly</code>: в стенде именно она передана в <code>AddMediatR</code>, и
+        <code>CreateOrderCommand</code> находится.</li>
+    </ol>
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li><strong>Команда</strong> — операция как объект (<code>IRequest&lt;T&gt;</code>), <strong>обработчик</strong>
+          — один класс на операцию (<code>IRequestHandler&lt;,&gt;</code>), <strong>медиатор</strong> находит
+          обработчика по типу запроса.</li>
+        <li><code>Send</code> — одному обработчику и с результатом (<code>id=1</code>, <code>total=900.0</code>);
+          <code>Publish</code> — всем подписчикам события (<code>email:1, audit:1</code>). <code>ISender</code> и
+          <code>IPublisher</code> независимы, <code>IMediator</code> реализует оба.</li>
+        <li><code>Send</code> не бесплатен: 312 Б против 72 Б и 173.8 мс против 6.4 мс на 200 000 вызовов, стек
+          5 кадров против 2 (прогон).</li>
+        <li>Обработчики transient: два resolve дают разные экземпляры — состояние живёт в отдельном сервисе, не в
+          полях хендлера.</li>
+        <li>Запрос, который меняет состояние, — уже не запрос: прогон проверяет число заказов до и после
+          (<code>заказов до=1, после=1</code>).</li>
+        <li>Запрос без обработчика: <code>InvalidOperationException</code> с именем типа
+          <code>IRequestHandler`2[UnknownRequest,System.Int32]</code>; у своего мини-диспетчера —
+          <code>KeyNotFoundException</code>.</li>
+        <li>CQRS в одном процессе — это граница в коде (команда пишет, запрос читает); архитектурный CQRS с
+          проекцией — раздел «Микросервисы», глава 7.</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="pt10-builder.html">← <span class="sp">Глава 10. Строитель: сборка сложных объектов и конфигураций</span></a>
+      <a href="pt15-solid.html"><span class="sp">Глава 15. SOLID: пять принципов, которые чаще нарушают, чем применяют</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>

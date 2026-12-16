@@ -644,7 +644,8 @@ bash scripts/probe/OptionsProbe/run.sh
 bash scripts/probe/MediatorProbe/run.sh
 ```
 
-Семнадцать проверок, глава 3 раздела «Паттерны» («Mediator и CQRS»), MediatR 12.4.1. Сначала свой
+Семнадцать проверок, стенд глав 6 (цепочка обязанностей) и 8 (наблюдатель) раздела «Паттерны»,
+MediatR 12.4.1. Сначала свой
 посредник на чистом C# (словарь + рефлексия), затем тот же сценарий на MediatR, затем CQRS в одном
 процессе: EF Core пишет в SQLite, Dapper читает тот же файл.
 
@@ -717,6 +718,30 @@ Microsoft.Extensions.DependencyInjection 8.0.1 и Scrutor 4.2.2:
    из 3); обратный адаптер `ToBlockingEnumerable()` в .NET 8 есть (2 элемента).
 8. **BCL** — `StreamReader` превращает байтовый `Stream` в текстовый `TextReader`
    (`первая / вторая`), `BaseStream` — тот же поток.
+
+## Команда и Медиатор: CqrsProbe
+
+```bash
+bash scripts/probe/CqrsProbe/run.sh
+```
+
+Семнадцать проверок, глава 11 раздела «Паттерны» («Команда и Медиатор»), .NET 8,
+Microsoft.Extensions.DependencyInjection 8.0.1 и MediatR 12.4.1. Один сценарий «создать заказ со
+скидкой ×0.9 и прочитать сумму» проходит четыре уровня: толстый сервис, свой мини-диспетчер на
+словаре, MediatR (`ISender`/`IPublisher`) и CQRS в одном процессе.
+
+1. **Толстый сервис** — `CreateOrder(1000m, withDiscount: true)` → `id=1, total=900.0`.
+2. **Свой мини-диспетчер** (`Dictionary<Type, Func<object, object?>>`) — тот же сценарий даёт
+   `id=1, total=900.0, заказов=1`; запрос состояние не меняет; запрос без обработчика —
+   `KeyNotFoundException`.
+3. **MediatR `Send`/`Publish`** — команда → `id=1, заказов=1`; запрос → `total=900.0` (и
+   `заказов до=1, после=1`); `Publish` события доставил обоим подписчикам (`email:1, audit:1`);
+   `ISender` и `IPublisher` не наследуют друг друга, а `IMediator` (тип `Mediator`) реализует оба;
+   обработчики transient (два resolve — разные экземпляры); запрос без обработчика —
+   `InvalidOperationException: No service for type 'MediatR.IRequestHandler`2[UnknownRequest,System.Int32]' has been registered.`
+4. **Цена косвенности** — `Send` на 200 000 вызовов: `312 Б` против `72 Б` на вызов (прямой
+   `Handle`), `173.8 мс` против `6.4 мс` (в другом запуске `223.3` против `6.3`), стек `5` кадров
+   против `2`, в трассировке через `Send` есть кадры `MediatR`.
 
 ## Строитель: BuilderProbe
 
