@@ -607,8 +607,8 @@ catch (OperationCanceledException)                                              
     <div class="box note">
       <span class="t">Прогон: элементы по одному, отмена посреди потока, обратный адаптер</span>
       <ul>
-        <li><strong>Шаг ~50 мс:</strong> три элемента пришли на <code>54, 104, 154</code> мс — первый результат
-          клиент получил до того, как адаптер дочитал источник.</li>
+        <li><strong>Шаг ≈50 мс:</strong> три элемента пришли примерно на 50, 100 и 150 мс (точные миллисекунды
+          зависят от запуска) — первый результат клиент получил до того, как адаптер дочитал источник.</li>
         <li><strong>Отмена через <code>WithCancellation</code>:</strong> токен отменился через 60 мс, прочитан
           <code>1</code> элемент из <code>3</code>, затем <code>OperationCanceledException</code> — адаптер не
           дочитывает источник «в стол». Без атрибута <code>[EnumeratorCancellation]</code> компилятор выдаёт
@@ -737,7 +737,7 @@ Console.WriteLine(ReferenceEquals(reader.BaseStream, bytes));                   
         ответ потоком. Что и когда увидит клиент, если он оборвёт соединение?»</strong>
         <span class="tag core">Senior</span> — адаптер-итератор <code>async IAsyncEnumerable&lt;string&gt;</code>
         с <code>foreach</code> по источнику, <code>await</code> и <code>yield return</code>: элементы приходят
-        по одному (в прогоне <code>54, 104, 154</code> мс), и клиент получает первый, не дождавшись последнего.
+        по одному (в прогоне — примерно 50, 100 и 150 мс), и клиент получает первый, не дождавшись последнего.
         Отмена через <code>WithCancellation</code> доходит до параметра только с
         <code>[EnumeratorCancellation]</code>: в прогоне после отмены на 60 мс прочитан <code>1</code> элемент
         из <code>3</code> и брошен <code>OperationCanceledException</code>. Без атрибута —
@@ -761,7 +761,7 @@ Console.WriteLine(ReferenceEquals(reader.BaseStream, bytes));                   
           (<code>InvariantCulture</code>), модель ошибок (<code>out string?</code> → <code>PaymentResult</code>)
           и асинхронность (<code>Task.FromResult</code> вместо блокировки).</li>
         <li>Асинхронный адаптер <code>IEnumerable&lt;T&gt;</code> → <code>IAsyncEnumerable&lt;T&gt;</code> отдаёт
-          элементы по одному (в замере 55, 107, 157 мс вместо одного «залпа» на ~150 мс) и требует
+          элементы по одному (в замере ≈55/107/157 мс вместо одного «залпа» на ~150 мс) и требует
           <code>[EnumeratorCancellation]</code> для отмены — иначе <code>warning CS8425</code>.</li>
         <li>Гарантий, которых нет у SDK (отмена посреди вызова, идемпотентность), адаптер не добавляет; он лишь
           честно ограничивает ожидания.</li>

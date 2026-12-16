@@ -576,6 +576,147 @@ bash scripts/probe/SpecificationProbe/run.sh
 9.0.2). Базовый класс `RepositoryBase<T>` абстрактный, поэтому в стенде есть свой наследник
 `OrderRepository`, а оценщик зарегистрирован как `SpecificationEvaluator.Default`.
 
+## DI-контейнер: времена жизни, captive dependency, ключи и декораторы
+
+```bash
+bash scripts/probe/DiProbe/run.sh
+```
+
+Тридцать три проверки, глава 1 раздела «Паттерны» («Dependency Injection»). Пакеты:
+Microsoft.Extensions.DependencyInjection 8.0.1, Scrutor 4.2.2, Autofac 8.1.1.
+
+1. **Времена жизни** — transient: два resolve в одном scope дают разные экземпляры; scoped: внутри
+   scope экземпляр один, в разных scope — разные; singleton: один экземпляр на все scope.
+2. **Captive dependency** — при `ValidateScopes = true` singleton со scoped-зависимостью не собирается
+   (`Cannot consume scoped service 'Leaf' from singleton 'Warmup'.`). Без проверок singleton держит
+   один scoped-экземпляр на все запросы, и этот экземпляр не освобождается при закрытии scope
+   (`Disposed=False`), а освобождается только вместе с корневым провайдером (`Disposed=True`).
+   Resolve scoped из корня при `ValidateScopes = true` запрещён (`Cannot resolve scoped service
+   'Leaf' from root provider.`), `ValidateOnBuild = true` показывает ошибку регистрации при старте
+   (`AggregateException: Some services are not able to be constructed …`).
+3. **Scrutor, скан сборки** — собраны три стратегии (`card, cash, bonus`); одиночный resolve отдаёт
+   последнюю регистрацию (`BonusStrategy`), выбор по ключу — словарь из `IEnumerable`, неизвестный
+   ключ — `KeyNotFoundException`.
+4. **Keyed services** — ключ выбирает реализацию (`CardStrategy`); `[FromKeyedServices]` в
+   конструкторе получает стратегию по ключу; неизвестный ключ — `InvalidOperationException`.
+5. **Две регистрации без ключей** — одиночный resolve молча отдаёт последнюю (`CashStrategy`), обе
+   реализации видны только через `IEnumerable` (2).
+6. **Scrutor `Decorate`** — снаружи `LoggingPriceCalculator`; первый вызов идёт
+   `log:begin > cache:miss > ef > log:end`, второй — `log:begin > cache:hit > log:end`, результат
+   один и тот же (`1000 == 1000`).
+7. **Autofac** — `RegisterDecorator` надевает тот же `LoggingPriceCalculator`, скан сборки нашёл 3
+   реализации, `InstancePerLifetimeScope` даёт один экземпляр на scope; captive dependency здесь
+   автоматически не ловится (`43ab04 = 43ab04`).
+8. **Фабрики** — Microsoft DI не резолвит `Func<T>` без регистрации (`InvalidOperationException`),
+   а `IServiceScopeFactory` даёт свой scope со своим scoped-экземпляром и освобождает зависимости
+   при закрытии scope (`True, True`). Autofac резолвит `Func<T>` без регистрации, а `Lazy<T>`
+   создаёт объект при первом обращении (`before=False, after=True`).
+
+## Options: IOptions, Snapshot, Monitor и валидация
+
+```bash
+bash scripts/probe/OptionsProbe/run.sh
+```
+
+Тринадцать проверок, глава 2 раздела «Паттерны» («Options»):
+
+1. **`IOptions`** — сам объект синглтон; после `Reload` значение не меняется (`3` → `3`): `Value`
+   кэшируется навсегда.
+2. **`IOptionsSnapshot`** — снимок на scope: внутри scope значение не меняется (`3` → `3` после
+   `Reload`), новый scope видит новое (`5`); объекты снимка в разных scope — разные экземпляры
+   (тип `OptionsManager<T>`).
+3. **`IOptionsMonitor`** — `CurrentValue` сразу новое (`7`), `OnChange` вызвался один раз.
+4. **Время жизни** — `IOptions` и `IOptionsMonitor` внедряются в синглтон, `IOptionsSnapshot` —
+   scoped, поэтому синглтон его не получит.
+5. **`ValidateOnStart`** — валидная конфигурация старт проходит, невалидная валит старт:
+   `DataAnnotation validation failed for 'ShopOptions' members: 'TimeoutSeconds' with the error:
+   'The field TimeoutSeconds must be between 1 and 60.'` и `'Endpoint' with the error: 'The Endpoint
+   field is not a valid fully-qualified http, https, or ftp URL.'`.
+6. **FluentValidation 12.2.0** — валит конфигурацию по своему правилу (`ShopOptions не прошёл
+   правила FluentValidation`).
+7. **Свой `IValidateOptions`** — участвует в `ValidateOnStart`: `Endpoint 'http://api.example'
+   должен начинаться с https://`.
+
+## Mediator и CQRS: свой посредник, MediatR, чтение через Dapper
+
+```bash
+bash scripts/probe/MediatorProbe/run.sh
+```
+
+Семнадцать проверок, глава 3 раздела «Паттерны» («Mediator и CQRS»), MediatR 12.4.1. Сначала свой
+посредник на чистом C# (словарь + рефлексия), затем тот же сценарий на MediatR, затем CQRS в одном
+процессе: EF Core пишет в SQLite, Dapper читает тот же файл.
+
+1. **Чистый C#** — обработчик найден по типу запроса (`42`); поведения идут в порядке регистрации
+   (`log:in > validate > handler > log:out`); поведение может не пустить к обработчику; неизвестный
+   запрос падает понятно (`Нет обработчика для запроса Unknown`); уведомление уходит всем
+   подписчикам (3).
+2. **MediatR, запрос и поведения** — `Send` находит обработчик по типу запроса; порядок регистрации
+   (`audit:in > validate > handler > audit:out`); валидация в пайплайне останавливает обработку
+   (`audit:in > validate`); `IRequestExceptionHandler` подменяет ответ на
+   `00000000-0000-0000-0000-000000000000`, а без него исключение доходит до вызывающего (`boom`).
+3. **Уведомления** — `Publish` отдаёт событие всем (`email, sms`) и вызывает обработчики по очереди:
+   `204` мс на две задержки по `100` мс.
+4. **Регистрация** — обработчики transient; `ISender` и `IPublisher` — отдельные контракты.
+5. **CQRS** — Dapper читает то, что записал EF Core (`строк: 1, Total=250.0`); `AsNoTracking` не
+   оставляет записей в трекере (`0` против `1`); `ToQueryString` показывает SQL до выполнения:
+   `SELECT "o"."Id", "o"."Customer", "o"."Total" FROM "Orders" AS "o" WHERE "o"."Customer" = 'alice'`.
+
+Базу в `data/` `run.sh` удаляет перед прогоном: без этого повторный запуск даёт 2 строки вместо 1 и
+проверка CQRS падает.
+
+## Наблюдатель: event, DI, MediatR и события до SaveChanges
+
+```bash
+bash scripts/probe/ObserverProbe/run.sh
+```
+
+Тринадцать проверок, глава 8 раздела «Паттерны» («Наблюдатель»): C# `event`, список обработчиков из
+DI, MediatR `INotification` и публикация доменного события до и после `SaveChanges` (SQLite).
+
+1. **`event`** — одно событие доходит до всех подписчиков в порядке подписки
+   (`email:1500 > stock > analytics`); `-=` снимает подписчика.
+2. **Утечка** — после `-=` подписчик собирается GC (`IsAlive=False, подписчиков=0`), подписанный
+   объект жив, пока жив издатель (`IsAlive=True, подписчиков=1`).
+3. **DI** — `IEnumerable<T>` отдаёт обработчиков в порядке регистрации (`email > stock > analytics`);
+   пустой список обработчиков — не ошибка (вызовов: 0).
+4. **MediatR** — `Publish` доставляет уведомление всем (`email, audit`); исключение обработчика
+   уведомления доходит до вызывающего (`boom`) — «каждый сам за себя».
+5. **Доменные события и `SaveChanges`** — после `SaveChanges` обработчик видит новый статус
+   (`handled, status:Paid`), до него — старый (`handled, status:New`); публикация до `SaveChanges`
+   при упавшем коммите отправляет событие о несостоявшемся изменении
+   (`DbUpdateException; журнал: handled, status:New`), после отката в базе остаётся `New`.
+
+## Адаптер: чужой SDK за нашим портом, декоратор и поток
+
+```bash
+bash scripts/probe/AdapterProbe/run.sh
+```
+
+Восемнадцать проверок, глава 9 раздела «Паттерны» («Адаптер»), .NET 8,
+Microsoft.Extensions.DependencyInjection 8.0.1 и Scrutor 4.2.2:
+
+1. **Перевод типов, формата и ошибок** — успех: `Success=True txn=TX-1001 code=null`; `decimal` в
+   строку ровно двумя знаками и точкой (`SDK получил: 1499.00`), без `InvariantCulture` уехало бы
+   `1499,00`; отказ SDK: `Success=False code=unsupported_currency`, без исключения.
+2. **`Task.FromResult` и отмена** — `IsCompleted=True` до `await`; с отменённым токеном исключение
+   бросается синхронно, до получения `Task` (`throw до получения Task, вызовов SDK: 0`).
+3. **Коды ошибок** — `Map(null) → None`, `Map("card_declined") → CardDeclined`, незнакомый
+   `new_code_from_v11 → Unknown`.
+4. **Композиция против наследования** — `Refund(500m) → R-77` через чужой `MakeRefund`;
+   `LegacyRefundSdk` закрыт (`IsSealed=True`, унаследовать нельзя — CS0509); не `sealed` класс
+   унаследовать можно: `GetReport(42) → report(42 rows)`.
+5. **DI** — за `IPaymentGateway` стоит `LegacyPaymentAdapter`; singleton — тот же экземпляр на
+   каждый запрос.
+6. **Scrutor `Decorate` поверх адаптера** — снаружи `LoggingPaymentGateway`, внутри адаптер → SDK;
+   запись `log:1.00 EUR`, у SDK `Calls=1, LastAmount=1.00` — второго вызова нет.
+7. **Потоковый адаптер `IEnumerable → IAsyncEnumerable`** — элементы приходят по одному с шагом
+   ≈50 мс (в прогоне 55, 105, 156 мс: точные миллисекунды зависят от запуска);
+   `WithCancellation` + `[EnumeratorCancellation]` доходят до итератора (отменено после 1 элемента
+   из 3); обратный адаптер `ToBlockingEnumerable()` в .NET 8 есть (2 элемента).
+8. **BCL** — `StreamReader` превращает байтовый `Stream` в текстовый `TextReader`
+   (`первая / вторая`), `BaseStream` — тот же поток.
+
 ## Подсветка C#-блоков
 
 ```bash
