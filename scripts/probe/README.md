@@ -778,6 +778,42 @@ Microsoft.EntityFrameworkCore.Sqlite 8.0.13 и FluentValidation 12.2.0:
 9. **`StringBuilder` — не Builder** — `Append` возвращает тот же объект (`тот же=True`), строка
    `Отчёт 2024`.
 
+## Прокси (Заместитель): ProxyProbe
+
+```bash
+bash scripts/probe/ProxyProbe/run.sh
+```
+
+Двадцать семь проверок, глава 12 раздела «Паттерны» («Прокси (Заместитель)»), .NET 8,
+Microsoft.Extensions.DependencyInjection 8.0.1, Castle.Core 5.1.1, Microsoft.EntityFrameworkCore.Sqlite
+и Microsoft.EntityFrameworkCore.Proxies 8.0.13. Свой кэширующий, защитный и ленивый прокси на одном
+интерфейсе `IPriceCatalog`, контраст с декоратором, потом прокси, которые создаёт рантайм, и цена
+перехвата.
+
+1. **Кэширующий прокси** — первый вызов идёт в реальный сервис (`price=1990 calls=1`), повторный — из
+   кэша (`price=1990 calls=1 hits=1`), другой ключ — снова вызов (`price=350 calls=2`), после TTL
+   (`now = now.AddSeconds(31)`) — снова вызов (`price=1990 calls=3 hits=1`).
+2. **Защитный прокси** — гость: `UnauthorizedAccessException, calls=0` (отказ до вызова реального);
+   администратор: `price=1990 calls=1`.
+3. **Ленивый прокси** — до первого вызова `created=0 Real=null`; первый вызов
+   `price=1990 created=1`; второй — `price=350 created=1 тот же=True`.
+4. **Прокси против декоратора** — декоратор пропускает оба вызова (`декоратор calls=2`), прокси —
+   только первый (`прокси calls=1`); снаружи оба `IPriceCatalog` (`LoggingDecorator, CachingPriceProxy`).
+5. **DI** — `AddSingleton` с фабрикой: один прокси и один кэш (`тот же экземпляр=True, calls=1`);
+   `AddTransient` — у каждого свой кэш (`calls=2`).
+6. **`DispatchProxy`** — сгенерированный тип `generatedProxy_1` с базовым `CachingDispatchProxy`; кэш
+   перехватчика работает (`price=1990/1990 calls=1`), `Invoke` видит `MethodInfo.GetPrice` и два
+   перехвата; класс не принимается — `ArgumentException: The type 'VirtualCatalog' must be an interface,
+   not a class. (Parameter 'T')`.
+7. **Castle DynamicProxy** — интерфейсный прокси `IPriceCatalogProxy` (`calls=1 перехватов=2`); классовый:
+   `virtual` перехвачен, не-virtual — нет (`virtual=1990 nonvirtual=42 calls=1 перехватов=1`);
+   `sealed` класс — `TypeLoadException: Could not load type 'Castle.Proxies.RealPriceCatalogProxy' from
+   assembly 'DynamicProxyGenAssembly2, ...' because the parent type is sealed.`
+8. **EF Core Lazy Loading Proxies** — с `UseLazyLoadingProxies()` EF возвращает `AuthorProxy` и
+   навигация догружается (`тип=AuthorProxy books=2`); без прокси тот же `Find` даёт `тип=Author books=0`.
+9. **Цена перехвата** (200 000 вызовов) — прямой вызов `≈4.3 мс, 0 Б`; свой кэш-прокси `≈20.4 мс, 0 Б`;
+   `DispatchProxy` `≈58.5 мс, 12 800 000 Б` (64 Б/вызов); Castle `≈47.5 мс, 28 800 000 Б` (144 Б/вызов).
+
 ## Подсветка C#-блоков
 
 ```bash

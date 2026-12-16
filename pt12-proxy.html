@@ -1,0 +1,697 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 12 · Прокси (Заместитель): кэш, защита и ленивая загрузка за тем же интерфейсом</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="pt11-command-mediator.html">← Медиатор</a>
+  <span class="booktitle">Паттерны в .NET</span>
+  <a href="pt15-solid.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Паттерны · Часть III. Структурные и порождающие паттерны</div>
+    <h1>Глава 12. Прокси (Заместитель): кэш, защита и ленивая загрузка за тем же интерфейсом</h1>
+    <div class="box gold">
+      <span class="t">Как это спросят на интервью</span>
+      <p><strong>Вопрос:</strong> «Каталог цен ходит в базу на каждый вызов. Нужно кэшировать ответы на
+        30 секунд и пускать к ценам только администратора — не меняя ни сам сервис, ни вызывающий код.
+        Что поставите и чем за это заплатите?»</p>
+      <p><strong>Фокус ответа:</strong> прокси — класс <em>того же</em> интерфейса, который решает, вызывать
+        ли реальный сервис: повторный вызов берётся из кэша (<code>calls=1</code>), гостю отказ до вызова
+        (<code>UnauthorizedAccessException</code>, <code>calls=0</code>), реальный объект создаётся при первом
+        обращении (<code>created=0 → 1</code>); форма та же, что у декоратора, но декоратор всегда вызывает
+        дальше (<code>calls=2</code>), а платить приходится аллокациями и временем перехвата:
+        <code>DispatchProxy</code> — 64 Б на вызов, Castle — 144 Б, свой кэш-прокси — 0 Б.
+        <em>(Антипаттерн, на котором сыплются: «впишу кэш и проверку роли прямо в сервис» — сервис
+        превращается в комбайн, а проверяется только целиком)</em></p>
+    </div>
+    <p class="sublead">Прокси и декоратор выглядят одинаково: оба реализуют тот же интерфейс и оборачивают
+      объект. Разница в вопросе, который они решают. Декоратор <em>добавляет</em> поведение и всегда идёт
+      дальше; прокси <strong>контролирует доступ</strong> к реальному объекту и вправе вообще его не
+      вызывать — отдать из кэша, отказать по правам, создать при первом обращении. Разберём три вида прокси
+      построчно и проверим на стенде, включая то, как это делают <code>DispatchProxy</code>, Castle
+      DynamicProxy и EF Core.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Разминка: идея на двадцати строках</h2>
+    <p>Наш вызывающий код знает только интерфейс каталога и настоящий сервис:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public interface IPriceCatalog                                    // интерфейс каталога цен: его видят и прокси, и декоратор
+{
+    decimal GetPrice(string sku);                                 // единственный метод — цена по артикулу
+}
+
+public sealed class RealPriceCatalog : IPriceCatalog              // настоящий сервис: в проде он ходит в базу
+{
+    public int Calls { get; private set; }                        // счётчик вызовов — по нему видно, дошёл ли вызов
+    public decimal GetPrice(string sku)                           // «дорогая» операция
+    {
+        Calls++;                                                  // фиксируем вызов
+        return sku == "A-1" ? 1990m : 350m;                       // две цены для проверок
+    }
+}</code></pre>
+    </div>
+    <p>Прокси кэширует ответ на 30 секунд: он реализует <em>тот же</em> интерфейс и держит реальный сервис
+      полем. Если запись свежая — прокси отвечает сам, не вызывая реальный сервис:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class CachingPriceProxy : IPriceCatalog             // тот же интерфейс, что у реального сервиса
+{
+    private readonly IPriceCatalog _inner;                        // обёрнутый реальный сервис
+    private readonly Func&lt;DateTimeOffset&gt; _clock;                 // часы: в тестах управляемые, а не UtcNow
+    private readonly TimeSpan _ttl;                               // сколько живёт запись кэша
+    private readonly Dictionary&lt;string, (decimal Price, DateTimeOffset Expires)&gt; _cache = new(); // «артикул → цена и срок»
+
+    public CachingPriceProxy(IPriceCatalog inner, Func&lt;DateTimeOffset&gt; clock, TimeSpan ttl) // сервис, часы и TTL снаружи
+    {
+        _inner = inner;                                           // запоминаем сервис
+        _clock = clock;                                           // запоминаем источник времени
+        _ttl = ttl;                                               // запоминаем срок жизни
+    }
+
+    public decimal GetPrice(string sku)                           // решение: вызвать реальный или ответить из кэша
+    {
+        if (_cache.TryGetValue(sku, out var entry) &amp;&amp; entry.Expires &gt; _clock()) // есть и не протухла
+            return entry.Price;                                   // попадание: реальный сервис не вызывается
+        var price = _inner.GetPrice(sku);                         // промах: единственный вызов реального
+        _cache[sku] = (price, _clock() + _ttl);                   // запоминаем цену и срок
+        return price;                                             // отдаём цену вызывающему
+    }
+}</code></pre>
+    </div>
+    <p>Вызывающий код не изменился: он по-прежнему работает с <code>IPriceCatalog</code>. А реальный сервис
+      при двух одинаковых запросах вызывается один раз.</p>
+    <div class="box note">
+      <span class="t">Прокси решает, вызывать ли реальный объект вообще</span>
+      <p>Это и есть граница с декоратором (глава 5). Декоратор добавляет к вызову поведение и <em>всегда</em>
+        делегирует дальше (лог, метрики, повтор). Прокси — <strong>заместитель</strong>: он отвечает вместо
+        реального объекта, когда может, и только при необходимости идёт к нему. Кэш, права, ленивая
+        инициализация, удалённый вызов — типичные причины поставить заместителя.</p>
+    </div>
+    <h2>Запускаем: кэш, промах и TTL на управляемых часах</h2>
+    <p>Стенд — консольная программа .NET 8 (<code>bash scripts/probe/ProxyProbe/run.sh</code>, 27 проверок,
+      расхождений нет). Чтобы не ждать тридцать секунд настоящего времени, часы передаются параметром:
+      <code>Func&lt;DateTimeOffset&gt;</code> в тесте указывает на переменную <code>now</code>, которую двигаем
+      руками.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var real = new RealPriceCatalog();                                     // настоящий сервис — считаем его вызовы
+var now = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);      // управляемые часы вместо UtcNow
+var cache = new CachingPriceProxy(real, () =&gt; now, TimeSpan.FromSeconds(30)); // прокси с TTL 30 секунд
+var first = cache.GetPrice("A-1");                                     // первый вызов: кэш пуст
+var second = cache.GetPrice("A-1");                                    // второй вызов того же ключа
+var other = cache.GetPrice("B-2");                                     // другой ключ — другой промах
+now = now.AddSeconds(31);                                              // переводим часы за границу TTL
+var expired = cache.GetPrice("A-1");                                   // запись протухла — прокси идёт в сервис</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: четыре факта о кэширующем прокси</span>
+      <ul>
+        <li><strong>Первый вызов идёт в реальный сервис:</strong> <code>price=1990 calls=1</code> — промах
+          прокси делегирует реальному.</li>
+        <li><strong>Второй вызов — из кэша:</strong> <code>price=1990 calls=1 hits=1</code> — реальный сервис
+          не вызывался ни разу сверх первого.</li>
+        <li><strong>Другой ключ — снова вызов:</strong> <code>price=350 calls=2</code> — запись хранится на
+          каждый артикул.</li>
+        <li><strong>После TTL — снова вызов:</strong> часы ушли на 31 секунду, и
+          <code>price=1990 calls=3 hits=1</code> — попаданий всё ещё одно, значит запись протухла и прокси
+          пошёл в сервис.</li>
+      </ul>
+    </div>
+    <div class="box note">
+      <span class="t">Почему часы — параметр, а не <code>DateTimeOffset.UtcNow</code> внутри</span>
+      <p>Если прокси сам читает системные часы, проверить TTL можно только <code>Thread.Sleep</code> на
+        тридцать секунд. С <code>Func&lt;DateTimeOffset&gt;</code> из стенда границу TTL переводит одна
+        строка <code>now = now.AddSeconds(31)</code>, и тест остаётся мгновенным. Это правило не про паттерн,
+        а про тестируемость: зависимость от времени — тоже зависимость.</p>
+    </div>
+
+    <h2>Второй вид: защитный прокси — права до вызова</h2>
+    <p>Защитный прокси отвечает на вопрос «а можно ли вообще?». Проверка стоит <em>до</em> вызова реального
+      сервиса, поэтому неавторизованный запрос не доходит до базы:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class ProtectionPriceProxy : IPriceCatalog            // защитный прокси: проверяет право до вызова
+{
+    private readonly IPriceCatalog _inner;                          // реальный сервис
+    private readonly string _role;                                  // роль того, от чьего имени идёт вызов
+
+    public ProtectionPriceProxy(IPriceCatalog inner, string role)   // сервис и роль — снаружи
+    {
+        _inner = inner;                                             // запоминаем сервис
+        _role = role;                                               // запоминаем роль
+    }
+
+    public decimal GetPrice(string sku)                             // сначала права, потом реальный вызов
+    {
+        if (_role != "admin")                                       // не администратор — отказ
+            throw new UnauthorizedAccessException($"роль {_role} не имеет доступа к ценам"); // исключение до вызова
+        return _inner.GetPrice(sku);                                // разрешённому — обычный вызов
+    }
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var guarded = new RealPriceCatalog();                               // реальный сервис под защитой
+var guest = new ProtectionPriceProxy(guarded, "guest");             // прокси с ролью гостя
+try
+{
+    guest.GetPrice("A-1");                                          // гостю цены недоступны
+}
+catch (UnauthorizedAccessException ex)                              // прокси отказывает до вызова реального
+{
+    Console.WriteLine(ex.GetType().Name);                           // UnauthorizedAccessException
+}
+var admin = new ProtectionPriceProxy(guarded, "admin");             // тот же сервис, роль администратора
+Console.WriteLine(admin.GetPrice("A-1"));                           // 1990 — администратору можно</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: отказ не дошёл до сервиса</span>
+      <ul>
+        <li><strong>Гость:</strong> <code>UnauthorizedAccessException, calls=0</code> — исключение брошено на
+          входе в прокси, реальный сервис не вызван ни разу.</li>
+        <li><strong>Администратор:</strong> <code>price=1990 calls=1</code> — разрешённый вызов дошёл до
+          реального ровно один раз.</li>
+      </ul>
+    </div>
+
+    <h2>Третий вид: ленивый прокси — реальный объект по требованию</h2>
+    <p>Виртуальный (ленивый) прокси создаёт «тяжёлый» объект только при первом обращении к нему. Пока
+      к прокси не обратились, конструктор реального сервиса не вызывался ни разу:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class LazyPriceProxy : IPriceCatalog                  // ленивый прокси: реальный объект создаётся по требованию
+{
+    private readonly Func&lt;IPriceCatalog&gt; _factory;                   // как создать реальный объект
+    private IPriceCatalog? _inner;                                  // созданный объект; до первого вызова — null
+    public IPriceCatalog? Real =&gt; _inner;                           // видно в проверках: объекта ещё нет
+
+    public LazyPriceProxy(Func&lt;IPriceCatalog&gt; factory) =&gt; _factory = factory; // фабрика приходит снаружи
+
+    public decimal GetPrice(string sku)                             // при первом обращении создаём реальный
+    {
+        _inner ??= _factory();                                      // создаётся ровно один раз
+        return _inner.GetPrice(sku);                                // дальше — вызов реального
+    }
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var created = 0;                                                    // счётчик созданий реального объекта
+var lazyReal = new RealPriceCatalog();                              // сам объект готов, но прокси его ещё не взял
+var lazy = new LazyPriceProxy(() =&gt; { created++; return lazyReal; }); // фабрика реального — внутри прокси
+Console.WriteLine($"{created} {lazy.Real is null}");                // 0 True — конструктор ещё не вызывался
+var lazyFirst = lazy.GetPrice("A-1");                               // первый вызов — прокси создаёт реальный
+Console.WriteLine($"{lazyFirst} {created}");                        // 1990 1 — создание произошло здесь
+var lazySecond = lazy.GetPrice("B-2");                              // второй вызов — реальный уже есть
+Console.WriteLine($"{lazySecond} {created}");                       // 350 1 — второго создания нет</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: три состояния ленивого прокси</span>
+      <ul>
+        <li><strong>До первого вызова:</strong> <code>created=0 Real=null</code> — прокси создан, реального
+          объекта нет.</li>
+        <li><strong>Первый вызов:</strong> <code>price=1990 created=1</code> — реальный создаётся в момент
+          обращения.</li>
+        <li><strong>Второй вызов:</strong> <code>price=350 created=1 тот же=True</code> — прокси держит тот же
+          экземпляр, повторного создания нет.</li>
+      </ul>
+    </div>
+
+    <h2>Прокси и декоратор рядом: форма одна, смысл разный</h2>
+    <p>Сравним два класса с одним и тем же интерфейсом. Декоратор всегда пропускает вызов дальше и лишь
+      добавляет вокруг него своё поведение:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class LoggingDecorator : IPriceCatalog                // декоратор того же интерфейса — для контраста
+{
+    private readonly IPriceCatalog _inner;                          // реальный сервис
+    private readonly List&lt;string&gt; _log;                             // журнал вызовов
+    public LoggingDecorator(IPriceCatalog inner, List&lt;string&gt; log)  // сервис и журнал — снаружи
+    {
+        _inner = inner;                                             // запоминаем сервис
+        _log = log;                                                 // запоминаем журнал
+    }
+
+    public decimal GetPrice(string sku)                             // декоратор не выбирает «вызвать или нет»
+    {
+        _log.Add($"log:{sku}");                                     // своё поведение до вызова
+        return _inner.GetPrice(sku);                                // и всегда делегирует дальше
+    }
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var decReal = new RealPriceCatalog();                               // реальный сервис под декоратором
+var log = new List&lt;string&gt;();                                       // журнал декоратора
+IPriceCatalog decorated = new LoggingDecorator(decReal, log);       // декоратор того же интерфейса
+decorated.GetPrice("A-1");                                          // первый вызов
+decorated.GetPrice("A-1");                                          // второй вызов
+var proxReal = new RealPriceCatalog();                              // отдельный реальный сервис под прокси
+IPriceCatalog cached = new CachingPriceProxy(proxReal, () =&gt; DateTimeOffset.UtcNow, TimeSpan.FromMinutes(1)); // кэширующий прокси
+cached.GetPrice("A-1");                                             // первый вызов — промах
+cached.GetPrice("A-1");                                             // второй вызов — попадание</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: два одинаковых вызова — разный результат</span>
+      <ul>
+        <li><strong>Декоратор:</strong> <code>декоратор calls=2</code> — оба вызова дошли до реального сервиса,
+          в журнале <code>log=2</code> записи.</li>
+        <li><strong>Прокси:</strong> <code>прокси calls=1</code> — второй вызов реальный сервис не получил:
+          его обслужил заместитель.</li>
+        <li><strong>Интерфейс не отличает их:</strong> <code>LoggingDecorator, CachingPriceProxy</code> — снаружи
+          оба <code>IPriceCatalog</code>. Поэтому выбор между ними определяет цель, а не сигнатура.</li>
+      </ul>
+    </div>
+    <div class="box note">
+      <span class="t">Практический тест: декоратор <em>усиливает</em>, прокси <em>замещает</em></span>
+      <p>Спросите себя: «обязан ли этот метод при каждом вызове доходить до реального объекта?» Если да —
+        это декоратор (лог, метрики, повтор). Если нет — прокси: он имеет право ответить сам, отказать или
+        отложить создание. Из этого же следует правило: кэш-прокси <strong>не добавляют поверх</strong>
+        декоратора «на всякий случай», иначе вы получите два объекта, каждый из которых считает, что главный.</p>
+    </div>
+
+    <h2>Регистрация в DI: кэш живёт в прокси, прокси — в singleton</h2>
+    <p>Кэш-прокси — это состояние. Значит, в контейнере он должен быть одним на приложение, иначе каждый
+      резолв получает собственный пустой кэш:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">services.AddSingleton&lt;RealPriceCatalog&gt;();                          // реальный сервис — один на приложение
+services.AddSingleton&lt;IPriceCatalog&gt;(sp =&gt; new CachingPriceProxy( // прокси-синглтон: кэш один на всех
+    sp.GetRequiredService&lt;RealPriceCatalog&gt;(),                      // реальный сервис берём из контейнера
+    () =&gt; DateTimeOffset.UtcNow, TimeSpan.FromMinutes(1)));         // часы и TTL</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: singleton и transient — два разных мира</span>
+      <ul>
+        <li><strong><code>AddSingleton</code> с фабрикой:</strong> два резолва дали один и тот же
+          <code>CachingPriceProxy</code> (<code>тот же экземпляр=True</code>), реальный сервис вызван один раз
+          (<code>calls=1</code>): кэш общий.</li>
+        <li><strong><code>AddTransient</code> с фабрикой:</strong> каждый резолв — новый прокси, а значит новый
+          пустой кэш: два одинаковых запроса вызывали реальный сервис дважды (<code>calls=2</code>). Кэш
+          формально есть, пользы нет.</li>
+      </ul>
+    </div>
+
+    <h2>Как это выглядит в реальном проде</h2>
+    <p>Свой прокси-класс — понятная школа, но в рабочем коде чаще встречаются прокси, которые создаёт
+      рантайм: <code>System.Reflection.DispatchProxy</code> из BCL, Castle DynamicProxy и прокси-сущности
+      EF Core для ленивой загрузки. Всё ниже прогнано стендом
+      <code>bash scripts/probe/ProxyProbe/run.sh</code> (27 проверок, расхождений нет) на .NET 8, Castle.Core
+      5.1.1, Microsoft.EntityFrameworkCore.Sqlite и Microsoft.EntityFrameworkCore.Proxies 8.0.13.</p>
+
+    <h3>Уровень 1: <code>DispatchProxy</code> — прокси-тип генерируется в рантайме</h3>
+    <p>Вместо ручного класса-обёртки можно описать только <em>перехватчик</em>: вызовы метода интерфейса
+      попадают в <code>Invoke</code>, где видно <code>MethodInfo</code> и аргументы. Тип-прокси рантайм
+      сгенерирует сам.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public class CachingDispatchProxy : DispatchProxy                  // перехватчик: наследник DispatchProxy из BCL
+{
+    private readonly Dictionary&lt;string, decimal&gt; _cache = new();     // кэш ответов по артикулу
+    private IPriceCatalog? _inner;                                 // реальный сервис (задаётся после Create)
+    public int Intercepted { get; private set; }                   // сколько вызовов перехвачено
+    public string? LastMethod { get; private set; }                // имя последнего перехваченного метода
+
+    public static IPriceCatalog Wrap(IPriceCatalog inner)          // собирает прокси и кладёт внутрь реальный сервис
+    {
+        var proxy = Create&lt;IPriceCatalog, CachingDispatchProxy&gt;();   // возвращает сгенерированного наследника
+        ((CachingDispatchProxy)(object)proxy)._inner = inner;      // у наследника видны поля базового типа
+        return proxy;                                              // наружу — IPriceCatalog
+    }
+
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) // сюда попадает каждый вызов метода интерфейса
+    {
+        Intercepted++;                                             // считаем перехват
+        LastMethod = targetMethod?.Name;                           // запоминаем имя метода
+        var sku = (string)args![0]!;                               // единственный аргумент GetPrice — артикул
+        if (_cache.TryGetValue(sku, out var cached))               // есть в кэше?
+            return cached;                                         // попадание: реальный вызывать не надо
+        var result = (decimal)targetMethod!.Invoke(_inner!, args)!; // промах: вызываем реальный через рефлексию
+        _cache[sku] = result;                                      // запоминаем ответ
+        return result;                                             // и возвращаем
+    }
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var dpReal = new RealPriceCatalog();                               // реальный сервис для интерфейсного прокси
+var dp = CachingDispatchProxy.Wrap(dpReal);                         // Create&lt;IPriceCatalog, CachingDispatchProxy&gt;()
+var dpState = (CachingDispatchProxy)(object)dp;                     // сгенерированный тип наследует перехватчик
+Console.WriteLine($"{dp.GetType().Name}, базовый={dp.GetType().BaseType?.Name}"); // generatedProxy_1, базовый=CachingDispatchProxy
+var dpFirst = dp.GetPrice("A-1");                                   // первый вызов: промах кэша перехватчика
+var dpSecond = dp.GetPrice("A-1");                                  // второй вызов: попадание
+Console.WriteLine($"{dpFirst}/{dpSecond} calls={dpReal.Calls} перехватов={dpState.Intercepted}"); // 1990/1990 calls=1 перехватов=2</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: <code>DispatchProxy</code> — только интерфейс</span>
+      <ul>
+        <li><strong>Тип сгенерирован:</strong> <code>generatedProxy_1</code>, его базовый тип —
+          <code>CachingDispatchProxy</code>; наружу он по-прежнему <code>IPriceCatalog</code>.</li>
+        <li><strong>Перехват работает:</strong> два вызова дали <code>price=1990/1990 calls=1</code> — в
+          <code>Invoke</code> попали оба, реальный сервис вызван один раз, имя метода — <code>GetPrice</code>,
+          перехватов <code>2</code>.</li>
+        <li><strong>Класс не проксируется:</strong> <code>DispatchProxy.Create&lt;VirtualCatalog, ...&gt;()</code>
+          бросает <code>ArgumentException: The type 'VirtualCatalog' must be an interface, not a class.
+          (Parameter 'T')</code>. Для класса нужен Castle DynamicProxy.</li>
+      </ul>
+    </div>
+
+    <h3>Уровень 2: Castle DynamicProxy — интерфейсом и классом</h3>
+    <p>Тот же перехват, но библиотека умеет и классы: <code>CreateInterfaceProxyWithTarget</code> строит
+      прокси для интерфейса с реальным объектом в качестве target, <code>CreateClassProxy</code> — наследника
+      класса. Перехватчик работает с <code>IInvocation</code>: хочешь вызвать реальный метод — зовёшь
+      <code>Proceed()</code>, хочешь ответить сам — пишешь в <code>ReturnValue</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public class CachingInterceptor : IInterceptor                     // перехватчик Castle: решает, вызывать ли Proceed
+{
+    private readonly Dictionary&lt;string, decimal&gt; _cache = new();     // кэш ответов по артикулу
+    public int Intercepted { get; private set; }                   // сколько вызовов перехвачено
+
+    public void Intercept(IInvocation invocation)                  // Castle вызывает это на каждый перехваченный метод
+    {
+        Intercepted++;                                             // считаем перехват
+        if (invocation.Method.Name == "GetPrice" &amp;&amp; invocation.Arguments.Length == 1) // только наш метод с одним аргументом
+        {
+            var sku = (string)invocation.Arguments[0]!;            // артикул из аргументов
+            if (_cache.TryGetValue(sku, out var cached))           // есть в кэше?
+            {
+                invocation.ReturnValue = cached;                   // попадание: реальный метод не вызываем
+                return;                                            // Intercept завершён
+            }
+            invocation.Proceed();                                  // промах: вызываем реальный метод
+            _cache[sku] = (decimal)invocation.ReturnValue!;        // запоминаем результат
+            return;                                                // готово
+        }
+        invocation.Proceed();                                      // любой другой метод — просто дальше
+    }
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var castleReal = new RealPriceCatalog();                            // реальный сервис под интерфейсным прокси
+var interceptor = new CachingInterceptor();                         // перехватчик с кэшем
+var castleProxy = new ProxyGenerator()                              // ProxyGenerator из Castle.Core
+    .CreateInterfaceProxyWithTarget&lt;IPriceCatalog&gt;(castleReal, interceptor); // прокси реализует интерфейс, target — реальный объект
+var classInterceptor = new CachingInterceptor();                    // отдельный перехватчик для классового прокси
+var classCastle = new ProxyGenerator().CreateClassProxy&lt;VirtualCatalog&gt;(classInterceptor); // прокси наследует класс
+var castleVirt = classCastle.GetPrice("A-1");                       // virtual-метод перехвачен и вызван реальный
+var castleNonVirt = classCastle.NonVirtual(21);                     // не-virtual метод перехватчика не видит
+
+public class VirtualCatalog : IPriceCatalog                        // класс для классовых прокси: virtual можно перехватить
+{
+    public int Calls { get; private set; }                         // сколько раз вызывался реальный метод
+    public virtual decimal GetPrice(string sku)                    // virtual: переопределяется прокси
+    {
+        Calls++;                                                   // фиксируем вызов
+        return sku == "A-1" ? 1990m : 350m;                        // те же две цены
+    }
+
+    public decimal NonVirtual(int x) =&gt; x * 2;                     // не virtual: перехват невозможен
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: что перехватывает Castle, а что нет</span>
+      <ul>
+        <li><strong>Интерфейсный прокси:</strong> тип <code>IPriceCatalogProxy</code>, два вызова —
+          <code>price=1990/1990 calls=1 перехватов=2</code>: перехватчик видел оба, реальный сервис вызван
+          один раз.</li>
+        <li><strong>Классовый прокси:</strong> <code>virtual=1990 nonvirtual=42 calls=1 перехватов=1</code> —
+          <code>GetPrice</code> (virtual) перехвачен и дошёл до реального, а <code>NonVirtual(21)</code> вернул
+          <code>42</code> в обход перехватчика: не-virtual член переопределить нельзя.</li>
+        <li><strong><code>sealed</code>-класс:</strong> <code>CreateClassProxy&lt;RealPriceCatalog&gt;</code>
+          падает с <code>TypeLoadException: Could not load type 'Castle.Proxies.RealPriceCatalogProxy' from
+          assembly 'DynamicProxyGenAssembly2, ...' because the parent type is sealed.</code> Прокси для класса —
+          это наследник, а наследника у <code>sealed</code> не бывает.</li>
+      </ul>
+    </div>
+
+    <h3>Уровень 3: EF Core Lazy Loading Proxies — прокси-сущности, которые догружают навигации</h3>
+    <p>Самый частый прокси в .NET-проде руками не пишут: его создаёт EF Core, если включён
+      <code>UseLazyLoadingProxies()</code>. Прокси-класс наследует вашу сущность и переопределяет
+      <code>virtual</code>-навигации: при обращении к незагруженной навигации он сам идёт в базу.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public class Author                                      // сущность EF: не sealed и virtual-навигация — требование прокси
+{
+    public int Id { get; set; }                          // первичный ключ
+    public string Name { get; set; } = "";               // имя автора
+    public virtual List&lt;Book&gt; Books { get; set; } = new(); // virtual: прокси переопределяет свойство и догружает книги
+}
+
+public class Book                                        // вторая сущность
+{
+    public int Id { get; set; }                          // первичный ключ
+    public string Title { get; set; } = "";              // название книги
+    public int AuthorId { get; set; }                    // внешний ключ на автора
+    public virtual Author Author { get; set; } = null!;  // обратная навигация тоже virtual
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var lazyOptions = new DbContextOptionsBuilder&lt;LibraryDb&gt;() // настройки контекста с прокси
+    .UseSqlite("Data Source=data/proxy.db")              // файл SQLite в папке стенда
+    .UseLazyLoadingProxies()                             // EF создаёт прокси-наследников сущностей
+    .Options;                                            // готовые опции
+using (var db = new LibraryDb(lazyOptions))              // новый контекст: в памяти ничего не закэшировано
+{
+    var author = db.Authors.Find(1)!;                    // Find — без Include, навигации не загружены
+    var books = author.Books.Count;                      // обращение к навигации — прокси делает запрос
+    Console.WriteLine($"{author.GetType().Name} {books}"); // AuthorProxy 2 — тип подменён, книги загружены
+}
+var plainOptions = new DbContextOptionsBuilder&lt;LibraryDb&gt;().UseSqlite("Data Source=data/proxy.db").Options; // тот же файл без прокси
+using (var db = new LibraryDb(plainOptions))             // контекст без UseLazyLoadingProxies
+{
+    var author = db.Authors.Find(1)!;                    // тот же Find
+    Console.WriteLine($"{author.GetType().Name} {author.Books.Count}"); // Author 0 — ни прокси, ни загрузки
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: прокси-сущность и ленивая загрузка</span>
+      <ul>
+        <li><strong>С прокси:</strong> <code>тип=AuthorProxy books=2</code> — EF вернул не <code>Author</code>, а
+          сгенерированного наследника; обращение к <code>Books</code> впервые в этом контексте — и книги
+          загружены (<code>2</code>).</li>
+        <li><strong>Без прокси:</strong> <code>тип=Author books=0</code> — тот же <code>Find</code> без
+          <code>Include</code> даёт настоящий <code>Author</code> с пустой навигацией.</li>
+        <li><strong>Побочный эффект прокси:</strong> запрос происходит незаметно в момент чтения свойства, а не
+          в момент запроса данных — поэтому в списках явно пишут <code>Include</code> (глава 7), а не полагаются
+          на прокси.</li>
+      </ul>
+    </div>
+
+    <h3>Чем за это платишь</h3>
+    <p>Прокси — это дополнительный вызов на пути к настоящему методу: либо код вашего класса, либо
+      сгенерированный рантаймом перехват. Стенд мерит одно и то же действие
+      (<code>GetPrice("A-1")</code> 200 000 раз подряд, <code>GC.GetAllocatedBytesForCurrentThread</code> до и
+      после) для четырёх вариантов:</p>
+    <table>
+      <thead><tr><th>Вызов, 200 000 раз</th><th>Время</th><th>Аллокации</th><th>На вызов</th></tr></thead>
+      <tbody>
+        <tr><td>Прямой вызов через интерфейс</td><td>≈4.3 мс</td><td>0 Б</td><td>0 Б</td></tr>
+        <tr><td>Свой кэш-прокси (попадания в кэш)</td><td>≈20.4 мс</td><td>0 Б</td><td>0 Б</td></tr>
+        <tr><td><code>DispatchProxy</code></td><td>≈58.5 мс</td><td>12 800 000 Б</td><td>64 Б</td></tr>
+        <tr><td>Castle DynamicProxy (сквозной перехват)</td><td>≈47.5 мс</td><td>28 800 000 Б</td><td>144 Б</td></tr>
+      </tbody>
+    </table>
+    <ul>
+      <li><strong>Миллисекунды плавают от запуска к запуску</strong> (в другом прогоне — 4.5 / 20.8 / 57.2 /
+        44.0 мс); важны порядок величин и байты.</li>
+      <li><strong>Свой прокси-класс не аллоцирует:</strong> 0 Б у кэш-прокси за 200 000 попаданий — словарь и
+        часы не создают объектов на каждый вызов; добавка только во времени (≈20.4 мс против ≈4.3 мс).</li>
+      <li><strong><code>DispatchProxy</code> аллоцирует 64 Б на вызов:</strong> сигнатура
+        <code>Invoke(MethodInfo? targetMethod, object?[]? args)</code> получает массив аргументов и возвращает
+        <code>object?</code> — упаковка <code>decimal</code> и массив на каждый вызов.</li>
+      <li><strong>Castle — 144 Б на вызов</strong> даже со сквозным перехватчиком (<code>Proceed()</code>):
+        объект <code>IInvocation</code> и его аргументы. На 200 000 вызовов это 28 800 000 Б аллокаций.</li>
+      <li><strong>Вывод для практики:</strong> прокси не ставят в горячий цикл ради микрооптимизации — его
+        ставят там, где он меняет смысл (кэш, права, ленивая загрузка), и там его вклад несопоставим с базой
+        или сетью. Если прокси нужен на каждом вызове в цикле — это повод пересмотреть дизайн.</li>
+    </ul>
+
+    <h2>Как не путать с соседними паттернами</h2>
+    <table>
+      <thead><tr><th>Паттерн</th><th>Интерфейс снаружи</th><th>Чем отличается от прокси</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Прокси</strong></td><td>тот же, что у реального объекта</td>
+          <td>решает, <em>вызывать ли</em> реальный объект: кэш, права, ленивое создание</td></tr>
+        <tr><td>Декоратор (гл. 5)</td><td>тот же</td>
+          <td>всегда делегирует дальше и добавляет поведение: в прогоне <code>calls=2</code> против
+          <code>calls=1</code></td></tr>
+        <tr><td>Адаптер (гл. 9)</td><td><em>другой</em></td>
+          <td>переводит чужой SDK в наш порт; цель — совместимость, а не контроль доступа</td></tr>
+        <tr><td>Фасад</td><td>новый, упрощённый</td>
+          <td>сводит несколько классов к одному входу; прокси повторяет интерфейс одного объекта</td></tr>
+        <tr><td>Стратегия (гл. 3)</td><td>общий</td>
+          <td>реализацию выбирает вызывающий код; прокси подставляется прозрачно для него</td></tr>
+        <tr><td><code>Lazy&lt;T&gt;</code></td><td>—</td>
+          <td>контейнер значения: <code>Lazy&lt;IPriceCatalog&gt;</code> не реализует <code>IPriceCatalog</code>
+          и требует <code>.Value</code>; прокси — реализация того же интерфейса</td></tr>
+      </tbody>
+    </table>
+    <p>Практический тест: <strong>обязан ли вызов при каждом обращении доходить до реального объекта?</strong>
+      Если да — это декоратор. Если обёртка вправе ответить сама (кэш), отказать (права) или отложить
+      создание (ленивый) — это прокси.</p>
+
+    <h2>Ловушки</h2>
+    <ul>
+      <li><strong>Кэш-прокси в transient.</strong> Каждый резолв — новый прокси с пустым кэшем: в прогоне
+        <code>AddTransient</code> дал <code>calls=2</code> вместо <code>calls=1</code>. Кэш живёт в
+        singleton-прокси, а не в сервисе, который создаётся на каждый запрос.</li>
+      <li><strong>Системные часы внутри прокси.</strong> Если прокси зовёт <code>DateTimeOffset.UtcNow</code>
+        сам, проверить TTL можно только ожиданием. Передача <code>Func&lt;DateTimeOffset&gt;</code> снаружи
+        делает проверку мгновенной: <code>now = now.AddSeconds(31)</code> — и прокси снова идёт в сервис.</li>
+      <li><strong>Кэш без TTL или без инвалидации.</strong> Цена, закэшированная «навсегда», переживёт и
+        изменение цены в базе. TTL — минимальная гигиена; для данных, которые меняются сами, — инвалидация по
+        событию или запись со временем жизни.</li>
+      <li><strong>Классовый прокси и не-virtual методы.</strong> <code>GetPrice</code> перехвачен, а
+        <code>NonVirtual(21)</code> вернул <code>42</code> в обход перехватчика
+        (<code>перехватов=1</code>): прокси для класса — наследник, а значит переопределяет только
+        <code>virtual</code>-члены. Проверяйте, что все нужные методы <code>virtual</code>, или прячьте класс
+        за интерфейс.</li>
+      <li><strong><code>sealed</code>-класс под классовым прокси.</strong>
+        <code>CreateClassProxy&lt;RealPriceCatalog&gt;</code> падает с <code>TypeLoadException ... because the
+        parent type is sealed.</code> Наследника у <code>sealed</code> не бывает — остаётся интерфейс и
+        композиция, как в своих прокси из главы.</li>
+      <li><strong><code>DispatchProxy</code> «для класса».</strong> <code>DispatchProxy.Create&lt;T, TProxy&gt;</code>
+        работает только с интерфейсом: <code>ArgumentException: The type 'VirtualCatalog' must be an
+        interface, not a class. (Parameter 'T')</code>. Если у вас нет интерфейса — он сначала появляется, а
+        потом уже прокси.</li>
+      <li><strong>Ленивая загрузка вместо <code>Include</code>.</strong> Прокси-сущность EF делает запрос в
+        момент чтения свойства — незаметно для кода, который перебирает навигации в цикле. <code>Include</code>
+        (глава 7) оставляет загрузку там, где её видно.</li>
+      <li><strong>Прокси глотает исключения.</strong> <code>catch { return default; }</code> внутри прокси
+        маскирует ошибку реального сервиса и превращает сбой в «пустую цену». Прокси пропускает исключение
+        вызывающему или переводит его в осмысленное — но не прячет.</li>
+    </ul>
+
+    <h2>Чек-лист перед тем, как ставить прокси</h2>
+    <ol>
+      <li>Прокси нужен, потому что обёртка решает, <em>вызывать ли</em> реальный объект (кэш, права, ленивое
+        создание), — а не потому, что «хочется лог» (это декоратор)?</li>
+      <li>Реальный сервис приходит полем через конструктор, а не создаётся <code>new</code> внутри?</li>
+      <li>Кэш-прокси зарегистрирован singleton (или согласованно с временем жизни реального сервиса)?</li>
+      <li>У кэша есть TTL, а часы переданы параметром (<code>Func&lt;DateTimeOffset&gt;</code>) — TTL
+        проверяется тестом?</li>
+      <li>Прокси закрыт интерфейсом; классовый прокси используется только если все нужные члены
+        <code>virtual</code> и класс не <code>sealed</code>?</li>
+      <li>Если прокси сгенерирован (<code>DispatchProxy</code>, Castle) — понятно, зачем это вместо ручного
+        класса: перехват множества методов или чужой тип?</li>
+      <li>Известна цена: <code>DispatchProxy</code> — 64 Б на вызов, Castle — 144 Б, свой кэш-прокси — 0 Б
+        (прогон)?</li>
+      <li>Прокси не добавляет бизнес-логику и не глотает исключения реального сервиса?</li>
+      <li>Есть тест, где реальный сервис — счётчик вызовов, и проверяется, что прокси ответил сам
+        (<code>calls=1</code>) или не пустил (<code>calls=0</code>)?</li>
+    </ol>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем прокси отличается от декоратора?»</strong> — оба реализуют тот же интерфейс, но
+        декоратор всегда делегирует дальше и добавляет поведение (в прогоне <code>декоратор calls=2</code>,
+        <code>log=2</code>), а прокси решает, вызывать ли реальный объект вообще (<code>прокси calls=1</code>).
+        Тест: обязан ли вызов при каждом обращении доходить до реального — если да, это декоратор.</li>
+      <li><strong>«Какие виды прокси вы знаете?»</strong> — три из этой главы: кэширующий (второй вызов
+        берётся из кэша: <code>price=1990 calls=1 hits=1</code>), защитный (проверка прав до вызова:
+        <code>UnauthorizedAccessException, calls=0</code>) и виртуальный, он же ленивый (реальный объект
+        создаётся при первом обращении: <code>created=0</code> → <code>created=1</code>).</li>
+      <li><strong>«Чем <code>DispatchProxy</code> отличается от Castle DynamicProxy?»</strong> —
+        <code>DispatchProxy</code> из BCL перехватывает только интерфейс: на классе —
+        <code>ArgumentException: The type 'VirtualCatalog' must be an interface, not a class. (Parameter 'T')</code>.
+        Castle умеет и классы (<code>CreateClassProxy</code>), но перехватывает лишь <code>virtual</code>-члены
+        (<code>nonvirtual=42 перехватов=1</code>), а <code>sealed</code>-класс даёт
+        <code>TypeLoadException ... because the parent type is sealed.</code> По цене: <code>DispatchProxy</code>
+        64 Б на вызов, Castle — 144 Б.</li>
+      <li><strong>«Почему кэш-прокси должен быть singleton?»</strong> — кэш — это состояние. В transient у
+        каждого резолва свой пустой кэш: в прогоне <code>AddTransient</code> дал <code>calls=2</code>, тогда
+        как <code>AddSingleton</code> — <code>calls=1</code> и тот же экземпляр прокси
+        (<code>тот же экземпляр=True</code>).</li>
+      <li><strong>«Как EF Core делает ленивую загрузку навигаций?»</strong> — включает
+        <code>UseLazyLoadingProxies()</code>, и EF возвращает не <code>Author</code>, а сгенерированного
+        наследника <code>AuthorProxy</code>, который переопределяет <code>virtual</code>-навигации:
+        <code>тип=AuthorProxy books=2</code>. Без прокси тот же <code>Find</code> даёт <code>тип=Author</code> и
+        <code>books=0</code>.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и Senior.</p>
+    <ol>
+      <li><strong>«Нужно кэшировать ответы каталога на 30 секунд. Как проверить TTL тестом, не ожидая
+        30 секунд?»</strong> <span class="tag lead">Middle</span> — часы передать параметром
+        (<code>Func&lt;DateTimeOffset&gt;</code>), а не звать <code>UtcNow</code> внутри: в прогоне после
+        <code>now = now.AddSeconds(31)</code> прокси снова пошёл в сервис
+        (<code>price=1990 calls=3 hits=1</code>), и тест остался мгновенным.
+        <br><em>Добивка:</em> «А если зарегистрировать прокси transient?» — у каждого резолва будет свой
+        пустой кэш: два одинаковых запроса вызовут реальный сервис дважды (<code>calls=2</code>), кэш
+        формально есть, пользы нет.</li>
+      <li><strong>«Нужно пускать к ценам только администратора, не меняя сервис и вызывающий код. Как
+        поступить?»</strong> <span class="tag lead">Middle</span> — защитный прокси с тем же интерфейсом:
+        проверка до вызова, отказ гостю <code>UnauthorizedAccessException</code> при <code>calls=0</code>,
+        администратору — <code>price=1990 calls=1</code>.
+        <br><em>Добивка:</em> «А можно поставить кэш и проверку прав одним прокси?» — можно, но тогда это два
+        решения в одном классе; проще два прокси или прокси и декоратор, и каждый отвечает за своё. Главное —
+        не тащить эти проверки внутрь реального сервиса.</li>
+      <li><strong>«Вы обернули класс через Castle <code>CreateClassProxy</code>, и перехват работает не для
+        всех методов. Почему и что делать с <code>sealed</code>?»</strong>
+        <span class="tag core">Senior</span> — прокси для класса — это наследник, поэтому перехватываются
+        только <code>virtual</code>-члены: в прогоне <code>virtual=1990 nonvirtual=42 calls=1
+        перехватов=1</code> — не-virtual метод прошёл в обход. Для <code>sealed</code> класса
+        <code>CreateClassProxy&lt;RealPriceCatalog&gt;</code> вообще падает с <code>TypeLoadException ...
+        because the parent type is sealed.</code> Решение — прятать класс за интерфейсом: тогда работают и свой
+        прокси-класс, и <code>DispatchProxy</code> (он только интерфейс: <code>ArgumentException ... must be
+        an interface, not a class</code>).
+        <br><em>Добивка:</em> «Что выбрать: свой прокси, <code>DispatchProxy</code> или Castle?» — свой класс,
+        когда перехват один-два метода и нужна нулевая цена (<code>0 Б</code>); <code>DispatchProxy</code> —
+        когда проксировать надо интерфейс с множеством методов; Castle — когда нельзя менять класс и он не
+        <code>sealed</code>, но помните про <code>virtual</code> и <code>144 Б</code> на вызов.</li>
+      <li><strong>«Чем заплатите, если поставить прокси на горячий путь?»</strong>
+        <span class="tag core">Senior</span> — на 200 000 вызовов: прямой вызов через интерфейс
+        <code>≈4.3 мс, 0 Б</code>; свой кэш-прокси <code>≈20.4 мс, 0 Б</code>;
+        <code>DispatchProxy</code> <code>≈58.5 мс, 64 Б</code> на вызов; Castle <code>≈47.5 мс, 144 Б</code>.
+        Аллокации у <code>DispatchProxy</code> — массив аргументов и упаковка <code>decimal</code> в
+        <code>object?</code>; у Castle — <code>IInvocation</code> на каждый перехват. Миллисекунды зависят от
+        запуска, порядок величин и байты — нет.
+        <br><em>Добивка:</em> «Когда прокси всё-таки оправдан?» — когда он меняет смысл вызова: кэш, права,
+        ленивое создание. Тогда его вклад в сравнении с базой или сетью несущественен; ставить прокси в
+        цикл ради микрооптимизации смысла нет — там он только добавляет работу.</li>
+    </ol>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>Прокси — класс <strong>того же</strong> интерфейса, который решает, <em>вызывать ли</em> реальный
+          объект; декоратор всегда делегирует дальше (прогон: <code>calls=2</code> против <code>calls=1</code>).</li>
+        <li>Три вида: кэширующий (повторный вызов — из кэша: <code>price=1990 calls=1 hits=1</code>), защитный
+          (отказ до вызова: <code>UnauthorizedAccessException, calls=0</code>), ленивый (<code>created=0</code>
+          → <code>1</code>, второй вызов — тот же экземпляр).</li>
+        <li>Кэш-прокси — это состояние: в <code>AddSingleton</code> кэш один (<code>calls=1</code>), в
+          <code>AddTransient</code> — свой у каждого (<code>calls=2</code>).</li>
+        <li>Часы — параметром <code>Func&lt;DateTimeOffset&gt;</code>: TTL проверяется строкой
+          <code>now = now.AddSeconds(31)</code>, а не ожиданием.</li>
+        <li><code>DispatchProxy</code> — только интерфейс (<code>ArgumentException ... must be an interface, not
+          a class</code>), 64 Б на вызов; Castle DynamicProxy — интерфейс и класс, но лишь <code>virtual</code>
+          (<code>nonvirtual=42 перехватов=1</code>), <code>sealed</code> → <code>TypeLoadException ... because
+          the parent type is sealed.</code>, 144 Б на вызов.</li>
+        <li>Свой прокси-класс не аллоцирует (<code>0 Б</code>), но добавляет время: <code>≈20.4 мс</code>
+          против <code>≈4.3 мс</code> на 200 000 вызовов.</li>
+        <li>EF Core: <code>UseLazyLoadingProxies()</code> возвращает <code>AuthorProxy</code> с
+          <code>books=2</code>; без прокси тот же <code>Find</code> — <code>Author</code> с <code>books=0</code>.</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="pt11-command-mediator.html">← <span class="sp">Глава 11. Команда и Медиатор: CQRS на практике</span></a>
+      <a href="pt15-solid.html"><span class="sp">Глава 15. SOLID: пять принципов, которые чаще нарушают, чем применяют</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
+
+
+
+
+
+
+
+
+
+
+
+
