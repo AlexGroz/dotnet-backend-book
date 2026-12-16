@@ -19,6 +19,21 @@
   <div class="chapter">
     <div class="part">Паттерны · Часть III. Структурные паттерны</div>
     <h1>Глава 9. Адаптер: как подружить чужой SDK с вашим кодом</h1>
+    <div class="box gold">
+      <span class="t">Как это спросят на интервью</span>
+      <p><strong>Вопрос:</strong> «Платёжный SDK подрядчика синхронный, сумма приходит строкой, ошибка — через
+        <code>out</code>, класс <code>sealed</code>. Как встроить его в код, который работает с
+        <code>IPaymentGateway</code> и <code>decimal</code>, не меняя ни SDK, ни приложение?»</p>
+      <p><strong>Фокус ответа:</strong> класс-адаптер реализует <em>наш</em> интерфейс, а SDK держит полем:
+        для <code>sealed</code>-класса композиция — единственный путь (наследование даёт
+        <code>error CS0509</code>). Внутри переводятся четыре вещи: тип аргумента
+        (<code>decimal</code> → <code>"1499.00"</code> с <code>CultureInfo.InvariantCulture</code>), модель
+        ошибок (<code>out string?</code> → <code>PaymentResult</code>), коды ошибок (свой <code>enum</code>,
+        незнакомый → <code>Unknown</code>) и асинхронность (<code>Task.FromResult</code>, а не блокировка);
+        наружу ни один тип SDK не выходит. <em>(Антипаттерн, на котором сыплются: «унаследую SDK и
+        переименую методы» — <code>sealed</code> не даст унаследовать, а открытый класс даст утечку чужого API
+        через приведение к типу SDK)</em></p>
+    </div>
     <p class="sublead">У вас есть свой аккуратный интерфейс, а у подрядчика — SDK из 2011 года: синхронный,
       суммы строками, ошибки через <code>out</code>. Менять SDK нельзя, менять весь свой код — не хочется.
       Адаптер — это <strong>один класс-переводчик</strong> между двумя мирами. Разберём его построчно и
@@ -467,6 +482,160 @@ Console.WriteLine($"[7] DI: {provider.GetRequiredService&lt;IPaymentGateway&gt;(
     <p>Практический тест: спросите, <em>чей</em> интерфейс снаружи. Если он существовал до вас, а внутри
       чужой код с другим API — это адаптер. Если интерфейс тот же, что у обёрнутого объекта, — декоратор.</p>
 
+    <h2>Как это выглядит в реальном проде</h2>
+    <p>В главе адаптер регистрируется одной строкой. В проекте вокруг этой же регистрации появляются ещё два
+      слоя: декоратор, который добавляет лог <em>поверх</em> адаптера, не превращая адаптер в комбайн, и
+      маппинг чужих кодов ошибок в свой <code>enum</code>. Всё ниже прогнано стендом
+      <code>dotnet run --project scripts/probe/AdapterProbe</code> (18 проверок, расхождений нет) на .NET 8,
+      Microsoft.Extensions.DependencyInjection 8.0.1 и Scrutor 4.2.2.</p>
+
+    <h3>Уровень 1: адаптер и декоратор — рядом, но не вместо друг друга</h3>
+    <p>Адаптер переводит чужой SDK в наш порт, декоратор добавляет к <em>этому же</em> порту поведение (лог,
+      метрики, повтор — глава 5). В контейнере они не спорят: адаптер регистрируется как реализация порта,
+      декоратор навешивается поверх через <code>Scrutor</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">services.AddSingleton(log);                                      // журнал вызовов — singleton
+services.AddSingleton&lt;LegacyPaymentSdk&gt;();                      // чужой SDK: один на приложение
+services.AddSingleton&lt;IPaymentGateway, LegacyPaymentAdapter&gt;(); // адаптер: перевод интерфейсов
+services.Decorate&lt;IPaymentGateway, LoggingPaymentGateway&gt;();    // декоратор поверх адаптера
+
+public sealed class LoggingPaymentGateway : IPaymentGateway      // тот же порт, что у адаптера
+{
+    private readonly IPaymentGateway _inner;                     // внутри — адаптер
+    private readonly List&lt;string&gt; _log;                          // в проде здесь ILogger&lt;LoggingPaymentGateway&gt;
+    public LoggingPaymentGateway(IPaymentGateway inner, List&lt;string&gt; log) // оба приходят из контейнера
+    {
+        _inner = inner;                                          // запоминаем обёрнутый порт
+        _log = log;                                              // и журнал
+    }
+    public Task&lt;PaymentResult&gt; PayAsync(PaymentRequest request, CancellationToken ct) // та же сигнатура
+    {
+        _log.Add($"log:{request.Amount:0.00} {request.Currency}"); // своё поведение до вызова
+        return _inner.PayAsync(request, ct);                      // делегируем адаптеру
+    }
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: снаружи декоратор, внутри адаптер, внизу SDK</span>
+      <ul>
+        <li><strong>Тип из контейнера:</strong> <code>GetRequiredService&lt;IPaymentGateway&gt;()</code> вернул
+          <code>LoggingPaymentGateway</code>, а не адаптер.</li>
+        <li><strong>Порядок вызовов:</strong> декоратор записал <code>log:1.00 EUR</code> до вызова адаптера;
+          SDK при этом получил сумму строкой <code>1.00</code>.</li>
+        <li><strong>SDK вызван ровно один раз</strong> (<code>Calls=1</code>): декоратор оборачивает
+          существующую регистрацию, а не создаёт вторую. Уберите <code>Decorate</code> — и поведение станет
+          ровно таким, как в главе.</li>
+      </ul>
+    </div>
+
+    <h3>Уровень 2: коды ошибок SDK наружу не выходят — их переводит маппер</h3>
+    <p>Адаптер из главы отдаёт строку SDK как есть (<code>unsupported_currency</code>). В проде это ломается
+      тихо: подрядчик переименовал код в новой версии SDK — и ваш <code>switch</code> больше не ловит случай.
+      Поэтому строку переводят в собственный <code>enum</code>, а незнакомое значение схлопывают в
+      <code>Unknown</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public enum PaymentFailure { None, InsufficientFunds, CardDeclined, UnsupportedCurrency, Unknown } // наши коды ошибок
+
+public static PaymentFailure Map(string? code) =&gt; code switch      // строка SDK → наш enum
+{
+    null =&gt; PaymentFailure.None,                                    // ошибки не было
+    "insufficient_funds" =&gt; PaymentFailure.InsufficientFunds,       // не хватило денег
+    "card_declined" =&gt; PaymentFailure.CardDeclined,                 // карта отклонена
+    "unsupported_currency" =&gt; PaymentFailure.UnsupportedCurrency,   // валюта не поддерживается
+    _ =&gt; PaymentFailure.Unknown                                     // новый код от подрядчика
+};</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: незнакомый код не ломает обработку</span>
+      <ul>
+        <li><code>Map(null)</code> → <code>None</code>: ошибки не было.</li>
+        <li><code>Map("card_declined")</code> → <code>CardDeclined</code>.</li>
+        <li><code>Map("new_code_from_v11")</code> → <code>Unknown</code>: код, которого мы не знаем, приходит
+          одним предсказуемым значением, а не строкой-сюрпризом в контракте.</li>
+      </ul>
+    </div>
+
+    <h3>Уровень 3: синхронный SDK за асинхронным портом — что даёт <code>Task.FromResult</code></h3>
+    <p>Адаптер возвращает <code>Task.FromResult(...)</code>: <code>Task</code> уже завершён в момент возврата,
+      поток не создаётся и состояние-машина <code>async</code> не нужна. Побочный эффект виден в прогоне:
+      исключение отмены бросается <em>синхронно</em>, до того как вызывающий получил <code>Task</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var ready = gateway.PayAsync(new PaymentRequest(5m, "EUR"), CancellationToken.None); // Task без async/await
+Console.WriteLine(ready.IsCompleted);                                               // True — ещё до await
+
+using var cts = new CancellationTokenSource();                                       // источник отмены
+cts.Cancel();                                                                        // отменяем заранее
+Task&lt;PaymentResult&gt;? cancelled = null;                                              // сюда попадёт Task, только если он вернулся
+try
+{
+    cancelled = gateway.PayAsync(new PaymentRequest(10m, "EUR"), cts.Token);         // вызов с отменённым токеном
+    await cancelled;                                                                 // сюда не доходим
+}
+catch (OperationCanceledException)                                                   // ожидаемое исключение
+{
+    Console.WriteLine(cancelled is null ? "throw до получения Task" : "throw при await"); // throw до получения Task
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: три факта о синхронном SDK за асинхронной подписью</span>
+      <ul>
+        <li><strong><code>IsCompleted=True</code> сразу после вызова:</strong> <code>Task.FromResult</code>
+          отдаёт готовый результат, поток не выделяется.</li>
+        <li><strong>Отмена срабатывает до SDK:</strong> <code>ThrowIfCancellationRequested</code> бросил
+          исключение в момент вызова (<code>throw до получения Task</code>), вызовов SDK — <code>0</code>.</li>
+        <li><strong>Формат суммы — только с <code>InvariantCulture</code>:</strong> SDK получил
+          <code>1499.00</code>, тогда как <code>1499m.ToString("0.00", ru-RU)</code> дал бы
+          <code>1499,00</code> — другая строка и другой формат.</li>
+      </ul>
+    </div>
+
+    <h3>Уровень 4: потоковый адаптер в API — <code>IEnumerable&lt;T&gt;</code> → <code>IAsyncEnumerable&lt;T&gt;</code></h3>
+    <p>Этот адаптер нужен, когда старый код отдаёт список целиком, а endpoint должен отдавать ответ потоком:
+      элементы уходят потребителю по мере готовности, а не одним «залпом» в конце.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public static async IAsyncEnumerable&lt;string&gt; ToAsync(IEnumerable&lt;string&gt; source, // адаптер: синхронный источник на входе
+    [EnumeratorCancellation] CancellationToken ct)                             // без атрибута токен из WithCancellation не дойдёт
+{
+    foreach (var item in source)                          // перебираем синхронный источник
+    {
+        ct.ThrowIfCancellationRequested();                // отмена проверяется на каждом шаге
+        await Task.Delay(50, ct);                         // в проде здесь был бы await reader.ReadAsync(ct)
+        yield return item;                                // отдаём элемент сразу, без накопления в списке
+    }
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: элементы по одному, отмена посреди потока, обратный адаптер</span>
+      <ul>
+        <li><strong>Шаг ~50 мс:</strong> три элемента пришли на <code>54, 104, 154</code> мс — первый результат
+          клиент получил до того, как адаптер дочитал источник.</li>
+        <li><strong>Отмена через <code>WithCancellation</code>:</strong> токен отменился через 60 мс, прочитан
+          <code>1</code> элемент из <code>3</code>, затем <code>OperationCanceledException</code> — адаптер не
+          дочитывает источник «в стол». Без атрибута <code>[EnumeratorCancellation]</code> компилятор выдаёт
+          <code>warning CS8425</code> (текст предупреждения — выше в главе).</li>
+        <li><strong>Обратный адаптер</strong> <code>IAsyncEnumerable</code> → <code>IEnumerable</code> в .NET 8
+          есть: <code>ToBlockingEnumerable()</code> вернул <code>2</code> элемента, но он блокирует поток —
+          в проде лучше оставить весь путь асинхронным, а не «приземлять» поток.</li>
+      </ul>
+    </div>
+
+    <h3>Уровень 5: адаптер, который уже в BCL</h3>
+    <p><code>StreamReader</code> — тот же приём в библиотеке: байтовый <code>Stream</code> снаружи выглядит как
+      текстовый <code>TextReader</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using var bytes = new MemoryStream(Encoding.UTF8.GetBytes("первая\nвторая\n")); // байтовый источник
+using var reader = new StreamReader(bytes);                                      // TextReader поверх Stream
+Console.WriteLine(reader.ReadLine());                                            // первая
+Console.WriteLine(reader.ReadLine());                                            // вторая
+Console.WriteLine(ReferenceEquals(reader.BaseStream, bytes));                    // True — поток тот же</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: строки из байтов, исходный поток не подменён</span>
+      <p><code>ReadLine()</code> вернул <code>первая</code> и <code>вторая</code> из байтов UTF-8, а
+        <code>BaseStream</code> — тот же экземпляр <code>MemoryStream</code>. Один объект-переводчик и никаких
+        изменений ни в потоке, ни в потребителе — это и есть адаптер.</p>
+    </div>
+
     <h2>Ловушки</h2>
     <ul>
       <li><strong>Чужие типы протекают наружу.</strong> Если метод адаптера возвращает <code>int</code> из
@@ -500,6 +669,83 @@ Console.WriteLine($"[7] DI: {provider.GetRequiredService&lt;IPaymentGateway&gt;(
       <li>Отмена проверяется до вызова SDK, а для «отмены после старта» есть идемпотентность?</li>
       <li>В адаптере нет ретраев, кэша и бизнес-правил?</li>
       <li>Есть тест, который подставляет фейковый SDK и проверяет маппинг успеха и ошибки?</li>
+    </ol>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем адаптер отличается от декоратора?»</strong> — адаптер меняет интерфейс: снаружи
+        появляется наш порт, внутри — чужой API с другими типами, моделью ошибок и синхронностью. Декоратор
+        сохраняет тот же интерфейс и добавляет поведение (кэш, лог, повтор — глава 5). Практический тест:
+        спросите, <em>чей</em> интерфейс снаружи; если он существовал до вас, а внутри чужой код — это адаптер.</li>
+      <li><strong>«Почему для адаптера предпочитают композицию, а не наследование?»</strong> — чужой класс
+        обычно <code>sealed</code>: попытка унаследовать даёт <code>error CS0509</code> (прогон:
+        <code>IsSealed=True</code>). Композиция работает с любым классом, позволяет подставить подставной SDK в
+        тесте и не выпускает чужой тип наружу: адаптер-наследник можно привести к типу SDK и вызвать чужой API
+        в обход перевода.</li>
+      <li><strong>«Что именно переводит адаптер, кроме сигнатуры метода?»</strong> — четыре вещи: типы
+        аргументов (<code>decimal</code> → <code>"1499.00"</code> с <code>CultureInfo.InvariantCulture</code>),
+        модель ошибок (<code>out string?</code> → <code>PaymentResult</code>), коды ошибок (строка SDK → свой
+        <code>enum</code>, незнакомый код → <code>Unknown</code>) и асинхронность (синхронный SDK →
+        <code>Task.FromResult</code>). Плюс идентификаторы: <code>int</code> из SDK наружу уходит как
+        <code>TX-1001</code>.</li>
+      <li><strong>«Зачем адаптеру асинхронная подпись, если SDK синхронный?»</strong> — порт описывает, как
+        <em>хотим</em> вызывать мы, а не как умеет подрядчик: завтра SDK заменят на HTTP-клиент, а сигнатура
+        вызывающего кода не изменится. <code>Task.FromResult</code> отдаёт уже завершённый <code>Task</code>
+        (<code>IsCompleted=True</code> до <code>await</code>), поток не выделяется. Цена: отмена проверяется
+        до вызова SDK и бросает исключение синхронно — в момент вызова.</li>
+      <li><strong>«Почему async-итератору нужен <code>[EnumeratorCancellation]</code>?»</strong> — без атрибута
+        токен, переданный через <code>WithCancellation(...)</code>, до параметра не доходит: компилятор пишет
+        <code>warning CS8425</code> и добавляет, что параметр останется «unconsumed». С атрибутом отмена через
+        60 мс остановила поток после первого элемента из трёх.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и Senior.</p>
+    <ol>
+      <li><strong>«SDK подрядчика синхронный, сумма строкой, ошибка через <code>out</code>, класс
+        <code>sealed</code>. Напишите адаптер к нашему <code>IPaymentGateway</code>.»</strong>
+        <span class="tag lead">Middle</span> — композиция (<code>sealed</code> закрывает наследование), SDK
+        через конструктор, <code>ThrowIfCancellationRequested</code> до вызова, сумма
+        <code>ToString("0.00", CultureInfo.InvariantCulture)</code>, <code>Task.FromResult</code> и перевод
+        <code>error is null</code> в <code>PaymentResult</code>. В прогоне: успех —
+        <code>Success=True txn=TX-1001</code>, SDK получил <code>1499.00</code>; отказ —
+        <code>Success=False code=unsupported_currency</code> без исключения.
+        <br><em>Добивка:</em> «а если сервер в локали <code>ru-RU</code>?» — <code>1499m.ToString("0.00",
+        ru-RU)</code> даёт <code>1499,00</code>: строка уходит уже не в том формате, который ждёт SDK, поэтому
+        культура задаётся явно (<code>InvariantCulture</code>), а не берётся из окружения.</li>
+      <li><strong>«Подрядчик выпустил новую версию SDK и переименовал код ошибки. Что сломается и как
+        защититься?»</strong> <span class="tag core">Senior</span> — сломается всё, что сравнивает строку SDK:
+        <code>switch</code> перестанет ловить случай, а контракт <code>PaymentResult.ErrorCode</code> начнёт
+        отдавать клиенту незнакомую строку. Защита — маппинг в собственный <code>enum</code> с веткой по
+        умолчанию: в прогоне <code>Map("card_declined")</code> → <code>CardDeclined</code>,
+        <code>Map("new_code_from_v11")</code> → <code>Unknown</code>, <code>Map(null)</code> → <code>None</code>.
+        <br><em>Добивка:</em> «почему нельзя просто отдавать строку SDK как есть?» — тогда любое переименование
+        у подрядчика меняет ваш контракт и обработку ошибок; <code>Unknown</code> оставляет вызывающий код
+        рабочим, а новый код при желании разбирают отдельно.</li>
+      <li><strong>«Нужно логировать каждый вызов платёжного SDK. Добавить лог внутрь адаптера или
+        снаружи?»</strong> <span class="tag lead">Middle</span> — снаружи: адаптер остаётся переводчиком (один
+        вызов на входе — один вызов SDK), а лог, метрики и повтор — декоратор того же порта (глава 5). В
+        прогоне <code>services.Decorate&lt;IPaymentGateway, LoggingPaymentGateway&gt;()</code> поверх адаптера
+        дал снаружи <code>LoggingPaymentGateway</code>, запись <code>log:1.00 EUR</code> до вызова и
+        <code>Calls=1</code> у SDK — ровно один вызов.
+        <br><em>Добивка:</em> «что случится, если лог и ретраи вшить в адаптер?» — адаптер перестанет быть
+        предсказуемым переводчиком: один входной вызов превратится в несколько вызовов SDK, а поведение
+        (ретраи) станет невозможно заменить или отключить без правки адаптера — это уже декоратор.</li>
+      <li><strong>«Старый метод отдаёт <code>IEnumerable&lt;string&gt;</code>, а новый endpoint должен отдавать
+        ответ потоком. Что и когда увидит клиент, если он оборвёт соединение?»</strong>
+        <span class="tag core">Senior</span> — адаптер-итератор <code>async IAsyncEnumerable&lt;string&gt;</code>
+        с <code>foreach</code> по источнику, <code>await</code> и <code>yield return</code>: элементы приходят
+        по одному (в прогоне <code>54, 104, 154</code> мс), и клиент получает первый, не дождавшись последнего.
+        Отмена через <code>WithCancellation</code> доходит до параметра только с
+        <code>[EnumeratorCancellation]</code>: в прогоне после отмены на 60 мс прочитан <code>1</code> элемент
+        из <code>3</code> и брошен <code>OperationCanceledException</code>. Без атрибута —
+        <code>warning CS8425</code>.
+        <br><em>Добивка:</em> «а как сделать обратный адаптер — <code>IAsyncEnumerable</code> в
+        <code>IEnumerable</code>?» — <code>ToBlockingEnumerable()</code> в .NET 8 есть (прогон вернул
+        <code>2</code> элемента), но он блокирует поток на каждой порции данных: под нагрузкой это путь к
+        исчерпанию пула, поэтому предпочтительнее сделать асинхронным весь путь до источника.</li>
     </ol>
 
     <div class="box gold">
