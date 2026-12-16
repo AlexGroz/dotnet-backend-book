@@ -541,6 +541,41 @@ dotnet run --project scripts/probe/ChannelProbe
 Третий пункт — регрессионный тест на пример кода из главы: если логика дедлайна в сниппете изменится,
 пачка перестанет уходить «по таймауту», и стенд вернёт 1.
 
+## Репозиторий и Unit of Work: спецификации и scoped DbContext
+
+```bash
+bash scripts/probe/SpecificationProbe/run.sh
+```
+
+Стенд главы 7: EF Core 8.0.13 + Ardalis.Specification 9.1.0 на SQLite. Четырнадцать проверок:
+
+1. Спецификация собирает SQL с `WHERE` и параметрами `@__customer_0`, `@__today_1`; статус-перечисление
+   уходит константой `"Status" = 0`.
+2. В условии `WHERE` только имена параметров: значения печатаются отдельными строками `.param set` (так
+   параметры показывает `ToQueryString()`).
+3. SELECT для «иван» и «пётр» совпадает символ в символ — различаются только строки `.param set`.
+4. `Query.OrderBy` даёт `ORDER BY`, `Query.Take(1)` — `LIMIT`.
+5. `Query.Include(o => o.Lines)` даёт `LEFT JOIN "OrderLines"`.
+6. `Query.AsNoTracking()`: после выборки в `ChangeTracker` 0 записей (вернулось 2 заказа).
+7. Без `AsNoTracking` в `ChangeTracker` — 2 записи.
+8. У `IRepositoryBase<Order>` 14 методов (`ListAsync`, `GetByIdAsync`, `FirstOrDefaultAsync`,
+   `SingleOrDefaultAsync`, `CountAsync`, `AnyAsync`, `AsAsyncEnumerable`, `AddAsync`, `AddRangeAsync`,
+   `UpdateAsync`, `UpdateRangeAsync`, `DeleteAsync`, `DeleteRangeAsync`, `SaveChangesAsync`), ни один не
+   возвращает `IQueryable`.
+9. `ListAsync(spec)` вернула 2 просроченных заказа (номера 1 и 2).
+10. `CountAsync(spec)` — 2, `AnyAsync(spec)` — `true`.
+11. Изменение копится до `SaveChangesAsync`: до — 4 заказа в базе, после — 5.
+12. Один `SaveChangesAsync` — одна транзакция: при конфликте первичного ключа (`DbUpdateException`) в базе
+    осталось 5 заказов, 0 строк, заказа с id 999 нет.
+13. Scoped-репозиторий: в одном scope — тот же экземпляр (`ReferenceEquals` = `True`), в другом scope —
+    другой.
+14. Scoped `DbContext`: контексты двух scope — разные объекты.
+
+Из `.nuspec` пакета: `Ardalis.Specification.EntityFrameworkCore` 9.1.0 для `net8.0` требует
+`Microsoft.EntityFrameworkCore` 8.0.13 и `Microsoft.EntityFrameworkCore.Relational` 8.0.13 (для `net9.0` —
+9.0.2). Базовый класс `RepositoryBase<T>` абстрактный, поэтому в стенде есть свой наследник
+`OrderRepository`, а оценщик зарегистрирован как `SpecificationEvaluator.Default`.
+
 ## Подсветка C#-блоков
 
 ```bash

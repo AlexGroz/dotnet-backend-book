@@ -19,6 +19,18 @@
   <div class="chapter">
     <div class="part">Паттерны · Часть II · Шесть паттернов на каждый день</div>
     <h1>Глава 7. Репозиторий и Unit of Work: когда нужны, а когда мешают</h1>
+    <div class="box gold">
+      <span class="t">Как это спросят на интервью</span>
+      <p><strong>Вопрос:</strong> «У вас EF Core. Зачем вам репозиторий и Unit of Work, если
+        <code>DbContext</code> уже реализует оба паттерна?»</p>
+      <p><strong>Фокус ответа:</strong> <code>DbContext</code> — готовая единица работы,
+        <code>DbSet&lt;T&gt;</code> — «репозиторий»; свой репозиторий оправдан, когда он выражает доменный
+        запрос (<code>GetOverdueAsync</code>), прячет несколько источников или отделяет домен от ORM — и при
+        этом <strong>не</strong> отдаёт <code>IQueryable</code> наружу. <em>(Антипаттерн, на котором
+        сыплются: «сделаю универсальный <code>IRepository&lt;T&gt;</code> с <code>Query()</code> и десятком
+        методов на всякий случай» — ORM всё равно течёт в сервис, а доменного запроса как не было, так и
+        нет)</em></p>
+    </div>
     <p class="sublead">Самый спорный паттерн в .NET-сообществе: без него не обходится ни один «энтерпрайз»-шаблон,
       но поверх EF Core он часто не даёт ничего, кроме лишнего слоя.</p>
     <p><span class="tag core">основная глава</span></p>
@@ -313,7 +325,7 @@ builder.Services.AddScoped&lt;OrderService&gt;();</code></pre>
         <code>No service for type ...</code>.</li>
       <li><strong>Ошибка ловится раньше.</strong> Вместо <code>InvalidOperationException</code> на живом запросе
         пользователя — ошибка компиляции или падение при старте, если включён <code>ValidateOnBuild</code>
-        (глава 15 .NET-раздела): <code>Unable to resolve service for type 'IOrderRepository' while attempting to
+        (глава 16 .NET-раздела): <code>Unable to resolve service for type 'IOrderRepository' while attempting to
         activate 'OrderService'</code>.</li>
     </ul>
     <p>При этом сам <code>IServiceProvider</code> — не зло. Он уместен там, где объект создаёте <em>вы</em>, а не
@@ -322,20 +334,168 @@ builder.Services.AddScoped&lt;OrderService&gt;();</code></pre>
       главы 5). Плохо не наличие <code>IServiceProvider</code>, а когда его протаскивают в бизнес-класс, чтобы
       «достать что надо по ходу».</p>
 
+    <h2>Как это выглядит в реальном проде</h2>
+    <p>В главе интерфейс репозитория написан руками: <code>IOrderRepository</code> с двумя методами. В проектах
+      эту границу часто строят на библиотеке <strong>Ardalis.Specification</strong>: запрос становится классом с
+      именем, а репозиторий — типовым, без <code>IQueryable</code> наружу. Посмотрим, что из этого следует: всё
+      ниже прогнано стендом <code>SpecificationProbe</code> на EF Core 8 + SQLite.</p>
+
+    <h3>Уровень 1: запрос как класс</h3>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class OverdueOrdersSpec : Specification&lt;Order&gt;         // именованный запрос «просроченные заказы клиента»
+{
+    public OverdueOrdersSpec(string customer, DateTime today)        // правила приходят параметрами
+    {
+        Query.Where(o =&gt; o.Customer == customer &amp;&amp; o.DueDate &lt; today // фильтр — обычный LINQ
+                        &amp;&amp; o.Status == OrderStatus.Open);          // и статус «открыт»
+        Query.OrderBy(o =&gt; o.Total);                               // сортировка тоже в запросе
+    }
+}
+
+// применение: тот же LINQ, но в SQL и с параметрами
+var sql = db.Orders.WithSpecification(new OverdueOrdersSpec("иван", today)).ToQueryString(); // текст запроса</code></pre>
+    </div>
     <div class="box note">
-      <span class="t">Статистика: насколько часто</span>
-      <p><strong>Оценка:</strong> ~<strong>50 %</strong> проектов и <strong>~10 %</strong> от всех применений
-        паттернов.</p>
+      <span class="t">Прогон: что спецификация отдаёт в SQL</span>
+      <pre><code class="language-text">.param set @__customer_0 'иван'
+.param set @__today_1 '2026-03-01 00:00:00'
+
+SELECT "o"."Id", "o"."Customer", "o"."DueDate", "o"."Status", "o"."Total"
+FROM "Orders" AS "o"
+WHERE "o"."Customer" = @__customer_0 AND "o"."DueDate" &lt; @__today_1 AND "o"."Status" = 0
+ORDER BY "o"."Total"</code></pre>
       <ul>
-        <li><strong>Факт:</strong> <code>DbContext</code> — это готовый Unit of Work, а <code>DbSet&lt;T&gt;</code>
-          — готовый «репозиторий»; эти механизмы используются в любом приложении с EF Core.</li>
-        <li><strong>Почему оценка проектов ~50 %:</strong> «свои» репозитории добавляют в основном в
-          энтерпрайз-проектах и по шаблону; в небольших сервисах часто работают прямо с <code>DbContext</code>.</li>
-        <li><strong>Доля ниже всех</strong> именно потому, что паттерн дублирует то, что уже даёт ORM — и
-          сообщество до сих пор спорит, нужен ли он.</li>
-        <li><strong>Оговорка:</strong> оценка пропорции, а не измерение (глава 1).</li>
+        <li><strong>В <code>WHERE</code> — имена параметров, а не значения:</strong> значение печатается
+          отдельной строкой <code>.param set</code> (так <code>ToQueryString()</code> показывает параметры), в
+          самом условии остаётся <code>@__customer_0</code>.</li>
+        <li><strong>SELECT для «иван» и «пётр» совпадает символ в символ:</strong> различаются только строки
+          <code>.param set</code> — запрос параметризован, план можно переиспользовать.</li>
+        <li><strong>Сортировка и лимит уходят в базу:</strong> <code>Query.OrderBy</code> даёт
+          <code>ORDER BY</code>, <code>Query.Take</code> — <code>LIMIT</code>.</li>
+        <li><strong><code>Query.Include(o =&gt; o.Lines)</code> даёт <code>LEFT JOIN "OrderLines"</code></strong> —
+          строки подтягиваются тем же запросом.</li>
+        <li><strong><code>Query.AsNoTracking()</code> очищает трекер:</strong> после выборки в
+          <code>ChangeTracker</code> 0 записей, без неё — 2 (столько заказов вернула спецификация).</li>
+        <li>Сравнение <code>o.Status == OrderStatus.Open</code> попало в SQL константой
+          <code>"Status" = 0</code>, а не параметром: это перечисление, а не значение переменной.</li>
       </ul>
     </div>
+
+    <h3>Уровень 2: библиотечный репозиторий без IQueryable</h3>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class OrderRepository(ShopDb db, ISpecificationEvaluator evaluator) // репозиторий одного агрегата
+    : RepositoryBase&lt;Order&gt;(db, evaluator)                                       // ListAsync(spec), AddAsync, DeleteAsync…
+{
+    // своего кода нет: базовый класс выполняет спецификации
+}
+
+// регистрация: контекст и репозиторий — scoped
+services.AddDbContext&lt;ShopDb&gt;(o =&gt; o.UseSqlite(cs));                           // единица работы на запрос
+services.AddSingleton&lt;ISpecificationEvaluator&gt;(SpecificationEvaluator.Default); // оценщик спецификаций
+services.AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;();                  // репозиторий агрегата</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: что за интерфейс у библиотеки</span>
+      <p>Рефлексия по <code>IRepositoryBase&lt;Order&gt;</code> (сам интерфейс плюс унаследованные) нашла
+        <strong>14</strong> методов: <code>ListAsync</code>, <code>GetByIdAsync</code>,
+        <code>FirstOrDefaultAsync</code>, <code>SingleOrDefaultAsync</code>, <code>CountAsync</code>,
+        <code>AnyAsync</code>, <code>AsAsyncEnumerable</code>, <code>AddAsync</code>,
+        <code>AddRangeAsync</code>, <code>UpdateAsync</code>, <code>UpdateRangeAsync</code>,
+        <code>DeleteAsync</code>, <code>DeleteRangeAsync</code>, <code>SaveChangesAsync</code>. Методов,
+        возвращающих <code>IQueryable</code>, — <strong>0</strong>.</p>
+      <p>Одна и та же спецификация выполняет три формы запроса: <code>ListAsync(spec)</code> вернула 2 заказа
+        (номера 1 и 2), <code>CountAsync(spec)</code> — 2, <code>AnyAsync(spec)</code> — <code>true</code>.</p>
+    </div>
+    <p>Вот и ответ на спор «репозиторий поверх EF Core — лишний слой»: лишний он тогда, когда пробрасывает
+      <code>IQueryable</code>; здесь абстракция отдаёт <em>именованные запросы</em> и ничего, кроме них.</p>
+
+    <h3>Уровень 3: Unit of Work — это scoped DbContext</h3>
+    <p>Отдельного класса-«менеджера транзакций» в этом варианте нет: единица работы — сам
+      <code>DbContext</code>, а её граница — scope контейнера.</p>
+    <div class="box note">
+      <span class="t">Прогон: границы изменений и контейнер</span>
+      <ul>
+        <li><strong>Изменение копится до <code>SaveChangesAsync</code>:</strong> после <code>db.Orders.Add</code>
+          в базе по-прежнему 4 заказа, после <code>SaveChangesAsync</code> — 5.</li>
+        <li><strong>Один <code>SaveChangesAsync</code> — одна транзакция:</strong> при попытке добавить заказ с
+          занятым первичным ключом (плюс ещё один заказ и его строку) <code>SaveChangesAsync</code> бросил
+          <code>DbUpdateException</code>, и в базе не появилось ничего: заказов 5, строк 0, заказа с id 999
+          нет.</li>
+        <li><strong>Scope — это граница единицы работы:</strong> в одном scope
+          <code>IRepositoryBase&lt;Order&gt;</code> из контейнера возвращается тем же экземпляром
+          (<code>ReferenceEquals</code> — <code>True</code>), в другом scope — другим; для <code>ShopDb</code>
+          то же самое: контексты двух scope — разные объекты.</li>
+      </ul>
+    </div>
+
+    <h3>Чем за это платишь</h3>
+    <ul>
+      <li><strong>Пакет и его требования.</strong> В <code>.nuspec</code> пакета
+        <code>Ardalis.Specification.EntityFrameworkCore</code> 9.1.0 для <code>net8.0</code> указаны
+        <code>Microsoft.EntityFrameworkCore</code> 8.0.13 и <code>Microsoft.EntityFrameworkCore.Relational</code>
+        8.0.13 (для <code>net9.0</code> — 9.0.2): на более старом EF Core этот пакет не поднимется.</li>
+      <li><strong>Базовый класс абстрактный.</strong> Создать <code>RepositoryBase&lt;Order&gt;</code> нельзя —
+        нужен свой наследник на агрегат (<code>OrderRepository</code>), и именно его регистрируют в контейнере.</li>
+      <li><strong>Оценщик — отдельная зависимость.</strong> Конструктор библиотечного репозитория принимает
+        <code>ISpecificationEvaluator</code>; в стенде он зарегистрирован как
+        <code>SpecificationEvaluator.Default</code>.</li>
+      <li><strong>Чтение без трекинга — обязанность спецификации.</strong> Репозиторий не включает
+        <code>AsNoTracking</code> сам: без этой строки в <code>ChangeTracker</code> остаются 2 загруженных
+        заказа.</li>
+      <li><strong>Классов становится больше.</strong> Каждый доменный вопрос — отдельный класс спецификации; это
+        цена читаемого имени запроса и правил, которые видны в его конструкторе.</li>
+    </ul>
+
+    <div class="box note">
+      <span class="t">Что здесь проверено</span>
+      <p>Прогоном <code>SpecificationProbe</code> (14 проверок, EF Core 8.0.13 + Ardalis.Specification 9.1.0 на
+        SQLite): SQL из спецификации и строки <code>.param set</code>, совпадение SELECT для разных значений,
+        <code>ORDER BY</code>/<code>LIMIT</code>, <code>LEFT JOIN</code> из <code>Include</code>, трекер с
+        <code>AsNoTracking</code> и без неё, 14 методов <code>IRepositoryBase&lt;T&gt;</code> без
+        <code>IQueryable</code>, <code>ListAsync</code>/<code>CountAsync</code>/<code>AnyAsync</code>,
+        накопление изменений до <code>SaveChanges</code>, откат при ошибке в одном <code>SaveChanges</code>,
+        scoped-хранение репозитория и <code>DbContext</code>.</p>
+    </div>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Что такое Unit of Work и где он в EF Core?»</strong> — объект, который копит изменения
+        нескольких репозиториев и сохраняет их одной транзакцией; в EF Core это <code>DbContext</code>: в
+        прогоне после <code>db.Orders.Add</code> в базе по-прежнему 4 заказа, после
+        <code>SaveChangesAsync</code> — 5.</li>
+      <li><strong>«Чем репозиторий отличается от DAO?»</strong> — репозиторий отдаёт объекты домена
+        (коллекцию) и выражает доменные запросы (<code>GetOverdueAsync</code>), а не SQL и не строки таблицы.</li>
+      <li><strong>«Почему <code>IQueryable</code> в интерфейсе репозитория — это плохо?»</strong> — запрос
+        собирает вызывающий, значит ORM «протёк» в сервис: фильтр, сортировка и <code>Include</code>
+        оказываются вне репозитория, а доменного имени у запроса нет.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и Senior.</p>
+    <ol>
+      <li><strong>«В сервисе три запроса к заказам. Как перевести их на спецификации и что изменится в
+        SQL?»</strong> <span class="tag lead">Middle</span> — каждый запрос становится классом
+        <code>Specification&lt;Order&gt;</code> с правилами в конструкторе; <code>WithSpecification</code> или
+        <code>ListAsync(spec)</code> превращает LINQ в SQL с параметрами: в прогоне
+        <code>Query.Include(o =&gt; o.Lines)</code> дал <code>LEFT JOIN "OrderLines"</code>, а
+        <code>Query.Take(1)</code> — <code>LIMIT</code>.
+        <br><em>Добивка:</em> «почему SELECT для двух разных клиентов совпал символ в символ» — значения ушли
+        параметрами (строки <code>.param set</code>), а в условии остались <code>@__customer_0</code> и
+        <code>@__today_1</code>.</li>
+      <li><strong>«Почему репозиторий и <code>DbContext</code> должны быть scoped и что будет, если сделать
+        репозиторий singleton?»</strong> <span class="tag core">Senior</span> — в прогоне в одном scope
+        <code>IRepositoryBase&lt;Order&gt;</code> — тот же экземпляр, а в другом scope — другой; то же для
+        <code>DbContext</code>. Scope и есть граница единицы работы: изменения запроса уходят одним
+        <code>SaveChanges</code>, а ошибка в нём откатывает все команды (в прогоне после
+        <code>DbUpdateException</code> в базе не осталось ни заказа, ни строки). Singleton же получает
+        <code>DbContext</code> из корня — captive dependency, которую контейнер ловит при проверке scope
+        (прогон <code>DiProbe</code>, глава 16 .NET-раздела).
+        <br><em>Добивка:</em> «чем тогда <code>IUnitOfWork.SaveChangesAsync</code> отличается от
+        <code>DbContext.SaveChangesAsync</code>» — по сути ничем: обёртка нужна только ради независимости
+        домена от EF Core и делегирует вызов.</li>
+    </ol>
 
     <div class="box gold">
       <span class="t">★ Что запомнить из главы</span>
@@ -347,7 +507,6 @@ builder.Services.AddScoped&lt;OrderService&gt;();</code></pre>
           <em>несколько</em> источников данных.</li>
         <li>Универсальный <code>IRepository&lt;T&gt;</code> с <code>IQueryable</code> наружу — антипаттерн: ORM
           всё равно «течёт».</li>
-        <li>Оценка: ~50 % проектов, ~10 % от всех использований паттернов.</li>
       </ul>
     </div>
 
