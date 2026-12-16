@@ -5,8 +5,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VOID = {'br', 'img', 'hr', 'meta', 'link', 'input', 'source'}
 
 def num(p):
-    m = re.match(r'(?:ch|sql|cs|pt|dk|rd|mq|kf|ms)(\d{2})-', os.path.basename(p))
-    return int(m.group(1)) if m else None
+    # номер может нести буквенный суффикс: sql03a-, sql03b- — часть, вынесенная из главы 3
+    m = re.match(r'(?:ch|sql|cs|pt|dk|rd|mq|kf|ms)(\d{2}[a-z]?)-', os.path.basename(p))
+    return int(m.group(1)[:2]) if m else None
 
 class P(HTMLParser):
     def __init__(self):
@@ -47,9 +48,9 @@ for f in pages:
     # <title> обязан нести тот же номер главы, что и <h1>: при перенумерации
     # номер в title забывается первым, потому что на экране его не видно
     tt = re.search(r'<title>(.*?)</title>', s, re.S)
-    hh = re.match(r'Глава\s*(\d+)\.', h1s[f] or '')
+    hh = re.match(r'Глава\s*(\d+[a-z]?)\.', h1s[f] or '')
     if tt and hh:
-        tn = re.search(r'Глава\s*(\d+)', tt.group(1))
+        tn = re.search(r'Глава\s*(\d+[a-z]?)', tt.group(1))
         if tn and tn.group(1) != hh.group(1):
             bad.append((f, 'title-number', tn.group(1), hh.group(1)))
     for h in re.findall(r'href="([^"#?]+\.html)', s):
@@ -68,7 +69,7 @@ for f in pages:
 toc_files = ['csharp.html', 'net.html', 'sql.html', 'redis.html', 'rabbitmq.html', 'kafka.html',
              'docker.html', 'patterns.html', 'microservices.html']
 entry = re.compile(
-    r'<a href="((?:ch|sql|cs|pt|dk|rd|mq|kf|ms)\d{2}-[^"]+\.html)">\s*'
+    r'<a href="((?:ch|sql|cs|pt|dk|rd|mq|kf|ms)\d{2}[a-z]?-[^"]+\.html)">\s*'
     r'<span class="n">(.*?)</span>\s*<span class="t">(.*?)</span>', re.S)
 for toc in toc_files:
     s = open(toc, encoding='utf-8').read()
@@ -105,14 +106,14 @@ PREFIX = {'csharp.html': 'cs', 'net.html': 'ch', 'sql.html': 'sql',
           'docker.html': 'dk', 'patterns.html': 'pt', 'microservices.html': 'ms'}
 for toc, pref in PREFIX.items():
     tocs = open(toc, encoding='utf-8').read()
-    order = re.findall(r'<a href="(%s\d{2}-[^"]+\.html)"><span class="n">Глава' % pref, tocs)
+    order = re.findall(r'<a href="(%s\d{2}[a-z]?-[^"]+\.html)"><span class="n">Глава' % pref, tocs)
     for i, f in enumerate(order):
         if f not in pages:
             continue
         s = open(f, encoding='utf-8').read()
         m = re.search(r'<div class="pager">(.*?)</div>', s, re.S)
         links = re.findall(r'href="([^"]+)"', m.group(1)) if m else []
-        got = [h for h in links if re.match(r'%s\d{2}-' % pref, h)]  # ссылки на оглавление игнорируем
+        got = [h for h in links if re.match(r'%s\d{2}[a-z]?-' % pref, h)]  # ссылки на оглавление игнорируем
         want = [x for x in [order[i - 1] if i else None,
                             order[i + 1] if i + 1 < len(order) else None] if x]
         if got != want:
@@ -120,7 +121,7 @@ for toc, pref in PREFIX.items():
         top = re.search(r'<div class="topbar">.*?</div></div>', s, re.S)
         if top and i + 1 < len(order):
             nxt = [h for h in re.findall(r'href="([^"]+)"', top.group(0))
-                   if re.match(r'%s\d{2}-' % pref, h)]
+                   if re.match(r'%s\d{2}[a-z]?-' % pref, h)]
             if not nxt or nxt[-1] != order[i + 1]:
                 bad.append((f, 'topbar-next', nxt[-1] if nxt else None, order[i + 1]))
 
@@ -132,7 +133,7 @@ for toc, pref in PREFIX.items():
         for inner in re.findall(r'<a [^>]*>(.*?)</a>', block, re.S):
             if 'class="n"' not in inner or 'class="t"' not in inner:
                 bad.append((toc, 'toc-entry-shape', re.sub(r'<[^>]+>', '', inner)[:40]))
-    listed = set(re.findall(r'href="(%s\d{2}-[^"]+\.html)"' % pref, s))
+    listed = set(re.findall(r'href="(%s\d{2}[a-z]?-[^"]+\.html)"' % pref, s))
     for missing in sorted({os.path.basename(f) for f in pages
                            if os.path.basename(f).startswith(pref)} - listed):
         bad.append((toc, 'toc-missing-page', missing))

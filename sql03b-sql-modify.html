@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 3b · SQL: изменение данных и транзакции</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/sql.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="sql.html">← Оглавление</a>
+  <span class="booktitle">SQL и PostgreSQL</span>
+  <a href="sql04-query-params.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">SQL · Часть I · Фундамент</div>
+    <h1>Глава 3b. SQL: изменение данных и транзакции</h1>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Сервис обновляет остаток на складе двумя запросами: сначала читает
+        <code>qty</code>, потом пишет новое значение — под нагрузкой изменения теряются. Как переписать
+        операцию и как потом узнать, вставили мы строку или обновили?»</p>
+      <p><strong>Фокус ответа:</strong> проверяют, что «проверить и записать» — это гонка между двумя
+        запросами, и что её закрывает один оператор <code>INSERT … ON CONFLICT DO UPDATE</code>; а внутри
+        явной транзакции ошибка откатывает всё, и отступить точечно можно только через
+        <code>SAVEPOINT</code>. <em>(Антипаттерн, на котором сыплются: «сначала SELECT — есть ли строка, а
+        потом уже INSERT или UPDATE»)</em></p>
+    </div>
+    <p class="sublead">INSERT, UPDATE, DELETE, RETURNING, UPSERT и транзакции — и что именно эти операторы
+      гарантируют, а чего не гарантируют.</p>
+    <p><span class="tag lead">подводящая глава</span></p>
+    <p>Глава продолжает <a href="sql03a-sql-query.html">главу 3a</a>: там были порядок выполнения,
+      <code>WHERE</code>, <code>ORDER BY</code>, соединения и группы, здесь — как менять данные. Таблицы
+      <code>customer</code> и <code>orders</code> те же, что в 3a; ниже к ним добавятся <code>cart</code> и
+      <code>stock</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE customer (                            -- клиенты
+    id   int  PRIMARY KEY,                         -- ключ клиента
+    name text NOT NULL,                            -- имя
+    city text                                      -- город может быть неизвестен (NULL)
+);
+INSERT INTO customer VALUES                            -- три клиента
+    (1, 'Анна',  'Москва'),                        -- два клиента из Москвы — для self join
+    (2, 'Борис', 'Москва'),                        -- второй москвич
+    (3, 'Вера',  NULL);                            -- город неизвестен
+
+CREATE TABLE orders (                              -- заказы
+    id          int  PRIMARY KEY,                  -- ключ заказа
+    customer_id int  NOT NULL REFERENCES customer(id),   -- чей заказ
+    total       numeric(10,2) NOT NULL,            -- сумма
+    created_at  date NOT NULL,                     -- дата
+    status      text NOT NULL                      -- 'paid' или 'new'
+);
+INSERT INTO orders VALUES                              -- три заказа
+    (10, 1, 5000.00, '2024-01-10', 'paid'),        -- заказ Анны
+    (11, 1, 1500.00, '2024-02-11', 'paid'),        -- второй заказ Анны
+    (12, 2,  300.00, '2024-03-12', 'new');         -- заказ Бориса</code></pre>
+    </div>
+    <h2>Изменение данных</h2>
+    <p><code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> умеют возвращать изменённые строки через
+      <code>RETURNING</code> — это избавляет от второго запроса «а какой id получился»:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE cart (                                        -- корзина: id выдаёт СУБД
+    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,   -- суррогатный ключ
+    customer_id int NOT NULL,                              -- чья корзина
+    total       numeric(10,2) NOT NULL,                    -- сумма
+    note        text                                       -- пометка
+);
+
+INSERT INTO cart (customer_id, total, note) VALUES (3, 100.00, 'первая')   -- Вере 100.00
+RETURNING id;                                              -- 1: id пришёл в ответе</code></pre>
+    </div>
+    <p>Те же три операции без <code>RETURNING</code> нужны, когда сами изменённые строки не нужны — важно
+      только, что оператор выполнился. Это базовая форма <code>INSERT … SELECT</code>, <code>UPDATE</code>
+      и <code>DELETE</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">INSERT INTO cart (customer_id, total, note)                -- копируем оплаченные заказы
+SELECT customer_id, total, 'из заказов ' || id FROM orders WHERE status = 'paid';   -- 2 строки
+
+UPDATE cart SET total = round(total * 0.9, 2) WHERE customer_id = 1;   -- скидка 10%: 2 строки
+
+DELETE FROM cart WHERE customer_id = 3;                    -- убираем строку Веры: 1 строка</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Сколько строк изменилось — <code>GET DIAGNOSTICS</code>, а не <code>RETURNING</code></span>
+      <p>В PL/pgSQL число затронутых строк даёт <code>GET DIAGNOSTICS n = ROW_COUNT</code>. Агрегат в
+        <code>RETURNING</code> писать нельзя — сервер ответит <code>grouping_error</code>. Если очень нужно
+        получить id изменённых строк, <code>RETURNING</code> оборачивают в CTE и агрегируют уже снаружи:</p>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-sql">DO $$                                                      -- анонимный блок PL/pgSQL
+DECLARE updated int;                                       -- сюда придёт число строк
+BEGIN                                                      -- начало блока
+    UPDATE cart SET note = 'x' WHERE customer_id = 1;      -- изменяем строки
+    GET DIAGNOSTICS updated = ROW_COUNT;                   -- 2
+END $$;                                                    -- конец блока
+
+WITH upd AS (                                              -- CTE оборачивает UPDATE
+    UPDATE cart SET note = 'скидка' WHERE customer_id = 1
+    RETURNING id                                           -- по строке на каждую запись
+)
+SELECT count(*) FROM upd;                                  -- 2: агрегат снаружи, ошибки нет</code></pre>
+    </div>
+    <p>Две оговорки про <code>WITH</code> с изменением данных. Первая: это возможность PostgreSQL, а не
+      переносимый синтаксис — такой <code>WITH</code> обязан стоять в <em>верхнеуровневом</em> операторе:
+      попытка положить его в подзапрос даёт <code>WITH clause containing a data-modifying statement must be
+      at the top level</code> (проверено на том же сервере). Вторая — из документации PostgreSQL 16
+      (§7.8.4): «Data-modifying statements in WITH are executed exactly once, and always to completion,
+      independently of whether the primary query reads all (or indeed any) of their output.» — то есть
+      <code>UPDATE</code> внутри <code>WITH</code> выполнится, даже если внешний запрос его вывод не
+      прочитает.</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- UPDATE ... FROM: значение берём из другой таблицы
+UPDATE cart c                                              -- что обновляем
+SET note = cu.name                                         -- чем: именем клиента
+FROM customer cu                                           -- откуда
+WHERE cu.id = c.customer_id AND c.note = 'скидка';         -- какие строки
+
+-- DELETE ... RETURNING + CTE: сначала удалить, потом сложить в архив
+CREATE TABLE cart_archive (id bigint, total numeric(10,2));   -- архив удалённого
+WITH gone AS (                                             -- CTE с DELETE
+    DELETE FROM cart WHERE customer_id = 1                 -- удаляем строки Анны
+    RETURNING id, total                                    -- что именно удалили
+)
+INSERT INTO cart_archive (id, total) SELECT id, total FROM gone;   -- 2 строки в архиве</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">UPDATE без WHERE — это изменение всей таблицы</span>
+      <p><code>UPDATE orders SET status = 'paid'</code> без условия затрагивает <strong>все</strong> строки и
+        в PostgreSQL ещё и создаёт новую версию каждой (см. главу 6 про heap). В psql полезно держать
+        <code>\set ECHO all</code> и привычку писать <code>WHERE</code> первым делом, а перед массовым
+        изменением — прогонять тот же <code>WHERE</code> через <code>SELECT count(*)</code>.</p>
+    </div>
+
+    <h2>UPSERT: вставить или обновить</h2>
+    <p>«Вставь запись, а если такая уже есть — прибавь количество» — типовая задача. Решается одним оператором
+      <code>INSERT ... ON CONFLICT</code>; делать руками «сначала SELECT, потом INSERT/UPDATE» нельзя — между
+      двумя запросами вклинится другой клиент.</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">CREATE TABLE stock (                                       -- остатки на складе
+    sku text PRIMARY KEY,                                  -- артикул
+    qty int  NOT NULL CHECK (qty &gt;= 0)                     -- остаток
+);
+
+INSERT INTO stock (sku, qty) VALUES ('A-1', 5)             -- первая вставка артикула
+ON CONFLICT (sku) DO UPDATE SET qty = stock.qty + EXCLUDED.qty   -- при конфликте — прибавить
+RETURNING (xmax = 0) AS inserted, qty;                     -- true и 5
+
+INSERT INTO stock (sku, qty) VALUES ('A-1', 3)             -- тот же артикул
+ON CONFLICT (sku) DO UPDATE SET qty = stock.qty + EXCLUDED.qty   -- снова прибавляем
+RETURNING (xmax = 0) AS inserted, qty;                     -- false и 8
+
+INSERT INTO stock (sku, qty) VALUES ('A-1', 100) ON CONFLICT (sku) DO NOTHING;   -- 0 строк, qty = 8</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Приём с <code>xmax = 0</code> — приём, а не контракт</span>
+      <p>Отличить «вставили» от «обновили» можно по системной колонке <code>xmax</code>: у только что
+        вставленной строки она равна 0, у обновлённой — номер транзакции. Это проверено прогоном
+        (<code>true</code>, затем <code>false</code>), но <strong>не документировано как гарантия</strong>:
+        полагаться на это стоит в диагностике и логах, а не в бизнес-логике.</p>
+    </div>
+
+    <h2>Транзакции, откат и точки сохранения</h2>
+    <p>По умолчанию каждый запрос — своя транзакция (autocommit). Явная транзакция склеивает несколько
+      операторов в «всё или ничего»:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">BEGIN;                                                     -- начало транзакции
+INSERT INTO stock (sku, qty) VALUES ('B-2', 1);            -- изменение внутри транзакции
+ROLLBACK;                                                  -- отменяем всё: строки B-2 нет
+
+BEGIN;                                                     -- вторая транзакция
+INSERT INTO stock (sku, qty) VALUES ('C-3', 1);            -- это останется
+SAVEPOINT sp;                                              -- точка сохранения
+INSERT INTO stock (sku, qty) VALUES ('D-4', 1);            -- это откатим
+ROLLBACK TO SAVEPOINT sp;                                  -- откат до точки
+COMMIT;                                                    -- фиксируем только C-3</code></pre>
+    </div>
+    <p>Прогон: после первого <code>ROLLBACK</code> строк <code>B-2</code> — 0; после второго сценария в
+      таблице есть только <code>C-3</code>. <code>SAVEPOINT</code> нужен, когда внутри большой операции надо
+      «попробовать и отступить»: например, вставить необязательную связанную запись и не ронять всю
+      транзакцию, если она конфликтует.</p>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Зачем <code>RETURNING</code> и что он возвращает?»</strong> — изменённые строки в том же
+        операторе: <code>id</code> новой строки приходит в ответе, второго запроса «а какой id получился» не
+        нужно. Агрегат в <code>RETURNING</code> — <code>grouping_error</code>; число строк в PL/pgSQL даёт
+        <code>GET DIAGNOSTICS … ROW_COUNT</code>, а агрегировать <code>RETURNING</code> можно, только
+        обернув его в CTE (в прогоне 2).</li>
+      <li><strong>«Почему UPSERT — это <code>ON CONFLICT</code>, а не SELECT + UPDATE?»</strong> — между
+        двумя запросами вклинится другой клиент. Один оператор: первая вставка артикула даёт
+        <code>qty</code> = 5, повторная с <code>DO UPDATE SET qty = stock.qty + EXCLUDED.qty</code> — 8, а
+        <code>DO NOTHING</code> при существующей строке возвращает 0 строк.</li>
+      <li><strong>«Что гарантирует транзакция и зачем <code>SAVEPOINT</code>?»</strong> — явная транзакция
+        склеивает операторы в «всё или ничего»: после <code>ROLLBACK</code> строки <code>B-2</code> нет;
+        <code>ROLLBACK TO SAVEPOINT</code> откатывает только часть — в таблице остаётся одна
+        <code>C-3</code>.</li>
+      <li><strong>«Что особенного в <code>WITH</code> с изменением данных?»</strong> — это возможность
+        PostgreSQL, а не переносимый синтаксис: такой <code>WITH</code> обязан быть верхнеуровневым (иначе
+        <code>WITH clause containing a data-modifying statement must be at the top level</code>), и по
+        документации PostgreSQL 16 (§7.8.4) он выполняется ровно один раз и до конца — даже если внешний
+        запрос его вывод не читает.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и Senior.</p>
+    <ol>
+      <li><strong>«Надо добавить строку в корзину и сразу получить её <code>id</code> — без второго
+        запроса.»</strong> <span class="tag lead">Middle</span> — <code>INSERT … VALUES … RETURNING id</code>:
+        <code>id</code> выдаёт СУБД через <code>GENERATED ALWAYS AS IDENTITY</code> и возвращает его тот же
+        оператор.
+        <br><em>Добивка:</em> «А если нужны сами строки после <code>UPDATE</code> или <code>DELETE</code>?» —
+        <code>RETURNING</code> работает и там: в главе так обновляют <code>note</code> и переносят удалённое
+        в архив.</li>
+      <li><strong>«Как узнать, вставили мы строку или обновили существующую?»</strong>
+        <span class="tag lead">Middle</span> — <code>RETURNING (xmax = 0) AS inserted</code>: у только что
+        вставленной строки <code>xmax</code> = 0 (<code>true</code>), у обновлённой — номер транзакции
+        (<code>false</code>).
+        <br><em>Добивка:</em> «Почему этим нельзя пользоваться в бизнес-логике?» — это приём, а не
+        документированная гарантия: ему место в диагностике и логах.</li>
+      <li><strong>«Внутри большой транзакции вставляется необязательная связанная запись; если она
+        конфликтует, остальная работа не должна пропасть.»</strong> <span class="tag core">Senior</span> —
+        <code>SAVEPOINT</code> перед рискованной вставкой и <code>ROLLBACK TO SAVEPOINT</code> при
+        конфликте: откатывается только часть, внешний <code>COMMIT</code> фиксирует остальное.
+        <br><em>Добивка:</em> «Что было бы без <code>SAVEPOINT</code>, если просто сделать
+        <code>ROLLBACK</code>?» — отменилось бы всё: после <code>ROLLBACK</code> строки <code>B-2</code> в
+        таблице нет.</li>
+      <li><strong>«Удалённые из корзины строки нужно в том же действии перенести в архив.»</strong>
+        <span class="tag core">Senior</span> — <code>WITH gone AS (DELETE … RETURNING id, total) INSERT INTO
+        cart_archive SELECT …</code>: в прогоне в архиве оказываются 2 строки.
+        <br><em>Добивка:</em> «Что случится, если такой <code>DELETE</code> положить в подзапрос?» — ошибка
+        <code>WITH clause containing a data-modifying statement must be at the top level</code>:
+        модифицирующий <code>WITH</code> обязан быть верхнеуровневым.</li>
+    </ol>
+
+    <h2>Как это проверено</h2>
+    <div class="codewrap">
+      <pre><code class="language-bash"># поднимает контейнер postgres:16 и прогоняет файлы всех глав
+scripts/probe/sql/run.sh
+
+# sql02-relational-model.sql: проверок 31, расхождений 0
+# sql03a-sql-query.sql: проверок 31, расхождений 0
+# sql03b-sql-modify.sql: проверок 13, расхождений 0
+# sql23-indexes-plan.sql: проверок 15, расхождений 0
+# Проверок: 90, расхождений: 0</code></pre>
+    </div>
+    <p>Каждое число в главе (2 строки и 1 удалённая, <code>xmax</code> = 0 и затем ≠ 0, 0 строк у
+      <code>DO NOTHING</code>) — вывод прогона на PostgreSQL 16.16, а не воспроизведение по памяти. Чтение
+      данных проверяет отдельный файл <code>sql03a-sql-query.sql</code> — он описан в главе 3a.</p>
+
+    <div class="box gold">
+      <span class="t">Итоги главы</span>
+      <ul>
+        <li><code>RETURNING</code> возвращает изменённые строки; число строк даёт
+          <code>GET DIAGNOSTICS ROW_COUNT</code>, а агрегировать <code>RETURNING</code> можно только через
+          CTE.</li>
+        <li>Модифицирующий CTE в PostgreSQL обязан быть верхнеуровневым и выполняется ровно один раз — даже
+          если внешний запрос его вывод не читает.</li>
+        <li>UPSERT — это <code>ON CONFLICT</code>, а не «SELECT + UPDATE»: иначе гонка между запросами.</li>
+        <li>Транзакция откатывается целиком, <code>SAVEPOINT</code> — частично.</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="sql03a-sql-query.html">← <span class="sp">Глава 3a. SQL: выборка данных — WHERE, ORDER BY, JOIN, GROUP BY, DISTINCT</span></a>
+      <a href="sql04-query-params.html"><span class="sp">Глава 4. Параметры в SQL: <code>:имя</code>, <code>@имя</code> и <code>$1</code></span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
