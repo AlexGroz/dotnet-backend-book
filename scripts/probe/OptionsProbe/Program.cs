@@ -2,6 +2,7 @@
 // когда значение перечитывается и как опции валидируются (DataAnnotations, FluentValidation).
 // Каждая проверка печатает "ok | что проверяли | что получилось"; расхождение меняет код возврата.
 using System.ComponentModel.DataAnnotations;            // [Required], [Range], [Url] — атрибуты для ValidateDataAnnotations
+using System.Diagnostics;                               // Stopwatch: время чтения опций
 using FluentValidation;                                 // AbstractValidator<T> — правила валидации в коде
 using Microsoft.Extensions.Configuration;               // ConfigurationBuilder, AddInMemoryCollection, Reload
 using Microsoft.Extensions.DependencyInjection;         // ServiceCollection, BuildServiceProvider, CreateScope
@@ -137,6 +138,25 @@ using (var provider = new ServiceCollection()            // отдельный �
 }
 
 
+Console.WriteLine("\n== синглтон с IOptionsMonitor: снимок нельзя, монитор можно ==");
+
+using (var provider = new ServiceCollection()            // отдельный контейнер под проверку синглтона
+    .AddOptions<ShopOptions>()                           // те же опции
+    .Bind(NewConfig().GetSection("Shop"))                // привязка секции
+    .Services
+    .AddSingleton<PriceFeed>()                           // синглтон, которому нужны живые настройки
+    .BuildServiceProvider(new ServiceProviderOptions
+    {
+        ValidateScopes = true                             // проверки scope включены
+    }))
+{
+    var feed = provider.GetRequiredService<PriceFeed>(); // синглтон с монитором создаётся
+    Check("синглтон с IOptionsMonitor создаётся при ValidateScopes", // монитор — singleton, отказ не нужен
+        feed.Endpoint == "https://api.example",          // значение из секции Shop
+        $"Endpoint={feed.Endpoint}");                    // фактическое значение
+}
+
+
 Console.WriteLine("\n== валидация: DataAnnotations + ValidateOnStart ==");
 
 {
@@ -250,6 +270,45 @@ Console.WriteLine("\n== валидация: FluentValidation и IValidateOptions
         message);                                          // полный текст ошибки
 }
 
+Console.WriteLine("\n== цена опций: аллокации и время на 200 000 чтений ==");
+
+const int N = 200_000;                                  // число чтений в каждом замере
+double MeasureMs(Func<int> read, out long bytes)        // локальная функция: время и байты на N чтений
+{
+    for (var i = 0; i < 1_000; i++) read();             // прогрев: JIT и первые обращения к кэшу значений
+    var sw = new Stopwatch();                           // часы создаём до замера байтов, чтобы не попали в счёт
+    var before = GC.GetAllocatedBytesForCurrentThread(); // выделено байт до замера
+    sw.Start();                                         // запускаем часы
+    for (var i = 0; i < N; i++) read();                 // N чтений подряд
+    sw.Stop();                                          // останавливаем часы
+    bytes = GC.GetAllocatedBytesForCurrentThread() - before; // выделено байт за замер
+    return sw.Elapsed.TotalMilliseconds;                // миллисекунды на N чтений
+}
+
+using (var priceProvider = NewProvider(NewConfig()))     // провайдер с опциями для замеров
+{
+    var priceOptions = priceProvider.GetRequiredService<IOptions<ShopOptions>>(); // IOptions: значение уже посчитано
+    var priceMonitor = priceProvider.GetRequiredService<IOptionsMonitor<ShopOptions>>(); // монитор: значение из кэша
+    var directOptions = new ShopOptions { TimeoutSeconds = 30 }; // обычный объект для сравнения
+
+    var optionsMs = MeasureMs(() => priceOptions.Value.TimeoutSeconds, out var optionsBytes); // чтение через IOptions
+    var monitorMs = MeasureMs(() => priceMonitor.CurrentValue.TimeoutSeconds, out var monitorBytes); // чтение через монитор
+    var directMs = MeasureMs(() => directOptions.TimeoutSeconds, out var directBytes); // чтение обычного свойства
+
+    Check("чтение IOptions.Value не аллоцирует",         // Value — свойство, значение берётся из кэша
+        optionsBytes == 0,                              // ноль байт за 200 000 чтений
+        $"{optionsMs:F1} мс, {optionsBytes} Б");        // фактические миллисекунды и байты
+    Check("чтение IOptionsMonitor.CurrentValue не аллоцирует", // CurrentValue тоже без новых объектов
+        monitorBytes == 0,                              // ноль байт за 200 000 чтений
+        $"{monitorMs:F1} мс, {monitorBytes} Б");        // фактические миллисекунды и байты
+    Check("прямое чтение свойства не аллоцирует",        // поле объекта — самый дешёвый вариант
+        directBytes == 0,                               // ноль байт за 200 000 чтений
+        $"{directMs:F1} мс, {directBytes} Б");          // фактические миллисекунды и байты
+    Check("Value и CurrentValue отдают один и тот же экземпляр", // обёртки не создают копию на каждое чтение
+        ReferenceEquals(priceOptions.Value, priceOptions.Value) && ReferenceEquals(priceMonitor.CurrentValue, priceMonitor.CurrentValue), // сравниваем ссылки
+        $"{priceOptions.Value.GetType().Name} / {priceMonitor.CurrentValue.GetType().Name}"); // тип объекта опций
+}
+
 Console.WriteLine($"\nвсего проверок: {total}, расхождений: {fail}"); // сводка по стенду
 Environment.ExitCode = fail == 0 ? 0 : 1;                              // код возврата: 0 — всё сошлось
 
@@ -272,6 +331,12 @@ sealed class ShopOptions
 sealed class SnapshotConsumer(IOptionsSnapshot<ShopOptions> snapshot)
 {
     public ShopOptions Value => snapshot.Value;           // снимок берётся один раз на scope
+}
+
+// Синглтон с живыми настройками: монитор живёт столько же, сколько он, и отказа нет.
+sealed class PriceFeed(IOptionsMonitor<ShopOptions> options)
+{
+    public string Endpoint => options.CurrentValue.Endpoint; // читается при каждом обращении
 }
 
 // Правила FluentValidation: проверки в коде, включая кросс-полевые.

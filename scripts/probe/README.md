@@ -619,7 +619,8 @@ Microsoft.Extensions.DependencyInjection 8.0.1, Scrutor 4.2.2, Autofac 8.1.1.
 bash scripts/probe/OptionsProbe/run.sh
 ```
 
-Тринадцать проверок, глава 2 раздела «Паттерны» («Options»):
+Восемнадцать проверок, глава 13 раздела «Паттерны» («Options: настройки как зависимость»):
+Microsoft.Extensions.Options 8.0.2, Configuration 8.0.0, FluentValidation 12.2.0.
 
 1. **`IOptions`** — сам объект синглтон; после `Reload` значение не меняется (`3` → `3`): `Value`
    кэшируется навсегда.
@@ -637,6 +638,12 @@ bash scripts/probe/OptionsProbe/run.sh
    правила FluentValidation`).
 7. **Свой `IValidateOptions`** — участвует в `ValidateOnStart`: `Endpoint 'http://api.example'
    должен начинаться с https://`.
+8. **Синглтон с `IOptionsMonitor`** — при `ValidateScopes = true` резолвится без отказа:
+   `Endpoint=https://api.example` (в отличие от снимка, который даёт `Cannot consume scoped service`).
+9. **Цена чтения** (200 000 чтений `int`-свойства) — `IOptions.Value` ≈2–4 мс, `0 Б`;
+   `IOptionsMonitor.CurrentValue` ≈13 мс, `0 Б`; обычное свойство ≈1 мс, `0 Б`; `Value` и
+   `CurrentValue` отдают один и тот же экземпляр (`ShopOptions / ShopOptions`). Миллисекунды зависят от
+   запуска.
 
 ## Mediator и CQRS: свой посредник, MediatR, чтение через Dapper
 

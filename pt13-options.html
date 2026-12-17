@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 13 · Options: настройки как зависимость — какой IOptions брать и как валидировать</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="pt12-proxy.html">← Прокси</a>
+  <span class="booktitle">Паттерны в .NET</span>
+  <a href="pt15-solid.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Паттерны · Часть III. Структурные и порождающие паттерны</div>
+    <h1>Глава 13. Options: настройки как зависимость — какой IOptions брать и как валидировать</h1>
+    <div class="box gold">
+      <span class="t">Как это спросят на интервью</span>
+      <p><strong>Вопрос:</strong> «Сервис читает настройки через <code>IOptions&lt;ShopOptions&gt;</code>, в
+        конфигурации поменяли значение и вызвали <code>Reload</code> — а сервис по-прежнему видит старое.
+        Почему и что поставить, чтобы значение обновилось?»</p>
+      <p><strong>Фокус ответа:</strong> <code>IOptions</code> собирает значение один раз и держит его навсегда
+        (<code>было 3, стало 3</code>); <code>IOptionsSnapshot</code> — снимок на scope (внутри scope
+        <code>3 → 3</code>, новый scope <code>5</code>), поэтому он scoped и в синглтон не внедряется
+        (<code>Cannot consume scoped service … from singleton</code>); <code>IOptionsMonitor</code> отдаёт
+        новое сразу (<code>CurrentValue</code> = <code>7</code>) и зовёт <code>OnChange</code>. Выбор — по
+        времени жизни потребителя и по тому, когда значение обязано смениться.
+        <em>(Антипаттерн, на котором сыплются: «поставлю IOptions и буду читать Value в каждом запросе —
+        оно же само обновится»)</em></p>
+    </div>
+    <p class="sublead">Options — это про то, как настройки попадают в код: не строками
+      <code>configuration["Shop:TimeoutSeconds"]</code> по всему проекту, а типизированным классом за
+      интерфейсом-обёрткой. Обёрток три, и они отличаются не синтаксисом, а временем жизни и моментом
+      чтения: одна кэширует значение навсегда, вторая делает снимок на scope, третья отдаёт свежее и
+      сообщает об изменениях. Разберём, что за какой обёрткой стоит, чем за это платишь — и как
+      провалидировать настройки до старта.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Разминка: настройки — такая же зависимость, как сервис</h2>
+    <p>Класс настроек — обычные свойства (атрибуты-валидаторы добавим в разделе валидации). Секция
+      конфигурации привязывается к нему один раз при регистрации, а дальше код просит из контейнера
+      обёртку <code>IOptions&lt;T&gt;</code>, а не сам класс
+      (<code>using Microsoft.Extensions.DependencyInjection;</code> и
+      <code>Microsoft.Extensions.Options</code>):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class ShopOptions                        // настройки — обычный класс со свойствами
+{
+    public int TimeoutSeconds { get; set; }            // сколько ждём внешний вызов
+    public int RetryCount { get; set; }                // сколько раз повторяем запрос
+    public string Endpoint { get; set; } = "";         // адрес внешнего сервиса
+}
+
+var config = new ConfigurationBuilder()                // конфигурация в памяти — как appsettings.json
+    .AddInMemoryCollection(new Dictionary&lt;string, string?&gt; // источник значений — словарь
+    {
+        ["Shop:TimeoutSeconds"] = "30",                // та же секция Shop и те же ключи
+        ["Shop:RetryCount"] = "3",                     // число повторов
+        ["Shop:Endpoint"] = "https://api.example"      // адрес сервиса
+    })
+    .Build();                                          // IConfigurationRoot умеет Reload
+
+var services = new ServiceCollection();                // пустой контейнер
+services.AddOptions&lt;ShopOptions&gt;()                    // регистрируем опции этого типа
+    .Bind(config.GetSection("Shop"));                  // Bind: значения секции попадают в свойства
+using var provider = services.BuildServiceProvider(); // собираем провайдер
+var options = provider.GetRequiredService&lt;IOptions&lt;ShopOptions&gt;&gt;(); // просим обёртку, а не класс
+Console.WriteLine(options.Value.TimeoutSeconds);       // 30 — значение из секции Shop</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Почему обёртка, а не класс настроек</span>
+      <ul>
+        <li><code>AddOptions&lt;ShopOptions&gt;()</code> регистрирует в контейнере сразу три интерфейса —
+          <code>IOptions&lt;ShopOptions&gt;</code>, <code>IOptionsSnapshot&lt;ShopOptions&gt;</code> и
+          <code>IOptionsMonitor&lt;ShopOptions&gt;</code>, — плюс фабрику, которая собирает объект
+          (глава 18 основной части).</li>
+        <li><code>Bind(config.GetSection("Shop"))</code> — единственное место, где вообще упомянуто имя
+          секции; дальше по коду гуляет типизированный класс.</li>
+        <li>Значение собирается не при регистрации, а при первом обращении к <code>Value</code>: тогда
+          читается секция, отрабатывают валидаторы и результат кэшируется.</li>
+      </ul>
+    </div>
+    <h2>Запускаем: три обёртки — три ответа на <code>Reload</code></h2>
+    <p>Стенд — консольная программа .NET 8 (<code>bash scripts/probe/OptionsProbe/run.sh</code>, 18 проверок,
+      расхождений нет). Конфигурация — в памяти, поэтому «изменение файла» и «перезагрузка» делаются
+      двумя строками: <code>config["Shop:RetryCount"] = "5"</code> и <code>config.Reload()</code>. Дальше
+      смотрим, что увидит каждая обёртка.</p>
+
+    <h3><code>IOptions&lt;T&gt;</code>: значение собирается один раз</h3>
+    <p>Обёртка — синглтон, и <code>Value</code> тоже считается один раз и запоминается навсегда:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var config = new ConfigurationBuilder()                // конфигурация в памяти
+    .AddInMemoryCollection(new Dictionary&lt;string, string?&gt; // источник значений — словарь
+    {
+        ["Shop:RetryCount"] = "3"                      // стартовое значение
+    })
+    .Build();                                          // умеет Reload
+var services = new ServiceCollection();                // контейнер
+services.AddOptions&lt;ShopOptions&gt;()                    // те же опции
+    .Bind(config.GetSection("Shop"));                  // привязка секции Shop
+using var provider = services.BuildServiceProvider(); // провайдер
+var first = provider.GetRequiredService&lt;IOptions&lt;ShopOptions&gt;&gt;();  // первый resolve — тот же объект
+var second = provider.GetRequiredService&lt;IOptions&lt;ShopOptions&gt;&gt;(); // второй resolve
+Console.WriteLine(ReferenceEquals(first, second));     // True — IOptions синглтон
+Console.WriteLine(first.Value.RetryCount);             // 3 — значение собрано
+config["Shop:RetryCount"] = "5";                       // меняем значение в источнике
+config.Reload();                                       // сообщаем конфигурации об изменении
+Console.WriteLine(first.Value.RetryCount);             // 3 — Value по-прежнему старое</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: <code>IOptions</code> не перечитывает значение</span>
+      <ul>
+        <li><strong>Сам объект один:</strong> <code>ReferenceEquals(first, second)</code> — <code>True</code>,
+          <code>RetryCount=3</code>.</li>
+        <li><strong>После <code>Reload</code> — ничего не изменилось:</strong> <code>было 3, стало 3</code>.
+          <code>IOptions&lt;T&gt;.Value</code> — кэш на всё время жизни приложения; перечитывания нет.</li>
+      </ul>
+    </div>
+    <p>Это не «баг»: <code>IOptions</code> — для настроек, которые заданы на старте и не меняются
+      (строка подключения, имя сервиса, лимиты). Если значение обязано смениться на ходу — нужна другая
+      обёртка.</p>
+
+    <h3><code>IOptionsSnapshot&lt;T&gt;</code>: снимок на scope</h3>
+    <p>Снимок читается один раз на scope (условно — на HTTP-запрос) и держится до конца scope. Внутри
+      одного scope <code>Reload</code> не виден, новый scope получает свежее значение:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using var scope1 = provider.CreateScope();             // первый scope — условно первый запрос
+var snapshot1 = scope1.ServiceProvider.GetRequiredService&lt;IOptionsSnapshot&lt;ShopOptions&gt;&gt;(); // снимок scope
+var before = snapshot1.Value.RetryCount;               // 3 — первое чтение фиксирует значение
+config["Shop:RetryCount"] = "5";                       // меняем конфигурацию
+config.Reload();                                       // перечитываем источник
+Console.WriteLine(snapshot1.Value.RetryCount);         // 3 — снимок scope уже зафиксирован
+using var scope2 = provider.CreateScope();             // второй scope — уже после Reload
+var snapshot2 = scope2.ServiceProvider.GetRequiredService&lt;IOptionsSnapshot&lt;ShopOptions&gt;&gt;(); // новый снимок
+Console.WriteLine(snapshot2.Value.RetryCount);         // 5 — новый scope видит новое значение
+Console.WriteLine(ReferenceEquals(snapshot1, snapshot2)); // False — у каждого scope свой объект</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: снимок живёт scope</span>
+      <ul>
+        <li><strong>Внутри scope значение не меняется:</strong> <code>до Reload 3, после Reload 3</code>.</li>
+        <li><strong>Новый scope видит новое:</strong> <code>RetryCount=5</code>.</li>
+        <li><strong>Объекты в разных scope разные:</strong> <code>!ReferenceEquals(snapshot1, snapshot2)</code>,
+          тип у обоих — <code>OptionsManager`1</code>.</li>
+      </ul>
+    </div>
+    <h3><code>IOptionsMonitor&lt;T&gt;</code>: живое значение и событие <code>OnChange</code></h3>
+    <p>Монитор не ждёт нового scope: <code>CurrentValue</code> читается в момент обращения, а подписка
+      <code>OnChange</code> сообщает, что значение сменилось. Это единственная из трёх обёрток, которую можно
+      внедрить в синглтон и при этом получать обновления:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var monitor = provider.GetRequiredService&lt;IOptionsMonitor&lt;ShopOptions&gt;&gt;(); // живой монитор значений
+var seen = new List&lt;int&gt;();                            // сюда попадут уведомления OnChange
+using var subscription = monitor.OnChange(value =&gt; seen.Add(value.RetryCount)); // подписка на изменения
+config["Shop:RetryCount"] = "7";                       // меняем значение в конфигурации
+config.Reload();                                       // перечитываем источник
+Console.WriteLine(monitor.CurrentValue.RetryCount);    // 7 — CurrentValue отдаёт новое сразу
+Console.WriteLine(string.Join(", ", seen));            // 7 — одно уведомление с новым значением</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: монитор реагирует на <code>Reload</code></span>
+      <ul>
+        <li><strong><code>CurrentValue</code> сразу новое:</strong> <code>RetryCount=7</code>.</li>
+        <li><strong><code>OnChange</code> вызвался один раз:</strong> <code>7</code> — одно уведомление на
+          одно <code>Reload</code>.</li>
+        <li><strong>Подписка — <code>IDisposable</code>:</strong> <code>using</code> у подписки отписывает
+          обработчик; долгоживущий синглтон без отписки держит замыкание, как и любое событие (глава 8).</li>
+      </ul>
+    </div>
+
+    <h3>Время жизни: <code>IOptionsSnapshot</code> — scoped, и это всё решает</h3>
+    <p>Раз снимок живёт scope, контейнер отказывается отдать его синглтону. Это не мелочь: именно поэтому
+      фоновые службы и другие синглтоны берут <code>IOptionsMonitor</code>, а не снимок.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class SnapshotConsumer(IOptionsSnapshot&lt;ShopOptions&gt; snapshot) // синглтон, которому нужен снимок
+{
+    public ShopOptions Value =&gt; snapshot.Value;        // снимок берётся на scope потребителя
+}
+
+var services = new ServiceCollection();                // контейнер
+services.AddOptions&lt;ShopOptions&gt;()                    // те же опции
+    .Bind(config.GetSection("Shop"));                  // привязка секции
+services.AddSingleton&lt;SnapshotConsumer&gt;();            // синглтон, а снимок — scoped
+using var provider = services.BuildServiceProvider(new ServiceProviderOptions // провайдер с проверками scope
+{
+    ValidateScopes = true                              // проверки scope включены
+});
+_ = provider.GetRequiredService&lt;SnapshotConsumer&gt;();   // контейнер обязан отказать</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: что можно внедрить в синглтон</span>
+      <ul>
+        <li><strong><code>IOptions</code> и <code>IOptionsMonitor</code> — можно:</strong>
+          <code>IOptions=30, IOptionsMonitor=30</code>.</li>
+        <li><strong><code>IOptionsSnapshot</code> — нельзя:</strong>
+          <code>Cannot consume scoped service 'Microsoft.Extensions.Options.IOptionsSnapshot`1[ShopOptions]'
+          from singleton 'SnapshotConsumer'.</code></li>
+      </ul>
+    </div>
+    <p>Время жизни обёрток видно и по тому, что регистрирует <code>AddOptions&lt;T&gt;()</code> (вывод по
+      <code>IServiceCollection</code> из главы 18 основной части): <code>IOptions`1</code> →
+      <code>UnnamedOptionsManager`1</code>, <strong>Singleton</strong>; <code>IOptionsSnapshot`1</code> →
+      <code>OptionsManager`1</code>, <strong>Scoped</strong>; <code>IOptionsMonitor`1</code> →
+      <code>OptionsMonitor`1</code>, <strong>Singleton</strong>; <code>IOptionsFactory`1</code> →
+      <code>OptionsFactory`1</code>, Transient.</p>
+
+    <h2>Как выбрать: один вопрос про изменение</h2>
+    <table>
+      <thead><tr><th>Что нужно</th><th>Обёртка</th><th>Когда значение попадает в код</th></tr></thead>
+      <tbody>
+        <tr><td>Настройки заданы на старте и не меняются</td><td><code>IOptions&lt;T&gt;</code></td>
+          <td>один раз, при первом <code>Value</code>; дальше <code>Value</code> — кэш
+          (<code>было 3, стало 3</code>)</td></tr>
+        <tr><td>Значение может смениться между запросами; потребитель scoped</td>
+          <td><code>IOptionsSnapshot&lt;T&gt;</code></td>
+          <td>один раз на scope: внутри scope <code>3 → 3</code>, новый scope <code>5</code></td></tr>
+        <tr><td>Значение меняется на ходу и нужно синглтону (фоновая служба, кэш, обработчик)</td>
+          <td><code>IOptionsMonitor&lt;T&gt;</code></td>
+          <td>при каждом обращении к <code>CurrentValue</code>; изменение — через
+          <code>OnChange</code></td></tr>
+      </tbody>
+    </table>
+    <p>Порядок выбора: <strong>меняется ли значение после старта?</strong> Если нет —
+      <code>IOptions</code>, и больше ничего не нужно. Если да — <strong>какой у потребителя scope?</strong>
+      Scoped — можно <code>IOptionsSnapshot</code>, синглтон (или не хочется зависеть от scope) —
+      <code>IOptionsMonitor</code> с чтением <code>CurrentValue</code> в момент использования.</p>
+    <h2>Валидация: правила, которые срабатывают до старта</h2>
+    <p>Настройки — это входные данные приложения, и проверять их надо там же, где они появляются. Класс
+      опций из стенда со всеми атрибутами (<code>using System.ComponentModel.DataAnnotations;</code>):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class ShopOptions                            // класс опций: сюда привязывается секция Shop
+{
+    [Range(1, 60)]                                        // таймаут от 1 до 60 секунд
+    public int TimeoutSeconds { get; set; }               // сколько ждём внешний вызов
+
+    [Range(0, 10)]                                        // повторов не больше десяти
+    public int RetryCount { get; set; }                   // сколько раз повторяем запрос
+
+    [Required]                                            // адрес обязателен
+    [Url]                                                 // и должен быть похож на URL
+    public string Endpoint { get; set; } = "";            // адрес внешнего сервиса
+}</code></pre>
+    </div>
+    <p>Дальше — <code>.ValidateDataAnnotations()</code> включает проверку атрибутов, а
+      <code>.ValidateOnStart()</code> переносит её на старт: проверку делает <code>IStartupValidator</code>,
+      которого хост вызывает при запуске (в стенде вызываем его руками — это то же самое действие):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using var provider = services.AddOptions&lt;ShopOptions&gt;() // контейнер с опциями
+    .Bind(config.GetSection("Shop"))                   // привязка секции
+    .ValidateDataAnnotations()                         // проверять атрибуты [Range], [Required], [Url]
+    .ValidateOnStart()                                 // проверять при старте, а не при первом запросе
+    .Services                                          // возвращаемся к IServiceCollection
+    .BuildServiceProvider();                           // собираем провайдер
+var validator = provider.GetRequiredService&lt;IStartupValidator&gt;(); // тот самый стартовый валидатор
+try
+{
+    validator.Validate();                              // хост делает это при запуске приложения
+    Console.WriteLine("прошло");                       // валидные значения — исключения нет
+}
+catch (OptionsValidationException ex)                  // ошибки собраны в одно исключение
+{
+    Console.WriteLine(ex.Message);                     // что именно не так в конфигурации
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: валидное — проходит, невалидное — валит старт</span>
+      <ul>
+        <li><strong>Валидная конфигурация:</strong> <code>прошло</code>.</li>
+        <li><strong>Невалидная (<code>TimeoutSeconds=0</code>, <code>Endpoint=not-a-url</code>) — оба поля
+          в одном исключении:</strong> <code>DataAnnotation validation failed for 'ShopOptions' members:
+          'TimeoutSeconds' with the error: 'The field TimeoutSeconds must be between 1 and 60.'.;
+          DataAnnotation validation failed for 'ShopOptions' members: 'Endpoint' with the error: 'The Endpoint
+          field is not a valid fully-qualified http, https, or ftp URL.'.</code></li>
+        <li><strong>Смысл <code>ValidateOnStart</code>:</strong> без него приложение поднимается с плохой
+          конфигурацией и падает при первом обращении к <code>Value</code>, то есть внутри запроса (глава
+          18 основной части). Ошибка конфигурации должна валить старт и деплой, а не первый заказ.</li>
+      </ul>
+    </div>
+    <h3>FluentValidation: правила в коде, включая кросс-полевые</h3>
+    <p>Атрибуты хороши для проверки одного свойства. Когда правило связывает два поля («повторов не больше,
+      чем позволяет таймаут»), его пишут классом-валидатором:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">sealed class ShopOptionsValidator : AbstractValidator&lt;ShopOptions&gt; // правила в коде, включая кросс-полевые
+{
+    public ShopOptionsValidator()                       // конструктор задаёт правила
+    {
+        RuleFor(o =&gt; o.Endpoint)                          // правило для адреса
+            .NotEmpty()                                   // адрес обязателен
+            .Must(e =&gt; e.StartsWith("https://", StringComparison.Ordinal)) // только https
+            .WithMessage("Endpoint должен начинаться с https://"); // текст для разработчика
+        RuleFor(o =&gt; o.RetryCount)                        // правило для повторов
+            .Must((o, retry) =&gt; retry &lt;= o.TimeoutSeconds / 5) // кросс-полевая проверка
+            .WithMessage("RetryCount больше, чем позволяет TimeoutSeconds"); // текст ошибки
+    }
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var validator = new ShopOptionsValidator();            // валидатор FluentValidation как отдельный класс
+using var provider = services.AddOptions&lt;ShopOptions&gt;() // контейнер с опциями
+    .Bind(config.GetSection("Shop"))                   // привязка секции
+    .Validate(options =&gt; validator.Validate(options).IsValid, // делегат вызывает FluentValidation
+        "ShopOptions не прошёл правила FluentValidation")     // текст ошибки в исключении
+    .ValidateOnStart()                                 // проверка на старте
+    .Services                                          // возвращаемся к IServiceCollection
+    .BuildServiceProvider();                           // провайдер
+_ = provider.GetRequiredService&lt;IOptions&lt;ShopOptions&gt;&gt;().Value; // первое обращение к Value запускает проверку</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: кросс-полевое правило поймало конфигурацию</span>
+      <ul>
+        <li><strong>Вход:</strong> <code>TimeoutSeconds=10</code>, <code>RetryCount=5</code> — правило
+          <code>retry &lt;= o.TimeoutSeconds / 5</code> не выполнено (<code>5 &gt; 2</code>).</li>
+        <li><strong>Исключение:</strong> <code>ShopOptions не прошёл правила FluentValidation</code> —
+          именно тот текст, что передан в <code>.Validate(predicate, message)</code>; сообщение самого
+          правила FluentValidation в <code>OptionsValidationException</code> не попадает.</li>
+        <li><strong>Когда сработало:</strong> в первом обращении к <code>Value</code> — валидаторы
+          выполняются при сборке объекта опций; с <code>ValidateOnStart()</code> то же самое происходит на
+          старте через <code>IStartupValidator</code>.</li>
+      </ul>
+    </div>
+
+    <h3>Свой <code>IValidateOptions&lt;T&gt;</code>: валидатор как сервис в DI</h3>
+    <p>Третий способ — класс, который реализует <code>IValidateOptions&lt;ShopOptions&gt;</code>. Он живёт в
+      контейнере, поэтому может брать другие зависимости, и участвует в тех же проверках, что и остальные:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">sealed class EndpointSchemeValidator : IValidateOptions&lt;ShopOptions&gt; // свой валидатор: обычный класс в DI
+{
+    public ValidateOptionsResult Validate(string? name, ShopOptions options) // вызывается при создании опций
+    {
+        var ok = options.Endpoint.StartsWith("https://", StringComparison.Ordinal); // нужен https
+        return ok                                          // всё хорошо?
+            ? ValidateOptionsResult.Success                 // успех
+            : ValidateOptionsResult.Fail($"Endpoint '{options.Endpoint}' должен начинаться с https://"); // ошибка с текстом
+    }
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var services = new ServiceCollection();                // контейнер
+services.AddOptions&lt;ShopOptions&gt;()                    // те же опции
+    .Bind(config.GetSection("Shop"))                   // привязка секции
+    .ValidateOnStart();                                // проверка на старте
+services.AddSingleton&lt;IValidateOptions&lt;ShopOptions&gt;, EndpointSchemeValidator&gt;(); // свой валидатор в DI
+using var provider = services.BuildServiceProvider();  // собираем провайдер
+var validator = provider.GetRequiredService&lt;IStartupValidator&gt;(); // стартовый валидатор
+validator.Validate();                                  // запускает проверку всех IValidateOptions</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: свой валидатор участвует в <code>ValidateOnStart</code></span>
+      <ul>
+        <li><strong>Регистрации <code>AddSingleton&lt;IValidateOptions&lt;ShopOptions&gt;, …&gt;()</code>
+          достаточно:</strong> стартовый валидатор видит его без дополнительных настроек.</li>
+        <li><strong>Сообщение — своё:</strong> <code>Endpoint 'http://api.example' должен начинаться с
+          https://</code>.</li>
+      </ul>
+    </div>
+    <p>Три способа не заменяют, а дополняют друг друга: <strong>атрибуты</strong> — простые проверки
+      одного свойства рядом с ним самим; <strong>FluentValidation</strong> — сложные и кросс-полевые
+      правила с понятными сообщениями; <strong>IValidateOptions</strong> — когда валидаторы живут в DI и
+      им нужны зависимости. Главное — не завести три копии одного правила.</p>
+    <h2>Как это выглядит в реальном проде</h2>
+
+    <h3>Уровень 1: платформа — цепочка <code>AddOptions</code> в <code>Program.cs</code></h3>
+    <p>Ручной код из разминки в приложении не пишут: опции объявляют в одном месте при старте — и там же
+      привязка, валидация и проверка на старте. Цепочка и порядок шагов разобраны в главе 18 основной
+      части («Конфигурация и опции»):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services                                       // тот же контейнер, что у приложения
+    .AddOptions&lt;ShopOptions&gt;()                        // 1) объявить опции класса
+    .Bind(builder.Configuration.GetSection("Shop"))   // 2) секция → свойства
+    .ValidateDataAnnotations()                         // 3) проверять атрибуты
+    .ValidateOnStart();                                // 4) проверять на старте</code></pre>
+    </div>
+    <p>Строка с именем секции <code>Shop</code> встречается здесь и больше нигде: сервисы получают
+      <code>IOptions&lt;ShopOptions&gt;</code> и не знают ни про файл, ни про ключи. Это и есть паттерн
+      Options в том виде, в каком он живёт в .NET: <strong>настройки — зависимость</strong>, которую
+      объявляют и проверяют в одном месте.</p>
+
+    <h3>Уровень 2: FluentValidation — правила отдельно от класса опций</h3>
+    <p>Когда проверок много и они сложнее одного свойства, правила уносят в валидатор FluentValidation
+      (пакет 12.2.0 в стенде) и подключают его делегатом <code>.Validate(...)</code>. Ценность двойная:
+      класс настроек остаётся описанием данных, а правила — отдельным классом, который можно тестировать
+      без контейнера и без файлов. Что при этом попадает в исключение, важно знать заранее: в
+      <code>OptionsValidationException</code> окажется текст, переданный в
+      <code>.Validate(predicate, message)</code>, а не сообщение из <code>WithMessage</code> (прогон:
+      <code>ShopOptions не прошёл правила FluentValidation</code>).</p>
+
+    <h3>Уровень 3: <code>IOptionsMonitor</code> в синглтоне — и денежки в байтах</h3>
+    <p>Фоновая служба, обработчик или кэш — синглтоны, и снимок <code>IOptionsSnapshot</code> им не
+      отдадут. Живые настройки в такой объект попадают через <code>IOptionsMonitor</code>: значение читается
+      из <code>CurrentValue</code> в момент использования, а <code>OnChange</code> сообщает, что что-то
+      изменилось. Второй образец — <code>IOptionsMonitor</code> в сервисе, который пересобирает что-то
+      тяжёлое (клиент, пул) по изменению настройки.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class PriceFeed(IOptionsMonitor&lt;ShopOptions&gt; options) // синглтон: снимок ему не отдадут
+{
+    public string Endpoint =&gt; options.CurrentValue.Endpoint; // читаем в момент обращения — значение живое
+}
+
+var services = new ServiceCollection();                // контейнер
+services.AddOptions&lt;ShopOptions&gt;()                    // те же опции
+    .Bind(config.GetSection("Shop"));                  // привязка секции
+services.AddSingleton&lt;PriceFeed&gt;();                    // синглтон с монитором — законно
+using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true }); // проверки scope включены
+var feed = provider.GetRequiredService&lt;PriceFeed&gt;();   // синглтон создаётся без отказа
+Console.WriteLine(feed.Endpoint);                      // значение живёт: монитор не держит снимок</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: синглтон с монитором создаётся</span>
+      <p><code>AddSingleton&lt;PriceFeed&gt;()</code> при <code>ValidateScopes = true</code> резолвится без
+        отказа — <code>Endpoint=https://api.example</code>. Сравните с
+        <code>SnapshotConsumer</code> из того же прогона: снимок в синглтоне даёт
+        <code>Cannot consume scoped service</code>, монитор — нет.</p>
+    </div>
+
+    <h3>Чем за это платишь</h3>
+    <p>Стенд мерит одно и то же действие — чтение <code>int</code>-свойства 200 000 раз подряд
+      (<code>GC.GetAllocatedBytesForCurrentThread</code> до и после чтений):</p>
+    <table>
+      <thead><tr><th>Чтение значения, 200 000 раз</th><th>Время</th><th>Аллокации</th></tr></thead>
+      <tbody>
+        <tr><td>Обычное свойство объекта</td><td>≈1 мс</td><td>0 Б</td></tr>
+        <tr><td><code>IOptions&lt;ShopOptions&gt;.Value</code></td><td>≈2–4 мс</td><td>0 Б</td></tr>
+        <tr><td><code>IOptionsMonitor&lt;ShopOptions&gt;.CurrentValue</code></td><td>≈13 мс</td><td>0 Б</td></tr>
+      </tbody>
+    </table>
+    <ul>
+      <li><strong>Аллокаций нет ни у одной обёртки:</strong> <code>Value</code> и <code>CurrentValue</code>
+        отдают один и тот же экземпляр (<code>ShopOptions / ShopOptions</code>, проверка ссылок), а не
+        копию на каждое чтение.</li>
+      <li><strong>Миллисекунды плавают от запуска к запуску</strong> (в другом прогоне — 1.6 / 13.1 /
+        1.0 мс): важны порядок величин и байты.</li>
+      <li><strong><code>IOptions</code> дешевле монитора</strong> — это просто чтение поля с кэшем; у
+        <code>IOptionsMonitor</code> <code>CurrentValue</code> идёт через кэш и подписки, отсюда ≈13 мс
+        против ≈2–4 мс на 200 000 чтений.</li>
+      <li><strong>Настоящая плата не в наносекундах:</strong> <code>IOptions</code> навсегда фиксирует
+        значение (<code>было 3, стало 3</code>), <code>IOptionsSnapshot</code> привязан к scope и в
+        синглтон не внедряется, а для <code>IOptionsMonitor</code> значение надо читать в момент
+        использования, а не перекладывать в поле конструктора.</li>
+    </ul>
+    <h2>Как не путать: Options и другие способы отдать настройки</h2>
+    <table>
+      <thead><tr><th>Способ</th><th>Что снаружи</th><th>Чем отличается от Options</th></tr></thead>
+      <tbody>
+        <tr><td><code>IConfiguration</code> по ключам</td><td>строка</td>
+          <td>значение — всегда строка, ключи и разбор размазаны по коду, опечатка видна только в рантайме
+          (глава 18 основной части); <code>Reload</code> виден сразу, но ни типов, ни валидации нет</td></tr>
+        <tr><td><code>new ShopOptions { … }</code></td><td>обычный объект</td>
+          <td>значения не из конфигурации и не перечитываются: в замере стенда
+          <code>new ShopOptions { TimeoutSeconds = 30 }</code> — просто объект для сравнения</td></tr>
+        <tr><td>Своя обёртка над <code>IConfiguration</code></td><td>свой класс</td>
+          <td>читала бы ключи и разбирала типы при каждом обращении; три платформенные обёртки делают то
+          же с кэшем, scope и <code>OnChange</code></td></tr>
+        <tr><td><code>IOptions</code> / <code>IOptionsSnapshot</code> / <code>IOptionsMonitor</code></td>
+          <td>интерфейс с <code>Value</code> / <code>CurrentValue</code></td>
+          <td>одна и та же привязка, разное время жизни и момент чтения — главная таблица выбора выше</td></tr>
+        <tr><td>Валидаторы (<code>[Range]</code>, FluentValidation, <code>IValidateOptions</code>)</td>
+          <td>не способ читать</td>
+          <td>часть Options: проверяют значение при сборке и на старте с <code>ValidateOnStart</code></td></tr>
+      </tbody>
+    </table>
+    <p>Практический тест: <strong>что происходит со значением после старта?</strong> Если оно не меняется —
+      обычного класса хватило бы, но <code>IOptions</code> даёт привязку и валидацию. Если меняется —
+      смотреть на scope потребителя: scoped умеет <code>IOptionsSnapshot</code>, синглтон — только
+      <code>IOptionsMonitor</code>.</p>
+    <h2>Ловушки</h2>
+    <ul>
+      <li><strong><code>IOptions</code> там, где ждут перезагрузку.</strong> В прогоне после
+        <code>config.Reload()</code> — <code>было 3, стало 3</code>. Значение <code>Value</code> собрано
+        один раз; если настройка обязана смениться на ходу — нужен монитор или снимок.</li>
+      <li><strong><code>IOptionsSnapshot</code> в синглтоне.</strong> Контейнер отказывает:
+        <code>Cannot consume scoped service 'Microsoft.Extensions.Options.IOptionsSnapshot`1[ShopOptions]'
+        from singleton 'SnapshotConsumer'.</code> Фоновая служба, обработчик, кэш — брать
+        <code>IOptionsMonitor</code> (в прогоне синглтон с монитором создаётся без отказа:
+        <code>Endpoint=https://api.example</code>).</li>
+      <li><strong><code>CurrentValue</code>, положенное в поле в конструкторе.</strong> Для монитора это
+        значит «получить значение один раз» — обновления мимо. Читать <code>CurrentValue</code> в момент
+        использования (<code>public string Endpoint =&gt; options.CurrentValue.Endpoint;</code>), а не в
+        конструкторе (глава 18 основной части).</li>
+      <li><strong>Валидация без <code>ValidateOnStart</code>.</strong> Плохая конфигурация проходит старт и
+        падает при первом обращении к <code>Value</code> — внутри запроса. В стенде именно так ловится
+        ошибка FluentValidation:
+        <code>provider.GetRequiredService&lt;IOptions&lt;ShopOptions&gt;&gt;().Value</code>. С
+        <code>ValidateOnStart</code> то же исключение валит старт (прогон: <code>прошло</code> против
+        <code>DataAnnotation validation failed …</code>).</li>
+      <li><strong>Ожидание текста FluentValidation в исключении.</strong> В
+        <code>OptionsValidationException</code> попадает сообщение, переданное в
+        <code>.Validate(predicate, message)</code>, — <code>ShopOptions не прошёл правила
+        FluentValidation</code>, а не текст из <code>WithMessage</code>. Нужен свой текст — его доносят
+        отдельно: у <code>IValidateOptions</code> сообщение своё (<code>Endpoint 'http://api.example'
+        должен начинаться с https://</code>).</li>
+      <li><strong>Три копии одного правила.</strong> Атрибут <code>[Url]</code> на свойстве,
+        <code>StartsWith("https://")</code> в <code>IValidateOptions</code> и <code>.Must(e =&gt;
+        e.StartsWith("https://"))</code> во FluentValidation проверяют почти одно и то же разными
+        текстами. Правило должно жить в одном месте.</li>
+      <li><strong>Одно исключение — много полей.</strong> В прогоне невалидная конфигурация дала оба
+        сообщения в одном тексте (<code>TimeoutSeconds</code> и <code>Endpoint</code>). Читать сообщение
+        целиком, а не до первой точки.</li>
+      <li><strong>Подписка <code>OnChange</code> без отписки.</strong> <code>OnChange</code> возвращает
+        <code>IDisposable</code>; синглтон, который подписался и не отписался, держит замыкание столько же,
+        сколько живёт сам, — как с любым событием (глава 8).</li>
+    </ul>
+
+    <h2>Чек-лист перед тем, как подключать Options</h2>
+    <ol>
+      <li>Настройки собраны в один класс, а имя секции упомянуто в одном месте
+        (<code>Bind(config.GetSection("…"))</code>)?</li>
+      <li>Интерфейс выбран по вопросу «меняется ли значение после старта»: не меняется —
+        <code>IOptions</code>; меняется, потребитель scoped — <code>IOptionsSnapshot</code>; меняется,
+        потребитель синглтон — <code>IOptionsMonitor</code>?</li>
+      <li>Монитор читают через <code>CurrentValue</code> в момент использования, а не в конструкторе?</li>
+      <li>Снимок не запрашивается из синглтона (контейнер с <code>ValidateScopes = true</code> это ловит)?</li>
+      <li>Правила валидации есть (атрибуты, FluentValidation или <code>IValidateOptions</code>) и они не
+        дублируют друг друга?</li>
+      <li><code>.ValidateOnStart()</code> подключён — плохая конфигурация валит старт, а не первый запрос?</li>
+      <li>Понятно, какой текст попадёт в <code>OptionsValidationException</code> при ошибке (проверено
+        прогоном)?</li>
+      <li>Подписка <code>OnChange</code> отписывается (<code>using</code> или <code>Dispose</code>)?</li>
+      <li>Сервис, которому нужны настройки, получает <code>IOptions&lt;T&gt;</code> из конструктора, а не
+        читает <code>IConfiguration</code> по ключам?</li>
+    </ol>
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем отличаются <code>IOptions</code>, <code>IOptionsSnapshot</code> и
+        <code>IOptionsMonitor</code>?»</strong> — моментом чтения и временем жизни: <code>IOptions</code> —
+        singleton, <code>Value</code> собирается один раз (<code>было 3, стало 3</code> после
+        <code>Reload</code>); <code>IOptionsSnapshot</code> — scoped, снимок на scope (внутри scope
+        <code>3 → 3</code>, новый scope <code>5</code>); <code>IOptionsMonitor</code> — singleton,
+        <code>CurrentValue</code> читается при каждом обращении (<code>7</code>) и приходит
+        <code>OnChange</code>.</li>
+      <li><strong>«Почему <code>IOptionsSnapshot</code> нельзя внедрить в синглтон?»</strong> — он
+        зарегистрирован как scoped (<code>OptionsManager`1</code>): контейнер с
+        <code>ValidateScopes = true</code> отвечает
+        <code>Cannot consume scoped service 'Microsoft.Extensions.Options.IOptionsSnapshot`1[ShopOptions]'
+        from singleton 'SnapshotConsumer'.</code> В синглтоне — только <code>IOptions</code> или
+        <code>IOptionsMonitor</code> (прогон: оба дают <code>IOptions=30, IOptionsMonitor=30</code>).</li>
+      <li><strong>«Какими способами валидируют опции и чем они отличаются?»</strong> — атрибуты
+        DataAnnotations (<code>ValidateDataAnnotations()</code>): простые проверки одного свойства;
+        FluentValidation: правила в отдельном классе, включая кросс-полевые (<code>retry &lt;=
+        TimeoutSeconds / 5</code>); <code>IValidateOptions&lt;T&gt;</code>: валидатор как сервис в DI
+        (<code>AddSingleton&lt;IValidateOptions&lt;ShopOptions&gt;, EndpointSchemeValidator&gt;()</code>).
+        Все три участвуют в одних и тех же проверках.</li>
+      <li><strong>«Зачем <code>ValidateOnStart()</code>?»</strong> — чтобы ошибка конфигурации валила старт
+        приложения, а не первый запрос: проверку выполняет <code>IStartupValidator</code>, которого хост
+        вызывает при запуске. Прогон: валидное — <code>прошло</code>, невалидное —
+        <code>DataAnnotation validation failed for 'ShopOptions' members: 'TimeoutSeconds' …</code>.</li>
+      <li><strong>«Что попадёт в <code>OptionsValidationException</code>, если правило задано
+        FluentValidation?»</strong> — текст, переданный в <code>.Validate(predicate, message)</code>:
+        <code>ShopOptions не прошёл правила FluentValidation</code>; сообщение из <code>WithMessage</code>
+        туда не попадает (прогон). Свой текст даёт <code>IValidateOptions</code>:
+        <code>Endpoint 'http://api.example' должен начинаться с https://</code>.</li>
+    </ol>
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и Senior.</p>
+    <ol>
+      <li><strong>«Сервис scoped, настройка должна меняться без перезапуска. Что поставить и как это
+        проверить?»</strong> <span class="tag lead">Middle</span> — <code>IOptionsSnapshot</code>: снимок
+        берётся на scope, внутри scope значение не меняется (<code>до Reload 3, после Reload 3</code>), а
+        следующий запрос видит новое (<code>RetryCount=5</code>). Проверка — подать конфигурацию в памяти и
+        позвать <code>config.Reload()</code>, как в стенде.
+        <br><em>Добивка:</em> «А если сервис стал фоновым, то есть синглтоном?» — снимок перестанет
+        резолвиться (<code>Cannot consume scoped service … from singleton 'SnapshotConsumer'.</code>);
+        тогда <code>IOptionsMonitor</code> и чтение <code>CurrentValue</code> в момент использования.</li>
+      <li><strong>«Приложение поднялось с <code>TimeoutSeconds=0</code> и упало на первом заказе. Почему и
+        как это исправить?»</strong> <span class="tag lead">Middle</span> — валидация без
+        <code>ValidateOnStart</code>: значение собирается при первом обращении к <code>Value</code>, уже
+        внутри запроса, отсюда <code>OptionsValidationException</code> в рантайме. Лечится цепочкой
+        <code>.ValidateDataAnnotations().ValidateOnStart()</code> — тогда <code>IStartupValidator</code>
+        валит старт (<code>прошло</code> для валидной и <code>DataAnnotation validation failed …
+        'TimeoutSeconds' …</code> для невалидной конфигурации).
+        <br><em>Добивка:</em> «А если правила сложнее <code>[Range]</code>?» — FluentValidation-класс или свой
+        <code>IValidateOptions&lt;T&gt;</code>; они участвуют в том же <code>ValidateOnStart</code>
+        (<code>Endpoint 'http://api.example' должен начинаться с https://</code>).</li>
+      <li><strong>«В логе ошибка: <code>ShopOptions не прошёл правила FluentValidation</code>. Где найти,
+        что именно не так?»</strong> <span class="tag core">Senior</span> — в
+        <code>OptionsValidationException</code> попал текст из <code>.Validate(predicate, message)</code>, а
+        не сообщения правил (<code>WithMessage</code>). Значит, текст в <code>.Validate(predicate,
+        message)</code> должен сам объяснять, что не так; а если нужен свой текст с полем и значением —
+        писать валидатор как <code>IValidateOptions</code>: в стенде он даёт читаемое
+        <code>Endpoint 'http://api.example' должен начинаться с https://</code>.
+        <br><em>Добивка:</em> «Два поля невалидны — сколько исключений будет?» — одно: в прогоне оба
+        сообщения лежат в одном <code>OptionsValidationException</code> через <code>.;</code>
+        (<code>TimeoutSeconds</code> и <code>Endpoint</code>), поэтому текст читают целиком.</li>
+      <li><strong>«Фоновая служба читает настройку 200 000 раз в цикле. Чем платим за
+        <code>IOptionsMonitor</code>?»</strong> <span class="tag core">Senior</span> — по прогону:
+        <code>CurrentValue</code> — ≈13 мс и <strong>0 Б</strong> против ≈2–4 мс у <code>IOptions.Value</code>
+        и ≈1 мс у обычного свойства; аллокаций нет ни у одной обёртки, <code>Value</code> и
+        <code>CurrentValue</code> отдают один и тот же экземпляр (<code>ShopOptions / ShopOptions</code>).
+        То есть платим не аллокациями, а семантикой: монитор дороже за счёт кэша и подписок, зато живой.
+        <br><em>Добивка:</em> «Что если положить <code>CurrentValue</code> в поле в конструкторе?» —
+        обновления перестанут доходить: поле держит старый объект. Для монитора значение читают в момент
+        использования (<code>public string Endpoint =&gt; options.CurrentValue.Endpoint;</code>), как в
+        синглтоне <code>PriceFeed</code> из прогона.</li>
+    </ol>
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>Options — это «настройки как зависимость»: класс + <code>Bind(секция)</code> +
+          <code>IOptions&lt;T&gt;</code> в конструкторе; имя секции упомянуто в одном месте.</li>
+        <li><code>IOptions&lt;T&gt;</code> — singleton, <code>Value</code> собирается один раз и не
+          перечитывается: после <code>Reload</code> <code>было 3, стало 3</code>.</li>
+        <li><code>IOptionsSnapshot&lt;T&gt;</code> — scoped: внутри scope <code>3 → 3</code>, новый scope
+          <code>5</code>, объекты разные (<code>OptionsManager`1</code>); в синглтон не внедряется —
+          <code>Cannot consume scoped service … from singleton 'SnapshotConsumer'.</code></li>
+        <li><code>IOptionsMonitor&lt;T&gt;</code> — singleton: <code>CurrentValue</code> сразу новое
+          (<code>7</code>), <code>OnChange</code> вызвался один раз; синглтон с монитором создаётся без
+          отказа (<code>Endpoint=https://api.example</code>).</li>
+        <li>Валидация: атрибуты (<code>ValidateDataAnnotations()</code>), FluentValidation (кросс-полевое
+          правило <code>retry &lt;= TimeoutSeconds / 5</code>), <code>IValidateOptions&lt;T&gt;</code>
+          как сервис в DI; все три работают с <code>ValidateOnStart</code>.</li>
+        <li><code>ValidateOnStart()</code> валит старт (<code>DataAnnotation validation failed for
+          'ShopOptions' members: 'TimeoutSeconds' …</code>), а без него ошибка выходит при первом
+          обращении к <code>Value</code>.</li>
+        <li>В <code>OptionsValidationException</code> от FluentValidation попадает текст из
+          <code>.Validate(predicate, message)</code> (<code>ShopOptions не прошёл правила
+          FluentValidation</code>), а не <code>WithMessage</code>.</li>
+        <li>Цена чтения (200 000 раз): <code>IOptions.Value</code> ≈2–4 мс, <code>CurrentValue</code>
+          ≈13 мс, обычное свойство ≈1 мс — и <strong>0 Б</strong> у всех; <code>Value</code> и
+          <code>CurrentValue</code> — один и тот же экземпляр.</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="pt12-proxy.html">← <span class="sp">Глава 12. Прокси (Заместитель): кэш, защита и ленивая загрузка за тем же интерфейсом</span></a>
+      <a href="pt15-solid.html"><span class="sp">Глава 15. SOLID: пять принципов, которые чаще нарушают, чем применяют</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
