@@ -821,6 +821,40 @@ Microsoft.Extensions.DependencyInjection 8.0.1, Castle.Core 5.1.1, Microsoft.Ent
 9. **Цена перехвата** (200 000 вызовов) — прямой вызов `≈4.3 мс, 0 Б`; свой кэш-прокси `≈20.4 мс, 0 Б`;
    `DispatchProxy` `≈58.5 мс, 12 800 000 Б` (64 Б/вызов); Castle `≈47.5 мс, 28 800 000 Б` (144 Б/вызов).
 
+## Result: ошибки как данные — ResultProbe
+
+```bash
+bash scripts/probe/ResultProbe/run.sh
+NUGET_OFFLINE_FEED=/tmp/feed bash scripts/probe/ResultProbe/run.sh   # офлайн: restore из локального каталога
+```
+
+Двадцать две проверки, глава 14 раздела «Паттерны» («Result: ошибка как данные»), .NET 8,
+`FrameworkReference Microsoft.AspNetCore.App`, FluentResults 3.15.2 и явная ссылка на
+Microsoft.Extensions.Logging.Abstractions 8.0.0. Свой тип ошибки называется `ResultError`, чтобы не
+путаться с `FluentResults.Error`.
+
+1. **Цена исключения** (200 000 невалидных разборов): `int.Parse` + `catch` — `2082–2458 мс` и
+   `135937 КБ` (`≈696 Б` на исключение), `int.TryParse` — `2.7 мс` и `0 Б`. Время плавает от запуска к
+   запуску, аллокации повторяются. Замер без `Stopwatch.StartNew()`: сам объект давал лишние `40 Б`,
+   поэтому метки — `Stopwatch.GetTimestamp()` / `GetElapsedTime()`.
+2. **Свой `Result<T>`** (`readonly struct`): `Ok`, `Fail(готовая ошибка)` и цепочка `Map` + `Bind` со
+   `static`-лямбдами — `0 Б`; новая `ResultError` — `≈32 Б`; `Value` у провала бросает
+   `InvalidOperationException` (`Result — провал, значения нет`). Два шага с не-`static` лямбдами давали
+   `128 Б` на цепочку.
+3. **Стек при перевыбросе** (методы с `NoInlining`): `throw ex;` — первый кадр
+   `at StackProbe.RethrowBad() … line 235`; `throw;` и `ExceptionDispatchInfo.Capture(ex).Throw()` —
+   `at StackProbe.Thrower() … line 229`.
+4. **FluentResults 3.15.2**: `Ok(42)`, `Fail<int>("товар не найден")`, несколько ошибок (`ошибок: 2`),
+   `WithMetadata("code", "stock_down")`, `Map` + `Bind` (`21 → 43`), `Result.Try` (`не число: The input
+   string 'abc' was not in a correct format.`), `Result.Merge` (`IsFailed=True, ошибок=1`); каждый `Ok` —
+   аллокация: `≈120 Б`, `≈42–44 мс` на 200 000.
+5. **ProblemDetails**: `Results.Problem(statusCode: 400, title: "Товар не найден")` → `400` и
+   `problem+json` (`{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"Товар не
+   найден","status":400}`); `TypedResults.ValidationProblem` → `400` и
+   `"errors":{"quantity":["Должно быть больше 0"]}`; `ToHttp(Result<int>.Fail(...))` → `400` с текстом
+   ошибки в `title`. Сервер не поднимается: `DefaultHttpContext` с `AddLogging()` и
+   `AddProblemDetails()` в `RequestServices`, тело читается из `Response.Body`.
+
 ## Подсветка C#-блоков
 
 ```bash

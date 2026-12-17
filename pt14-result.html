@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 14 · Result: ошибка как данные — когда исключениям не место</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="pt13-options.html">← Options</a>
+  <span class="booktitle">Паттерны в .NET</span>
+  <a href="pt15-solid.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Паттерны · Часть III. Структурные и порождающие паттерны</div>
+    <h1>Глава 14. Result: ошибка как данные — когда исключениям не место</h1>
+    <div class="box gold">
+      <span class="t">Как это спросят на интервью</span>
+      <p><strong>Вопрос:</strong> «Метод разбирает номер заказа из строки. В замере 200 000 разборов
+        невалидной строки через <code>int.Parse</code> с <code>catch</code> заняли 2082 мс и 135937 КБ,
+        а <code>int.TryParse</code> — 2.7 мс и 0 Б. Почему такая разница и как в вашем коде отличить
+        ошибку, которую ждут, от той, из-за которой падают?»</p>
+      <p><strong>Фокус ответа:</strong> исключение — это объект и раскрутка стека на каждое срабатывание
+        (в стенде ≈696 Б на одно), поэтому «не распарсилось» — ожидаемый исход, а не авария: его отдают
+        значением (<code>TryParse</code>, свой <code>Result&lt;T&gt;</code> — структура, <code>0 Б</code>
+        на успех и провал с готовой ошибкой). Исключение оставляют для того, что вызывающий не
+        предусмотрел. <em>(Антипаттерн, на котором сыплются: «исключение — это тоже ошибка, пусть
+        <code>try/catch</code> стоит в каждом вызове — он же бесплатный»)</em></p>
+    </div>
+    <p class="sublead">Result — это паттерн «ошибка как данные»: метод возвращает не только значение, но
+      и объект-ошибку, а вызывающий обязан с ней что-то сделать. Исключение — тот же отказ, но управление
+      прыгает в <code>catch</code>, а платится за это объектом, раскруткой стека и невидимым для
+      сигнатуры контрактом. Разберём, сколько стоит один <code>throw</code> и как его заменить
+      структурой, что даёт библиотека FluentResults и как ошибка доезжает до HTTP в виде
+      ProblemDetails.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Разминка: ошибка, которую возвращают, а не бросают</h2>
+    <p>Возьмём разбор строки. «Не число» — ожидаемый исход: это данные от пользователя, а не сбой
+      программы. Платформа уже даёт такую форму — <code>int.TryParse</code> возвращает <code>bool</code>,
+      а значение отдаёт через <code>out</code>. Паттерн Result делает то же самое, но кладёт значение и
+      ошибку в один объект и умеет передавать их дальше по цепочке:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">readonly struct Result&lt;T&gt;                               // readonly struct: живёт на стеке, аллокаций нет
+{
+    readonly T _value;                                  // значение при успехе
+    readonly ResultError? _error;                       // ошибка при провале
+
+    Result(T value, ResultError? error)                 // общий конструктор для Ok и Fail
+    {
+        _value = value;                                 // запоминаем значение
+        _error = error;                                 // запоминаем ошибку
+    }
+
+    public static Result&lt;T&gt; Ok(T value) =&gt; new(value, null); // успех: значение есть, ошибки нет
+    public static Result&lt;T&gt; Fail(ResultError error) =&gt; new(default!, error); // провал: ошибка есть
+    public bool IsSuccess =&gt; _error is null;            // успех — это отсутствие ошибки
+    public ResultError Error =&gt; _error!;                // ошибку читают только у провала
+}
+
+sealed record ResultError(string Code, string Message); // ошибка — обычный объект: код для машины, текст для человека
+
+static Result&lt;int&gt; Parse(string text) =&gt; int.TryParse(text, out var value) // разбор без исключения
+    ? Result&lt;int&gt;.Ok(value)                             // получилось — значение в результат
+    : Result&lt;int&gt;.Fail(new ResultError("E_FORMAT", $"не число: {text}")); // не получилось — ошибка в результат
+
+var parsed = Parse("abc");                             // разбор невалидной строки — без throw
+Console.WriteLine(parsed.IsSuccess);                   // False — исход-ошибка как обычное значение
+Console.WriteLine(parsed.Error.Message);               // не число: abc — текст рядом, его не надо ловить</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Что здесь главное</span>
+      <ul>
+        <li><strong>Ошибка — это значение, а не событие.</strong> Вызывающий получает её в том же
+          месте, где получил бы значение: <code>Result&lt;int&gt;</code> и успех, и провал — один тип,
+          поэтому <code>try/catch</code> вокруг вызова не нужен.</li>
+        <li><strong><code>readonly struct</code>, а не класс.</strong> Результат не выделяется в куче
+          (прогон ниже: <code>0 Б</code> на 200 000 успехов) — в отличие от библиотечных
+          Result-классов (<code>≈120 Б</code> на каждый <code>Ok</code>).</li>
+        <li><strong>Ошибка — тоже объект.</strong> Готовая ошибка, переданная в <code>Fail</code>, не
+          аллоцирует ничего (<code>0 Б</code>), а новая стоит <code>≈32 Б</code> — ровно столько, сколько
+          занимает запись с двумя ссылками.</li>
+        <li><strong>Форма та же, что у платформы.</strong> <code>int.TryParse</code> — это Result,
+          только без объекта: значение в <code>out</code>, исход в <code>bool</code>. Дальше смотрим,
+          во что это превращается, когда вариантов ошибки больше одного.</li>
+      </ul>
+    </div>
+
+    <h2>Запускаем: сколько стоит исключение и что стоит на его месте</h2>
+    <p>Стенд — консольная программа .NET 8 (<code>bash scripts/probe/ResultProbe/run.sh</code>, 22 проверки,
+      расхождений нет). Один и тот же «не число» обрабатывается двумя способами по 200 000 раз. Замер —
+      функция <code>Measure(Action, N)</code>: сто прогревочных вызовов, затем
+      <code>GC.GetAllocatedBytesForCurrentThread()</code> до и после цикла, а время — по меткам
+      <code>Stopwatch.GetTimestamp()</code>. Метки, а не объект <code>Stopwatch</code>: он сам класс и
+      добавил бы к каждому замеру <code>40 Б</code> — ровно это и показал первый прогон стенда, пока
+      время брали через <code>Stopwatch.StartNew()</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">static bool ParseWithThrow(string text)                 // вернёт true, если разбор удался
+{
+    try { return int.Parse(text) &gt;= 0; } catch (FormatException) { return false; } // FormatException и есть ветка «не число»
+}
+
+static bool ParseWithTry(string text) =&gt; int.TryParse(text, out var value) &amp;&amp; value &gt;= 0; // «не число» — просто false
+
+var (msThrow, bytesThrow) = Measure(() =&gt; ParseWithThrow("abc"), N); // разбор через int.Parse и catch
+var (msTry, bytesTry) = Measure(() =&gt; ParseWithTry("abc"), N);      // разбор через int.TryParse</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: 200 000 невалидных разборов</span>
+      <ul>
+        <li><strong>Исключение вместо ветки:</strong> <code>2082 мс, 135937 КБ</code> против
+          <code>2.7 мс, 0 Б</code> у <code>TryParse</code>. Двести тысяч <code>throw</code> — это
+          <code>135937 КБ</code> (≈133 МБ) мусора и две секунды против трёх миллисекунд.</li>
+        <li><strong>Одно исключение — ≈696 Б:</strong> объект исключения вместе со стек-трейсом.
+          <code>TryParse</code> не выделяет памяти вовсе (<code>0 Б</code>).</li>
+        <li><strong>Время плавает от запуска к запуску</strong> (в другом прогоне — <code>2458 мс</code>
+          против <code>2.7 мс</code>), а аллокации — нет: <code>135937 КБ</code> и <code>0 Б</code>
+          повторяются. Порядок величин важнее третьей цифры.</li>
+      </ul>
+    </div>
+    <p>Исключение — не «медленный <code>return</code>», а другая операция: создать объект, снять
+      стек-трейс, раскрутить стек до <code>catch</code>. Поэтому его ставят там, где срабатывание —
+      редкость, а не на каждый невалидный ввод.</p>
+
+    <h3>Свой <code>Result&lt;T&gt;</code>: успех и провал за <code>0 Б</code></h3>
+    <p>Цепочка шагов — то, чем Result отличается от <code>bool</code> с <code>out</code>: ошибка едет
+      вместе со значением, и ни один шаг не бросает. <code>Map</code> преобразует значение, <code>Bind</code>
+      — следующий шаг, который сам может вернуть провал; провал передаётся дальше без изменений:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public Result&lt;TOut&gt; Map&lt;TOut&gt;(Func&lt;T, TOut&gt; map) =&gt; // преобразование значения
+    IsSuccess ? Result&lt;TOut&gt;.Ok(map(_value)) : Result&lt;TOut&gt;.Fail(Error); // успех преобразуем, провал передаём дальше
+
+public Result&lt;TOut&gt; Bind&lt;TOut&gt;(Func&lt;T, Result&lt;TOut&gt;&gt; bind) =&gt; // следующий шаг, который сам может упасть
+    IsSuccess ? bind(_value) : Result&lt;TOut&gt;.Fail(Error); // успех идёт в шаг, провал передаётся дальше
+
+public T Value =&gt; _error is null                    // значение читают только у успеха
+    ? _value                                        // у успеха — то, что передали
+    : throw new InvalidOperationException("Result — провал, значения нет"); // у провала — исключение; это уже нарушение контракта
+
+var readyError = new ResultError("E_STOCK", "товар кончился"); // ошибка, созданная один раз
+var ok = Measure(() =&gt; Result&lt;int&gt;.Ok(42), N);              // успех — структура, 200 000 раз
+var failed = Measure(() =&gt; Result&lt;int&gt;.Fail(readyError), N); // провал с готовой ошибкой, 200 000 раз
+var chain = Measure(() =&gt; Result&lt;int&gt;.Ok(21).Map(static x =&gt; x * 2).Bind(static x =&gt; Result&lt;int&gt;.Ok(x + 1)), N); // два шага цепочки
+var fresh = Measure(() =&gt; Result&lt;int&gt;.Fail(new ResultError("E_STOCK", "товар кончился")), N); // новая ошибка каждый раз</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: где Result аллоцирует, а где нет</span>
+      <ul>
+        <li><strong>Успех:</strong> <code>0 Б</code> на 200 000 результатов (<code>readonly struct</code>
+          живёт на стеке).</li>
+        <li><strong>Провал с готовой ошибкой:</strong> <code>0 Б</code> — структура хранит ссылку, новых
+          объектов нет.</li>
+        <li><strong>Цепочка <code>Map</code> + <code>Bind</code>:</strong> <code>0 Б</code> — лямбды
+          объявлены <code>static</code> и не захватывают переменных, поэтому компилятор кэширует делегаты.
+          Без <code>static</code> два шага давали <code>128 Б</code> на цепочку — по делегату на
+          вызов.</li>
+        <li><strong>Новая ошибка:</strong> <code>≈32 Б</code> на провал — <code>ResultError</code> это
+          запись-класс с двумя ссылками; строки в ней — литералы и не аллоцируются.</li>
+        <li><strong>Неосторожное чтение:</strong> <code>failed.Value</code> у провала бросает
+          <code>InvalidOperationException</code> с текстом
+          <code>Result — провал, значения нет</code>. Result не запрещает бросать — он заставляет
+          проверять исход до чтения значения.</li>
+      </ul>
+    </div>
+
+    <h3>Там, где исключение всё-таки летит: перевыброс без потери стека</h3>
+    <p>Result убирает исключения из ожидаемых исходов, но не из языка: контракт всё ещё можно нарушить
+      (<code>failed.Value</code>), и такие ошибки летят в <code>catch</code>. В этот момент важно не
+      потерять место, где ошибка родилась, — иначе разбор инцидента начинается с неверного кадра.
+      Стенд проверяет три привычных способа перевыбросить одно и то же исключение:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">static class StackProbe                                  // методы с NoInlining: кадры не склеиваются
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]          // запрет на встраивание: кадр должен остаться в стеке
+    public static void Thrower() =&gt; throw new InvalidOperationException("boom"); // место рождения исключения
+
+    [MethodImpl(MethodImplOptions.NoInlining)]          // отдельный кадр для перевыброса
+    public static void RethrowBad()                     // перевыброс через throw ex
+    {
+        try { Thrower(); } catch (Exception ex) { throw ex; } // throw ex обнуляет стек
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]          // отдельный кадр для перевыброса
+    public static void RethrowGood()                    // перевыброс через throw;
+    {
+        try { Thrower(); } catch (Exception) { throw; } // throw; сохраняет стек
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]          // отдельный кадр для перевыброса
+    public static void RethrowEdi()                     // перевыброс через ExceptionDispatchInfo
+    {
+        try { Thrower(); } catch (Exception ex) { ExceptionDispatchInfo.Capture(ex).Throw(); } // библиотечный перевыброс
+    }
+}
+
+var bad = FirstFrame(StackTraceOf(() =&gt; StackProbe.RethrowBad()));   // перевыброс через throw ex
+var good = FirstFrame(StackTraceOf(() =&gt; StackProbe.RethrowGood())); // перевыброс через throw;
+var edi = FirstFrame(StackTraceOf(() =&gt; StackProbe.RethrowEdi()));   // перевыброс через ExceptionDispatchInfo</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: первый кадр стек-трейса</span>
+      <ul>
+        <li><strong><code>throw ex</code>:</strong> <code>at StackProbe.RethrowBad() … line 235</code> —
+          стек начинается с места перевыброса, кадра <code>Thrower</code> в нём уже нет.</li>
+        <li><strong><code>throw;</code>:</strong> <code>at StackProbe.Thrower() … line 229</code> — стек
+          сохранён, первый кадр тот, где исключение родилось.</li>
+        <li><strong><code>ExceptionDispatchInfo.Capture(ex).Throw()</code>:</strong> тот же первый кадр
+          <code>at StackProbe.Thrower() … line 229</code>; способ нужен, когда бросить надо не изнутри
+          <code>catch</code> (например, положить исключение в поле и перевыбросить позже).</li>
+      </ul>
+    </div>
+
+    <h2>FluentResults: то же самое, но с метаданными и склейкой</h2>
+    <p>Свой <code>Result&lt;T&gt;</code> — минимальная форма: код ошибки и текст. Библиотека
+      FluentResults (в стенде — 3.15.2) добавляет то, что в проектах приходится писать заново: список
+      ошибок на один результат, метаданные ошибки, <code>Try</code> (исключение → ошибка),
+      <code>Merge</code> (склеить результаты нескольких операций) и цепочки <code>Map</code> /
+      <code>Bind</code> поверх классов <code>Result</code> и <code>Error</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var ok = Result.Ok(42);                             // успешный результат со значением
+var failed = Result.Fail&lt;int&gt;("товар не найден");   // провал с одной ошибкой-строкой
+var many = Result.Fail&lt;int&gt;(new[] { "нет на складе", "цена не задана" }); // несколько ошибок сразу
+var coded = Result.Fail&lt;int&gt;(new FluentResults.Error("склад недоступен").WithMetadata("code", "stock_down")); // код ошибки — в метаданных
+var chain = Result.Ok(21).Map(x =&gt; x * 2).Bind(x =&gt; x &gt; 0 ? Result.Ok(x + 1) : Result.Fail&lt;int&gt;("ноль")); // цепочка шагов
+var tried = Result.Try(() =&gt; int.Parse("abc"), ex =&gt; new FluentResults.Error($"не число: {ex.Message}")); // исключение → ошибка
+var merged = Result.Merge(Result.Ok(), Result.Fail("вторая часть упала")); // склейка двух результатов
+
+Console.WriteLine(ok.Value);                        // 42 — значение успеха
+Console.WriteLine(failed.Errors[0].Message);        // товар не найден — текст первой ошибки
+Console.WriteLine(coded.Errors[0].Metadata["code"]);// stock_down — код из метаданных
+Console.WriteLine(merged.IsFailed);                 // True — упавшая часть делает провалом весь результат</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: FluentResults 3.15.2</span>
+      <ul>
+        <li><strong>Успех и провал:</strong> <code>Result.Ok(42)</code> — <code>IsSuccess=True,
+          Value=42</code>; <code>Result.Fail&lt;int&gt;("товар не найден")</code> — одна ошибка с тем же
+          текстом.</li>
+        <li><strong>Несколько ошибок:</strong> <code>Result.Fail&lt;int&gt;(new[] { … })</code> —
+          <code>ошибок: 2</code>, обе лежат в <code>Errors</code>.</li>
+        <li><strong>Код ошибки:</strong> <code>new Error("склад недоступен").WithMetadata("code",
+          "stock_down")</code> → <code>code=stock_down</code>.</li>
+        <li><strong>Цепочка:</strong> <code>21 → 42 → 43</code> (<code>Value=43</code>).</li>
+        <li><strong>Try:</strong> <code>int.Parse("abc")</code> внутри превращается в ошибку
+          <code>не число: The input string 'abc' was not in a correct format.</code> — текст исключения
+          сохранён, но наружу оно не летит.</li>
+        <li><strong>Merge:</strong> <code>Result.Ok()</code> + <code>Result.Fail("вторая часть
+          упала")</code> → <code>IsFailed=True, ошибок=1</code>.</li>
+      </ul>
+    </div>
+    <p>Цена — в том, что <code>Result</code> и <code>Error</code> у FluentResults классы: каждый результат
+      это объект в куче. Тот же замер, что и для структуры:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var (msFr, bytesFr) = Measure(() =&gt; Result.Ok(42), N); // FluentResults — классы, каждый Result — объект
+Check("FluentResults: каждый Ok — аллокация",           // за структуру платят временем и памятью
+    bytesFr / N &gt;= 24,                                  // минимум заголовок объекта
+    $"≈{bytesFr / N} Б на результат, {msFr:F1} мс на {N}"); // среднее и общее время</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: <code>Result.Ok(42)</code> 200 000 раз</span>
+      <ul>
+        <li><strong><code>≈120 Б</code> на результат, <code>≈42–44 мс</code> на 200 000</strong> — против
+          <code>0 Б</code> у своего <code>readonly struct</code>. Двести тысяч успешных результатов
+          FluentResults — это ≈24 МБ мусора там, где структура не выделила ничего.</li>
+        <li><strong>Что из этого следует:</strong> FluentResults — для слоя, где ошибок мало и важны
+          метаданные и склейка (приложение, обработчики команд), а не для цикла по миллиону элементов.
+          Это не «плохо» — это осознанный обмен: возможности библиотеки стоят аллокации.</li>
+      </ul>
+    </div>
+
+    <h2>Ошибка доезжает до HTTP: ProblemDetails</h2>
+    <p>Result — внутренняя форма. Наружу, в HTTP-ответ, ошибка уходит не текстом исключения, а по
+      стандарту RFC 9457 «Problem Details for HTTP APIs» (июль 2023, заменяет RFC 7807): JSON с полями
+      <code>type</code>, <code>title</code>, <code>status</code>. ASP.NET Core умеет его сам —
+      <code>Results.Problem</code> и <code>TypedResults.ValidationProblem</code> возвращают
+      <code>IResult</code>, который можно выполнить и без сервера:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var problem = Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Товар не найден"); // готовая «проблема» HTTP
+var (status, json) = await RunHttp(problem);        // выполняем IResult в фейковом HttpContext
+Check("Results.Problem отдаёт 400 и problem+json",  // статус и тело — по RFC 9457
+    status == 400 &amp;&amp; json.Contains("\"title\":\"Товар не найден\""), // заголовок проблемы в теле
+    json);                                          // тело ответа как есть
+
+var validation = TypedResults.ValidationProblem(new Dictionary&lt;string, string[]&gt; // ошибки по полям формы
+{
+    ["quantity"] = new[] { "Должно быть больше 0" } // сообщение для поля quantity
+});
+var (vstatus, vjson) = await RunHttp(validation);   // тот же запуск без сервера
+Check("ValidationProblem кладёт ошибки в errors",   // ValidationProblemDetails: errors → поля
+    vstatus == 400 &amp;&amp; vjson.Contains("\"errors\"") &amp;&amp; vjson.Contains("quantity"), // errors и поле на месте
+    vjson);                                         // тело ответа как есть</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: что уходит в тело ответа</span>
+      <ul>
+        <li><strong><code>Results.Problem</code></strong> — статус <code>400</code>,
+          <code>application/problem+json</code>, тело:
+          <code>{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"Товар не найден","status":400}</code>.
+          В <code>type</code> — ссылка на раздел RFC 9110 про 400 Bad Request: она подставлена, потому
+          что свою не задали (по RFC 9457 при отсутствии <code>type</code> подразумевается
+          <code>about:blank</code>).</li>
+        <li><strong><code>TypedResults.ValidationProblem</code></strong> — статус <code>400</code>, тело:
+          <code>{"type":"…","title":"One or more validation errors occurred.","status":400,"errors":{"quantity":["Должно быть больше 0"]}}</code>.
+          Ошибки сгруппированы по полям — это <code>ValidationProblemDetails</code>, и клиент получает
+          не строку, а словарь «поле → сообщения».</li>
+        <li><strong>Сервер не нужен:</strong> стенд подставляет <code>DefaultHttpContext</code> с
+          <code>AddLogging()</code> и <code>AddProblemDetails()</code> в <code>RequestServices</code> и
+          читает тело из <code>Response.Body</code> — проверка занимает миллисекунды.</li>
+      </ul>
+    </div>
+
+    <h2>Как это выглядит в реальном проде</h2>
+
+    <h3>Уровень 1: платформа — <code>TryParse</code> и ProblemDetails</h3>
+    <p>До любых библиотек .NET уже даёт обе половины паттерна: разбор без исключения
+      (<code>int.TryParse</code>, <code>Dictionary.TryGetValue</code>) и ошибку-как-данные на выходе
+      (<code>Results.Problem</code>, <code>TypedResults.ValidationProblem</code>). Обе половины прогон
+      подтверждает: <code>TryParse</code> — <code>0 Б</code> на 200 000 невалидных разборов,
+      <code>Results.Problem</code> — <code>400</code> и <code>problem+json</code> с <code>title</code>.
+      Если в вашем коде ошибка одна и обрабатывается сразу на месте, ни структура, ни пакет не нужны:
+      хватит <code>TryParse</code> и <code>Results.Problem</code>.</p>
+
+    <h3>Уровень 2: свой <code>Result&lt;T&gt;</code> — когда исходов несколько и они едут через слои</h3>
+    <p>Как только «не найдено», «нет на складе» и «не тот статус» должны дойти из домена до HTTP с
+      разными кодами, <code>bool</code> с <code>out</code> перестаёт помещаться в сигнатуру. Тогда
+      <code>readonly struct Result&lt;T&gt;</code> с <code>ResultError(Code, Message)</code> — те же
+      <code>0 Б</code> на успех и провал с готовой ошибкой, плюс код для машины. На границе слоёв
+      результат превращается в HTTP-ответ одной функцией, и она тоже проверена прогоном:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">static IResult ToHttp(Result&lt;int&gt; result) =&gt;            // принимаем свой Result&lt;int&gt;
+    result.IsSuccess                                    // успех?
+        ? Results.Ok(result.Value)                      // да — 200 и значение
+        : Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: result.Error.Message); // нет — 400 и ProblemDetails
+
+var toHttp = ToHttp(Result&lt;int&gt;.Fail(new ResultError("E_STOCK", "товар кончился"))); // провал своего Result → HTTP-ответ
+var (hstatus, hjson) = await RunHttp(toHttp);       // выполняем IResult в фейковом контексте
+Check("свой Result → Results.Problem",              // граница слоёв: ошибка-данные превращается в ProblemDetails
+    hstatus == 400 &amp;&amp; hjson.Contains("\"title\":\"товар кончился\""), // статус 400 и текст ошибки в title
+    hjson);                                         // тело ответа как есть</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: провал <code>Result</code> стал ответом 400</span>
+      <p><code>{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"товар кончился","status":400}</code> —
+        текст ошибки ушёл в <code>title</code>, статус взялся из <code>Results.Problem</code>. Слои не
+        знают друг о друге: домен вернул <code>Result</code>, граница — <code>IResult</code>.</p>
+    </div>
+
+    <h3>Уровень 3: FluentResults — метаданные, склейка и <code>Try</code> поверх исключающего API</h3>
+    <p>В приложении ошибка редко бывает одной строкой: у неё код, она приходит пачкой из валидации, а
+      часть операций надо склеить (<code>Result.Merge</code>) или обернуть чужой метод, который бросает
+      (<code>Result.Try</code>). Это FluentResults и даёт из коробки — прогон подтверждает:
+      <code>WithMetadata("code", "stock_down")</code> → <code>code=stock_down</code>, список
+      <code>Errors</code> → <code>ошибок: 2</code>, <code>Result.Try(() =&gt; int.Parse("abc"), …)</code> →
+      <code>не число: The input string 'abc' was not in a correct format.</code> (исключение наружу не
+      летит), <code>Result.Merge</code> → <code>IsFailed=True, ошибок=1</code>. Плата — <code>≈120 Б</code>
+      на каждый <code>Result</code>: типы библиотеки классы, и успешный результат тоже выделяется в
+      куче.</p>
+
+    <h3>Чем за это платишь</h3>
+    <p>Один и тот же масштаб — 200 000 операций; время и аллокации меряет <code>Measure</code> из стенда
+      (у своего <code>Result</code> печатались только байты: при таком числе повторов миллисекунды —
+      шум):</p>
+    <table>
+      <thead><tr><th>Что делали 200 000 раз</th><th>Время</th><th>Аллокации</th></tr></thead>
+      <tbody>
+        <tr><td>Невалидный разбор через <code>int.Parse</code> + <code>catch</code></td><td>2082–2458 мс</td><td>≈696 Б на исключение, 135937 КБ всего</td></tr>
+        <tr><td>Тот же разбор через <code>int.TryParse</code></td><td>2.7 мс</td><td>0 Б</td></tr>
+        <tr><td>Свой <code>Result&lt;T&gt;.Ok(42)</code></td><td>—</td><td>0 Б</td></tr>
+        <tr><td>Свой <code>Result&lt;T&gt;.Fail(готовая ошибка)</code></td><td>—</td><td>0 Б</td></tr>
+        <tr><td>Свой <code>Result&lt;T&gt;.Fail(new ResultError(…))</code></td><td>—</td><td>≈32 Б</td></tr>
+        <tr><td><code>FluentResults.Result.Ok(42)</code></td><td>≈42–44 мс</td><td>≈120 Б</td></tr>
+      </tbody>
+    </table>
+    <ul>
+      <li><strong>Порядок цен:</strong> исключение — сотни байт и миллисекунды на пачку, класс-результат —
+        <code>≈120 Б</code>, структура-результат — <code>0 Б</code>. Три ступени одного и того же
+        смысла «ошибка как данные».</li>
+      <li><strong>Плата не всегда в байтах:</strong> у FluentResults за <code>≈120 Б</code> вы получаете
+        метаданные, несколько ошибок на результат, <code>Try</code> и <code>Merge</code>. Если этого не
+        нужно — структура дешевле и проще.</li>
+      <li><strong>Исключение оставьте для неожиданного:</strong> там, где срабатывание — авария
+        (<code>failed.Value</code> у провала), <code>throw</code> — правильный ответ.</li>
+    </ul>
+
+    <h2>Как не путать: Result, исключение, <code>TryParse</code> и <code>null</code></h2>
+    <p>Четыре способа сказать «не получилось», и у каждого своя граница. Вопрос один: вызывающий обязан
+      это обработать — или это нарушение контракта?</p>
+    <table>
+      <thead><tr><th>Способ</th><th>Когда уместен</th><th>Цена (по прогону)</th></tr></thead>
+      <tbody>
+        <tr><td><code>throw</code></td><td>Нарушение контракта: значение, которого не может быть (провал
+          в <code>Value</code>), отказ инфраструктуры, «сюда не должно доходить»</td><td>≈696 Б и
+          раскрутка стека на каждое срабатывание</td></tr>
+        <tr><td><code>bool</code> + <code>out</code> (<code>TryParse</code>)</td><td>Один исход «не
+          получилось» плюс значение; разбор или поиск прямо на месте</td><td>0 Б; причины отказа не
+          расскажет</td></tr>
+        <tr><td><code>Result&lt;T&gt;</code> / FluentResults</td><td>Ожидаемый отказ с причиной,
+          который едет через слои: код ошибки, несколько ошибок, цепочка шагов</td><td>0 Б (структура) /
+          ≈120 Б (класс FluentResults)</td></tr>
+        <tr><td><code>null</code></td><td>«Не найдено» там, где отсутствие — нормальный ответ
+          (<code>Find</code> в репозитории)</td><td>0 Б; но не отличает «нет» от «забыли проверить»</td></tr>
+      </tbody>
+    </table>
+    <p>Правило, которое стоит проговорить на интервью: <strong>исключение — для того, чего вызывающий не
+      ждёт (нарушение контракта), Result — для того, что вызывающий обязан обработать (ожидаемый
+      исход)</strong>. Перепутаете — получите либо <code>try/catch</code> на каждый невалидный ввод
+      (<code>2082 мс</code> против <code>2.7 мс</code> в прогоне), либо <code>Result</code>, в который
+      заворачивают <code>NullReferenceException</code>, и ошибку программы, которая выглядит как обычные
+      данные.</p>
+
+    <h2>Ловушки</h2>
+    <ul>
+      <li><strong>Исключение как ветка обработки.</strong> Невалидный ввод — ожидаемый исход: в прогоне
+        200 000 <code>int.Parse</code> с <code>catch</code> — <code>2082 мс</code> и <code>135937 КБ</code>
+        против <code>2.7 мс</code> и <code>0 Б</code> у <code>TryParse</code>. Ручка — та же
+        <code>TryParse</code>; <code>try/catch</code> вокруг разбора выглядит коротко и «всё равно
+        работает» — плата видна только в замере.</li>
+      <li><strong>Result без кода ошибки.</strong> <code>Result.Fail("что-то пошло не так")</code> не
+        даёт клиенту ничего: «нет на складе» и «не найден» станут одной строкой. В своём типе —
+        <code>ResultError(Code, Message)</code>, у FluentResults — <code>WithMetadata("code",
+        "stock_down")</code> (прогон: <code>code=stock_down</code>).</li>
+      <li><strong>Провал, который не проверили.</strong> Result не заставляет смотреть на
+        <code>IsSuccess</code>: чтение <code>Value</code> у провала бросает
+        <code>InvalidOperationException</code> с текстом <code>Result — провал, значения нет</code>.
+        Один пропущенный <code>if</code> — и ошибка-данные снова стала исключением, только уже не в том
+        месте.</li>
+      <li><strong>Перевыброс <code>throw ex</code>.</strong> Теряет кадр, где исключение родилось:
+        прогон — <code>at StackProbe.RethrowBad() … line 235</code> против
+        <code>at StackProbe.Thrower() … line 229</code> у <code>throw;</code> и
+        <code>ExceptionDispatchInfo</code>. Result не отменяет исключения для аварий — не потеряйте
+        стек именно там.</li>
+      <li><strong>Result-класс в горячем цикле.</strong> FluentResults — <code>≈120 Б</code> на каждый
+        <code>Ok</code>: 200 000 успехов — <code>≈24 МБ</code>. Если результат возвращается миллион раз
+        в цикле — структура или <code>TryParse</code>, а не класс.</li>
+      <li><strong>Лямбды с захватом в цепочке.</strong> <code>Map(x =&gt; x + k)</code>, где <code>k</code>
+        из внешней переменной, — это делегат-замыкание на каждый вызов; в прогоне два шага без
+        <code>static</code> дали <code>128 Б</code> на цепочку против <code>0 Б</code> со
+        <code>static</code>.</li>
+      <li><strong>Два мира в одном слое без правила.</strong> Если сервис возвращает <code>Result</code>,
+        а внутри обращается к методу, который бросает, — исключение пролетит через Result-слой и всё
+        равно упадёт в <code>catch</code> контроллера. Переход один: <code>Result.Try</code> у
+        FluentResults либо <code>try/catch</code> на границе с чужим API, а не в каждом вызове.</li>
+    </ul>
+
+    <h2>Чек-лист перед тем, как возвращать Result</h2>
+    <ol>
+      <li>Это ожидаемый исход (валидация, «не найдено», «не тот статус»), а не авария и не нарушение
+        контракта?</li>
+      <li>У ошибки есть код для машины (<code>ResultError.Code</code> или
+        <code>WithMetadata("code", …)</code>), а не только текст для человека?</li>
+      <li>Вызывающий обрабатывает ветку провала — а не только <code>IsSuccess</code> ради галочки?</li>
+      <li>Форма выбрана по замеру: <code>TryParse</code> → свой <code>Result&lt;T&gt;</code> →
+        FluentResults; цена (<code>0 Б</code> / <code>≈120 Б</code>) известна?</li>
+      <li>Чтение <code>Value</code> у провала — исключение, и оно возможно только после проверки
+        <code>IsSuccess</code>?</li>
+      <li>Цепочки <code>Map</code> / <code>Bind</code> собраны на <code>static</code>-лямбдах без
+        захвата?</li>
+      <li>Граница «Result → HTTP» одна (<code>ToHttp</code> → <code>Results.Problem</code> /
+        <code>ValidationProblem</code>), а не разбросана по обработчикам?</li>
+      <li>Для аварий, которые всё же летят, перевыброс — <code>throw;</code> или
+        <code>ExceptionDispatchInfo</code>, а не <code>throw ex;</code>?</li>
+      <li>Ошибки валидации формы отдаются словарём по полям (<code>ValidationProblemDetails.errors</code>),
+        а не плоским текстом?</li>
+    </ol>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Почему исключение дороже кода возврата?»</strong> — платятся объект, стек-трейс и
+        раскрутка стека: в прогоне 200 000 невалидных разборов через <code>int.Parse</code> с
+        <code>catch</code> — <code>2082 мс</code> и <code>135937 КБ</code>, <code>≈696 Б</code> на одно
+        исключение; тот же разбор через <code>int.TryParse</code> — <code>2.7 мс</code> и <code>0 Б</code>.</li>
+      <li><strong>«Чем <code>Result&lt;T&gt;</code> отличается от <code>bool</code> с <code>out</code> и от
+        исключения?»</strong> — от <code>bool</code>: ошибка едет вместе со значением в одном объекте и
+        умеет цепочку (<code>Map</code>, <code>Bind</code>); от исключения: провал — часть сигнатуры,
+        <code>try/catch</code> не нужен, цена — <code>0 Б</code> у структуры (прогон: успех, провал с
+        готовой ошибкой и цепочка <code>Map</code> + <code>Bind</code> — <code>0 Б</code>, новая
+        <code>ResultError</code> — <code>≈32 Б</code>).</li>
+      <li><strong>«Почему <code>Value</code> у провала бросает исключение и зачем это?»</strong> — Result
+        не запрещает исключения, а заставляет проверить исход до чтения: прогон —
+        <code>InvalidOperationException</code> с текстом <code>Result — провал, значения нет</code>.
+        Пропущенная проверка <code>IsSuccess</code> остаётся ошибкой программы — просто с понятным
+        текстом.</li>
+      <li><strong>«Чем <code>throw;</code> отличается от <code>throw ex;</code> и зачем
+        <code>ExceptionDispatchInfo</code>?»</strong> — <code>throw ex;</code> обнуляет стек: первый кадр
+        <code>at StackProbe.RethrowBad() … line 235</code>; <code>throw;</code> и
+        <code>ExceptionDispatchInfo.Capture(ex).Throw()</code> сохраняют <code>at
+        StackProbe.Thrower() … line 229</code> (прогон). Последний нужен, когда бросить надо не изнутри
+        <code>catch</code>.</li>
+      <li><strong>«Что даёт FluentResults поверх своего Result и чем за это платят?»</strong> — несколько
+        ошибок на результат (<code>ошибок: 2</code>), метаданные (<code>code=stock_down</code>),
+        <code>Result.Try</code> (исключение → ошибка: <code>не число: The input string 'abc' was not in a
+        correct format.</code>), <code>Result.Merge</code> (<code>IsFailed=True, ошибок=1</code>).
+        Плата — классы: <code>≈120 Б</code> на каждый <code>Result</code>, <code>≈42–44 мс</code> на
+        200 000 успехов против <code>0 Б</code> у структуры.</li>
+    </ol>
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и Senior.</p>
+    <ol>
+      <li><strong>«Сервис разбирает номер заказа из строки через <code>int.Parse</code> в
+        <code>try/catch</code>. В логах — шквал <code>FormatException</code> на плохом вводе. Что не так и
+        как переделать?»</strong> <span class="tag lead">Middle</span> — невалидный ввод — ожидаемый
+        исход, а не авария: <code>int.TryParse</code> (в прогоне <code>2.7 мс</code> и <code>0 Б</code>
+        против <code>2082 мс</code> и <code>135937 КБ</code>), а если причину отказа надо отдать
+        вызывающему — <code>Result&lt;int&gt;</code> с <code>ResultError("E_FORMAT", …)</code>.
+        <br><em>Добивка:</em> «А если метод чужой и всё равно бросает?» — обернуть его один раз на
+        границе: <code>Result.Try(() =&gt; int.Parse(text), ex =&gt; new FluentResults.Error($"не число:
+        {ex.Message}"))</code> (прогон: <code>не число: The input string 'abc' was not in a correct
+        format.</code>), а не <code>catch</code> в каждом вызове.</li>
+      <li><strong>«Обработчик вернул 400 с текстом исключения в теле. Как отдать ошибку правильно?»</strong>
+        <span class="tag lead">Middle</span> — по RFC 9457: <code>Results.Problem(statusCode: 400,
+        title: "Товар не найден")</code> даёт <code>application/problem+json</code> и тело
+        <code>{"type":"…","title":"Товар не найден","status":400}</code>; ошибки формы —
+        <code>TypedResults.ValidationProblem</code>, и тогда в теле
+        <code>"errors":{"quantity":["Должно быть больше 0"]}</code>. Клиент получает машиночитаемый код
+        и словарь по полям, а не строку стека.
+        <br><em>Добивка:</em> «Почему в <code>type</code> ссылка на RFC 9110, а не <code>about:blank</code>?»
+        — потому что <code>type</code> не задали, и платформа подставила свою ссылку на раздел про 400;
+        по RFC 9457 при отсутствии <code>type</code> подразумевается <code>about:blank</code>, а свой тип
+        задаётся, если клиенту нужно различать виды ошибок.</li>
+      <li><strong>«В проде видим <code>InvalidOperationException</code> с текстом <code>Result — провал,
+        значения нет</code>. Откуда он и что с ним делать?»</strong> <span class="tag core">Senior</span> —
+        кто-то прочитал <code>Value</code> у провала, не проверив <code>IsSuccess</code> (прогон:
+        <code>failed.Value</code> бросает именно это). Это ошибка программы, а не ожидаемый исход:
+        <code>Result</code> не делает исключения невозможными, он переносит проверку на вызывающего.
+        <br><em>Добивка:</em> «Как не дать этому повториться?» — оставить чтение <code>Value</code> в
+        одном месте на границе (в стенде это <code>ToHttp</code>), а наружу отдавать только
+        <code>Ok</code> / <code>Fail</code> / <code>Map</code> / <code>Bind</code> / <code>Error</code>;
+        тогда пропущенная проверка ловится на ревью, а не в логах.</li>
+      <li><strong>«Фоновый обработчик заказов возвращает FluentResults на каждый элемент пачки в 200 000
+        штук. Что с памятью?»</strong> <span class="tag core">Senior</span> — по прогону каждый
+        <code>Result.Ok(42)</code> — <code>≈120 Б</code>: двести тысяч успешных результатов — это
+        <code>≈24 МБ</code> мусора и <code>≈42–44 мс</code> там, где свой <code>readonly struct</code> и
+        <code>TryParse</code> дают <code>0 Б</code>. Библиотека уместна на границе команд и запросов, где
+        важны метаданные и <code>Merge</code>, а не в цикле.
+        <br><em>Добивка:</em> «А если в том же цикле ещё и цепочки <code>Map</code> / <code>Bind</code> с
+        лямбдами, которые ссылаются на переменную цикла?» — каждое замыкание — ещё делегат на вызов: в
+        прогоне два шага без <code>static</code> дали <code>128 Б</code> на цепочку против <code>0 Б</code>
+        со <code>static</code>-лямбдами.</li>
+    </ol>
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>Исключение — это объект и раскрутка стека: 200 000 невалидных <code>int.Parse</code> с
+          <code>catch</code> — <code>2082 мс</code> и <code>135937 КБ</code> (<code>≈696 Б</code> на
+          одно), <code>int.TryParse</code> — <code>2.7 мс</code> и <code>0 Б</code>.</li>
+        <li>Result — «ошибка как данные»: провал в сигнатуре, <code>try/catch</code> не нужен; правило —
+          исключение для неожиданного (нарушение контракта), Result для ожидаемого исхода.</li>
+        <li>Свой <code>readonly struct Result&lt;T&gt;</code> + <code>ResultError(Code, Message)</code>:
+          успех, провал с готовой ошибкой и цепочка <code>Map</code> + <code>Bind</code> —
+          <code>0 Б</code>; новая <code>ResultError</code> — <code>≈32 Б</code>.</li>
+        <li>Цепочки — на <code>static</code>-лямбдах без захвата: два шага с обычными лямбдами дали
+          <code>128 Б</code> на цепочку.</li>
+        <li><code>Value</code> у провала бросает <code>InvalidOperationException</code> (<code>Result —
+          провал, значения нет</code>): Result заставляет проверить <code>IsSuccess</code>, а не отменяет
+          исключения.</li>
+        <li><code>throw ex;</code> теряет кадр (<code>at StackProbe.RethrowBad() … line 235</code>);
+          <code>throw;</code> и <code>ExceptionDispatchInfo.Capture(ex).Throw()</code> сохраняют
+          <code>at StackProbe.Thrower() … line 229</code>.</li>
+        <li>FluentResults (3.15.2): несколько ошибок (<code>ошибок: 2</code>), метаданные
+          (<code>code=stock_down</code>), <code>Result.Try</code>, <code>Result.Merge</code>,
+          <code>Map</code> + <code>Bind</code> (<code>21 → 43</code>); цена — <code>≈120 Б</code> на
+          <code>Result</code>, <code>≈42–44 мс</code> на 200 000 успехов.</li>
+        <li>Наружу ошибка уходит по RFC 9457: <code>Results.Problem</code> → <code>400</code> и
+          <code>problem+json</code> с <code>title</code>; <code>TypedResults.ValidationProblem</code> →
+          <code>errors</code> по полям (<code>quantity</code>).</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="pt13-options.html">← <span class="sp">Глава 13. Options: настройки как зависимость — какой IOptions брать и как валидировать</span></a>
+      <a href="pt15-solid.html"><span class="sp">Глава 15. SOLID: пять принципов, которые чаще нарушают, чем применяют</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
+
+
