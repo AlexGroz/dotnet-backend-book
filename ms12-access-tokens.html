@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 12 · Безопасность: токены доступа и контекст пользователя</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="ms11-rollout.html">← Выкатка без простоя</a>
+  <span class="booktitle">Микросервисы</span>
+  <a href="ms13-component-tests.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Микросервисы · Часть IV. Вход и эксплуатация</div>
+    <h1>Глава 12. Безопасность: токены доступа и контекст пользователя</h1>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Пользователь вошёл на шлюз, шлюз проверил его токен и пробросил тот же токен
+        в сервис заказов — а тот отвечает 401. Что не так и как сделать правильно?»</p>
+      <p><strong>Фокус ответа:</strong> токен выписан на конкретную аудиторию (и содержит скоупы), поэтому
+        проброс пользовательского токена в сервис с другой аудиторией даёт 401; правильный путь — token exchange
+        под каждый сервис, а проверка прав (scope/роль) делается в самом сервисе, а не только на шлюзе.
+        <em>(Антипаттерн, на котором сыплются: «шлюз уже проверил токен — внутри доверимся заголовку
+          <code>X-User-Id</code>»)</em></p>
+    </div>
+    <p class="sublead">Кто пользователь, для какого сервиса выписан токен и что ему можно — три разных вопроса.
+      В главе — как они решаются в распределённой системе: проверка токена на каждом сервисе, проброс против
+      обмена (token exchange), 401 против 403, контекст пользователя по цепочке. С прогоном: шлюз, два сервиса
+      и выдуманный STS, 12 проверок.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Что несёт токен доступа</h2>
+    <p>Токен доступа (access token) — это подписанный документ, который сервис может проверить <em>сам</em>, не
+      спрашивая у центра каждую секунду. В JWT полезно различать четыре вещи:</p>
+    <ul>
+      <li><strong>кто это</strong> — <code>sub</code>: идентификатор пользователя (или сервиса);</li>
+      <li><strong>для кого выписан</strong> — <code>aud</code> (audience): имя сервиса, который вправе его
+        принимать;</li>
+      <li><strong>что можно</strong> — <code>scope</code> (или роли): например, <code>orders.write</code>;</li>
+      <li><strong>сколько живёт</strong> — <code>exp</code>: срок действия, который проверяет валидатор.</li>
+    </ul>
+    <p>Плюс подпись: сервис проверяет её ключом и отклоняет подделанный или просроченный токен. Всё остальное —
+      производные: у каждого сервиса своя аудитория, поэтому один и тот же токен <em>не обязан</em> подходить
+      всем.</p>
+
+    <h2>Что показал прогон: шлюз → orders → billing</h2>
+    <p>Стенд <code>scripts/probe/AccessTokenProbe/run.sh</code> (12 проверок, .NET 8,
+      <code>Microsoft.AspNetCore.Authentication.JwtBearer</code> 8.0.8) поднимает три настоящих Kestrel-хоста —
+      <code>gateway</code>, <code>orders</code>, <code>billing</code> — и «STS», выдающий подписанные JWT.</p>
+    <ul>
+      <li><strong>Шлюз без токена</strong> отвечает <code>401</code>; с токеном, подписанным чужим ключом, — тоже
+        <code>401</code>.</li>
+      <li><strong>С нормальным пользовательским токеном</strong> (<code>aud=gateway</code>, <code>scope=checkout</code>)
+        цепочка проходит целиком: <code>200</code>, ответ <code>{"sub":"user-42","billing":200}</code>.</li>
+      <li><strong>Проброс того же токена в <code>orders</code></strong> (у него <code>aud=orders-api</code>) —
+        <code>401</code>: аудитория не та.</li>
+      <li><strong>Обменянный токен</strong> (<code>aud=orders-api</code>, <code>scope=orders.write</code>)
+        принимается: <code>200</code>, <code>{"sub":"user-42","billing":200}</code>.</li>
+      <li><strong><code>billing</code> не принимает пользовательский токен</strong> (<code>401</code>), а свой
+        (<code>aud=billing-api</code>, <code>scope=billing.write</code>) — принимает: <code>200</code>,
+        <code>{"charged":true,"sub":"user-42"}</code>.</li>
+    </ul>
+
+    <h2>Каждый сервис проверяет токен сам</h2>
+    <p>Шлюз — не единственное место проверки. Сервис, до которого дошли напрямую (в обход шлюза, из другого
+      пода, из отладочного скрипта), обязан сам отказать в доступе без валидного токена: в прогоне прямой
+      вызов <code>orders</code> с токеном, подписанным чужим ключом, отвечает <code>401</code>, даже если
+      аудитория указана верно.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// каждый сервис проверяет токен сам: своя аудитория и свой ключ
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)   // схема Bearer
+    .AddJwtBearer(options =>                                                  // параметры проверки JWT
+    {
+        options.MapInboundClaims = false;                                     // «sub» не переименовывается
+        options.TokenValidationParameters = new TokenValidationParameters    // что именно проверяем
+        {
+            ValidIssuer = "demo-sts",                                        // кто выпустил токен
+            ValidAudience = "orders-api",                                    // для кого выписан — этот сервис
+            IssuerSigningKey = key,                                          // ключ проверки подписи
+            ValidateIssuer = true, ValidateAudience = true,                  // issuer и аудитория обязательны
+            ValidateLifetime = true, ValidateIssuerSigningKey = true,        // срок и подпись тоже
+        };
+    });</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Ловушка: <code>sub</code> превращается в другое имя</span>
+      <p>Проверено в том же прогоне: при настройках по умолчанию <code>JwtSecurityTokenHandler</code> переименовывает
+        входящие claim'ы — <code>sub</code> становится
+        <code>http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier</code>
+        (в прогоне типы claim'ов: <code>nameidentifier, scope, exp, iss, aud</code>), и
+        <code>FindFirst("sub")</code> возвращает <code>null</code>. Лечится <code>options.MapInboundClaims = false</code>:
+        после этого <code>sub</code> читается как есть, и в ответе видно <code>"sub":"user-42"</code>.</p>
+    </div>
+
+    <h2>Проброс токена против обмена (token exchange)</h2>
+    <p>У <code>orders</code> своя аудитория <code>orders-api</code>, у <code>billing</code> — своя
+      <code>billing-api</code>. Значит, «пробросить» пользовательский токен дальше нельзя — это и показал прогон
+      (<code>401</code>). Два способа жить:</p>
+    <ul>
+      <li><strong>Token exchange</strong> (так в прогоне): шлюз или сервис получает у STS новый токен под
+        нужную аудиторию и скоуп, сохраняя <code>sub</code> пользователя. <code>orders</code> идёт в
+        <code>billing</code> уже с токеном <code>aud=billing-api, scope=billing.write</code> — и тот его
+        принимает;</li>
+      <li><strong>Одна общая аудитория на всю внутреннюю сеть</strong> — проще, но тогда токен, выписанный чужому
+        сервису, принимает любой; прогон показывает, что <code>billing</code> чужой токен отвергает именно
+        из-за аудитории.</li>
+    </ul>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// token exchange: свой токен под аудиторию и скоуп следующего сервиса
+var ordersToken = sts.Issue("orders-api", sub, "orders.write");            // новый токен: aud=orders-api, скоуп orders.write
+request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ordersToken);   // в запрос — обменянный токен
+
+// а в самом orders — так же к billing:
+var billingToken = sts.Issue("billing-api", sub, "billing.write");         // aud=billing-api, скоуп billing.write
+request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", billingToken);  // свой токен — свой сервис</code></pre>
+    </div>
+
+    <h2>Аутентификация на шлюзе ≠ авторизация в сервисе</h2>
+    <p>Проверка токена отвечает только на вопрос «кто это». Право на действие проверяется отдельно и
+      <strong>в самом сервисе</strong>: в прогоне токен с верной аудиторией, но <em>без</em> скоупа получает
+      <code>403</code>, а не <code>401</code>; токен с чужим скоупом (<code>orders.write</code> на
+      <code>billing</code>) — тоже <code>403</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// политика на эндпоинте: нужен конкретный скоуп
+app.MapPost("/charge", (ClaimsPrincipal user) =&gt;                               // платёж по заказу
+        Results.Ok(new { charged = true, sub = user.FindFirst("sub")?.Value }))    // отвечаем sub из проверенного токена
+    .RequireAuthorization("scope:billing.write");                              // без скоупа — 403</code></pre>
+    </div>
+    <p>Разница важна для обработки на клиенте: <code>401</code> — «токен не принят: нет/просрочен/не та
+      аудитория», <code>403</code> — «токен принят, но прав нет». И то же правило — про заголовки: если сервис
+      доверяет <code>X-User-Id</code>, потому что «шлюз уже проверил», то любой, кто может пойти в сервис
+      напрямую, выдача себя за кого угодно. В прогоне показан такой эндпоинт: <code>/unsafe/whoami</code> с
+      заголовком <code>X-User-Id: 999</code> отвечает <code>200</code> и <code>{"user":"999"}</code> — без
+      всякого токена.</p>
+
+
+    <h2>Контекст пользователя по всей цепочке</h2>
+    <p>При обмене <code>sub</code> сохраняется: <code>billing</code> в прогоне видит <code>user-42</code>
+      (<code>{"charged":true,"sub":"user-42"}</code>), хотя пришёл уже не пользовательский токен, а сервисный.
+      Значит, «кто пользователь» на всех хопах один и тот же, а «что можно этому сервису» — своё на каждом.
+      Если сервису нужен не только <code>sub</code>, но и, скажем, клиент или язык пользователя, это кладут в
+      claims токена (или передают отдельным согласованным заголовком, подписанным/выданным вместе с токеном), а
+      не изобретают заново на каждом уровне.</p>
+
+    <h2>Защита межсервисного трафика</h2>
+    <p>Токен отвечает за «кто и что может», но не за «тот ли это сервис». Дополнительные слои, которые ставят
+      рядом (в прогоне не проверялись — здесь только перечень):</p>
+    <ul>
+      <li><strong>mTLS</strong> (взаимная аутентификация по сертификатам) — каждая сторона предъявляет
+        сертификат; сервисный mesh обычно делает это за приложение;</li>
+      <li><strong>сетевые политики</strong> — разрешены только нужные пары «кто → к кому» и порты;</li>
+      <li><strong>короткоживущие сервисные токены</strong> — <code>aud</code> и <code>scope</code> узкие, срок
+        маленький, отзыв через короткий срок;</li>
+      <li><strong>подпись и ключи</strong> — проверочный ключ знает только валидатор, ротация ключей планируется
+        заранее (в прогоне чужой ключ даёт <code>401</code> на каждом сервисе).</li>
+    </ul>
+
+    <h2>Пять ошибок</h2>
+    <ol>
+      <li><strong>Проверять токен только на шлюзе.</strong> Любой прямой вызов сервиса (из отладки, из другого
+        пода, из скрипта) обходит проверку. Сервис обязан проверять токен сам: в прогоне <code>orders</code> с
+        чужим ключом подписи отвечает <code>401</code>, хотя аудитория верная.</li>
+      <li><strong>Доверять заголовку <code>X-User-Id</code> «от шлюза».</strong> В прогоне незащищённый
+        эндпоинт с заголовком <code>X-User-Id: 999</code> отвечает <code>200</code> и <code>{"user":"999"}</code>.
+        Идентичность берут из проверенного токена, а не из заголовка.</li>
+      <li><strong>Пробрасывать пользовательский токен дальше по цепочке.</strong> Аудитория не та —
+        <code>401</code> (<code>orders</code> с <code>aud=gateway</code>). Нужен обмен под каждый сервис
+        (<code>aud</code> и <code>scope</code>).</li>
+      <li><strong>Один широкий скоуп на всё.</strong> Тогда «токен для billing» имеет смысл пускать только в
+        <code>billing</code>; в прогоне чужой скоуп и отсутствие скоупа дают <code>403</code> — права
+        проверяются на эндпоинте.</li>
+      <li><strong>Логировать токен целиком.</strong> Токен — это пароль на время жизни: в логах и трейсах ему
+        не место (маскируйте заголовок <code>Authorization</code>; правило — глава 43 .NET про секреты в
+        логах).</li>
+    </ol>
+
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Что такое access token и что в нём проверяют?»</strong> — подписанный токен, который сервис
+        проверяет сам: подпись (ключом), <code>iss</code> (кто выпустил), <code>aud</code> (для какого сервиса),
+        <code>exp</code> (срок) и права (<code>scope</code>/роли). В прогоне токен без <code>aud</code> сервиса
+        отвергается: <code>orders</code> с <code>aud=gateway</code> отвечает <code>401</code>.</li>
+      <li><strong>«Чем token passthrough отличается от token exchange?»</strong> — пасс-тру: тот же токен идёт
+        дальше по цепочке (ломается на аудитории: <code>401</code>); token exchange: выписывается новый токен
+        под аудиторию и скоуп следующего сервиса, <code>sub</code> сохраняется (в прогоне <code>billing</code>
+        видит <code>user-42</code>).</li>
+      <li><strong>«Чем 401 отличается от 403?»</strong> — <code>401</code>: удостоверение не принято (нет,
+        просрочен, чужая подпись или аудитория); <code>403</code>: пользователь опознан, но прав на действие
+        нет (в прогоне токен без скоупа и токен с чужим скоупом дают <code>403</code>).</li>
+      <li><strong>«Почему проверять токен только на шлюзе недостаточно?»</strong> — шлюз можно обойти прямым
+        вызовом; сервис обязан сам проверить подпись и аудиторию. В прогоне прямой вызов <code>orders</code> с
+        чужим ключом — <code>401</code>, а эндпоинт, доверяющий заголовку <code>X-User-Id</code>, принимает
+        подделку (<code>{"user":"999"}</code>).</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Пользователь вошёл на шлюз, шлюз пробросил его токен в сервис заказов — 401. Что делать?»</strong>
+        <span class="tag lead">Middle</span> — токен выписан на аудиторию шлюза; сервис заказов ждёт свою
+        (<code>orders-api</code>). Нужен обмен: шлюз получает у STS токен для <code>orders</code> со скоупом
+        <code>orders.write</code> и передаёт <code>sub</code> пользователя; после этого цепочка проходит
+        <code>200</code>.
+        <br><em>Добивка:</em> «а как быть, если сервисов пять и каждый следующий?» — ждут ответа: обмен на
+        каждом хопе под аудиторию следующего сервиса (а не один токен на всю цепочку), <code>sub</code>
+        сохраняется на всех.</li>
+      <li><strong>«Сервис отвечает 403 на запрос, который раньше работал. Что случилось?»</strong>
+        <span class="tag lead">Middle</span> — токен валиден, но не хватает скоупа: либо его не выдали, либо он
+        чужой (в прогоне <code>orders.write</code> на <code>billing</code> — <code>403</code>). Смотрят, что
+        требует эндпоинт (<code>scope:billing.write</code>) и что реально выдаёт STS.
+        <br><em>Добивка:</em> «почему не 401?» — ждут ответа: аутентификация прошла (подпись, аудитория, срок —
+        в порядке), не хватает именно прав.</li>
+      <li><strong>«Можно ли поставить <code>ValidateAudience = false</code> и жить проще?»</strong>
+        <span class="tag core">Senior</span> — это отключает главный ограничитель: тогда пользовательский
+        токен, выписанный шлюзу, принимает и <code>orders</code>, и <code>billing</code>, и любой сервис в
+        сети. В прогоне <code>billing</code> отвергает пользовательский токен именно по аудитории;
+        отключая проверку, вы превращаете токен «на один сервис» в токен «на всё».
+        <br><em>Добивка:</em> «а если сервисов много и обмен каждому лениво?» — ждут ответа про слой
+        идентификации (STS/token exchange) и про то, что широкий токен — это широкие права.</li>
+      <li><strong>«Можно ли доверять заголовку <code>X-User-Id</code>, если сеть закрыта и снаружи не пройти?»</strong>
+        <span class="tag core">Senior</span> — это осознанный риск: любой под в той же сети, отладочный скрипт
+        или скомпрометированный сервис выставит <code>X-User-Id</code> кому угодно (в прогоне — <code>999</code>
+        без токена). Если заголовок всё же передают, то подписанным (например, в составе обменянного токена) или
+        при mTLS и политике «сервис принимает заголовок только от шлюза».
+        <br><em>Добивка:</em> «как проверить, что в сервис нельзя прийти напрямую?» — ждут ответа про сетевые
+        политики и тест «позвонить в сервис без токена» (в прогоне это отдельная проверка).</li>
+    </ol>
+
+
+    <div class="box note">
+      <span class="t">Что здесь проверено, а что нет</span>
+      <p>Проверено прогоном <code>bash scripts/probe/AccessTokenProbe/run.sh</code> — 12 проверок на .NET 8 с
+        <code>Microsoft.AspNetCore.Authentication.JwtBearer</code> 8.0.8 (три настоящих Kestrel-хоста и
+        STS с HMAC-подписью): без токена — <code>401</code>; чужой ключ подписи — <code>401</code> на шлюзе и в
+        сервисе (даже при верной аудитории); нормальный токен проходит цепочку <code>шлюз → orders → billing</code>
+        (<code>200</code>, <code>{"sub":"user-42","billing":200}</code>); пасс-тру <code>aud=gateway</code> в
+        <code>orders</code> — <code>401</code>; токен <code>aud=orders-api</code> принимается; <code>billing</code>
+        отвергает пользовательский токен и принимает свой (<code>{"charged":true,"sub":"user-42"}</code>); токен
+        без скоупа и с чужим скоупом — <code>403</code>; подделанный <code>X-User-Id: 999</code> проходит на
+        незащищённый эндпоинт (<code>{"user":"999"}</code>); при настройках по умолчанию <code>sub</code>
+        переименовывается в <code>nameidentifier</code>.</p>
+      <p>Не проверялось стендом: настоящий OAuth 2.0 / OpenID Connect (мы сами играем роль STS и выписываем
+        токены симметричным ключом), flow получения токена у провайдера, refresh-токены и их ротация, mTLS,
+        сетевые политики, аудит и маскирование токенов в логах. Всё это — рекомендации, а не результат
+        прогона.</p>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Для закрепления в основной книге</span>
+      <p>Глава самодостаточна, но механика JWT, требований и авторизации разобрана подробно там:</p>
+      <table>
+        <thead><tr><th>Тема из этой главы</th><th>Где в основной книге</th><th>Что важно</th></tr></thead>
+        <tbody>
+          <tr><td>JWT: состав, подпись, <code>alg</code>/<code>typ</code>/<code>kid</code>, OAuth 2.0 и OpenID Connect</td>
+            <td>«Backend на .NET», глава 41 «Аутентификация: JWT, OAuth 2.0 и OpenID Connect»</td>
+            <td>важна вся глава</td></tr>
+          <tr><td>Требования, политики, обработчики авторизации и <code>context.Resource</code></td>
+            <td>«Backend на .NET», глава 42 «Авторизация: роли, claims, политики и ресурсы»</td>
+            <td>важна вся глава</td></tr>
+          <tr><td>OWASP Top 10 в .NET: IDOR, утечка секретов в логи и ответы</td>
+            <td>«Backend на .NET», глава 43 «OWASP Top 10 в .NET: что реально делать»</td>
+            <td>разделы про доступ к чужим объектам и секреты</td></tr>
+          <tr><td>Что отвечает шлюз снаружи: маршруты, BFF, кто что проверяет</td>
+            <td><a href="ms09-gateway-discovery.html">глава 9 этого раздела</a></td>
+            <td>раздел про обязанности шлюза</td></tr>
+          <tr><td>Логи и трейсы: чем маскировать заголовок <code>Authorization</code></td>
+            <td>«Backend на .NET», глава 21 «Логирование и наблюдаемость»</td><td>раздел про секреты в логах</td></tr>
+        </tbody>
+      </table>
+      <p>Сам раздел «проброс и обмен токена по цепочке микросервисов» (passthrough против token exchange) в
+        основной книге целиком не разобран — он живёт здесь, в этой главе. Стенды основной книги по теме:
+        <code>scripts/probe/JwtProbe</code> (<code>alg</code>/<code>typ</code>/<code>kid</code>) и
+        <code>scripts/probe/AuthzProbe</code> (требования и обработчики).</p>
+    </div>
+
+    <div class="pager">
+      <a href="ms11-rollout.html">← <span class="sp">Глава 11. Выкатка без простоя и миграции данных</span></a>
+      <a href="ms13-component-tests.html"><span class="sp">Глава 13. Тестирование микросервисов: компонентные тесты</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
+

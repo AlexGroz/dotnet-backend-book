@@ -1078,6 +1078,34 @@ bash scripts/probe/RolloutProbe/run.sh
    доработал 5 из 5 без повторов; аварийная смерть без подтверждения → сообщение вернулось (повторов 1, в
    очереди 3).
 
+## Токены доступа: шлюз, проброс против обмена, 401 против 403
+
+```bash
+bash scripts/probe/AccessTokenProbe/run.sh
+```
+
+Двенадцать проверок, глава 12 «Безопасность: токены доступа и контекст пользователя». Три настоящих
+Kestrel-хоста (`gateway`, `orders`, `billing`) и «STS» с HMAC-подписью;
+`Microsoft.AspNetCore.Authentication.JwtBearer` 8.0.8 из локального кеша NuGet:
+
+1. Шлюз без токена — `401`; с токеном, подписанным чужим ключом, — `401`.
+2. По умолчанию `JwtSecurityTokenHandler` переименовывает `sub` в
+   `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier` (типы claim'ов:
+   `nameidentifier, scope, exp, iss, aud`); с `options.MapInboundClaims = false` `sub` читается как есть.
+3. Пользовательский токен (`aud=gateway`, `scope=checkout`) проходит цепочку `шлюз → orders → billing`:
+   `200`, `{"sub":"user-42","billing":200}`.
+4. Пасс-тру: тот же токен в `orders` (`aud=orders-api`) — `401`.
+5. Token exchange: токен `aud=orders-api` принимается (`200`, `"billing":200`); `billing` отвергает
+   пользовательский токен (`401`) и принимает свой (`aud=billing-api`, `scope=billing.write`) —
+   `{"charged":true,"sub":"user-42"}`.
+6. Токен без скоупа и токен с чужим скоупом — `403` (а не `401`): аутентификация есть, прав нет.
+7. Подделанный заголовок `X-User-Id: 999` принимается незащищённым эндпоинтом (`{"user":"999"}`);
+   сервис, проверяющий подпись, чужой ключ при верной аудитории отвергает (`401`).
+
+Не проверялось стендом: настоящий OAuth 2.0 / OpenID Connect (роль STS играет сам стенд), refresh-токены,
+mTLS и сетевые политики, аудит и маскирование `Authorization` в логах.
+
+
 
 
 
