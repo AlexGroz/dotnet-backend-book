@@ -138,6 +138,7 @@ public async Task&lt;string&gt; GetAsync(string url, CancellationToken ct)
     </div>
     <div class="codewrap">
       <pre><code class="language-csharp">// ── Шаг 1. Регистрация: один раз при старте приложения ─────────────────────
+// именованный клиент №1: ключ "payments" — адрес и таймаут только для него
 builder.Services.AddHttpClient("payments", c =&gt;
 {
     c.BaseAddress = new Uri("https://payments.example.com");   // 1) куда ходим
@@ -145,17 +146,30 @@ builder.Services.AddHttpClient("payments", c =&gt;
 })
 .AddStandardResilienceHandler();                               // 3) ретраи + circuit breaker
 
+// именованный клиент №2: тот же реестр, другой ключ — "orders"
+builder.Services.AddHttpClient("orders", c =&gt;
+{
+    c.BaseAddress = new Uri("https://orders.example.com");     // свой адрес у второго клиента
+    c.Timeout = TimeSpan.FromSeconds(2);                       // и свой, более строгий таймаут
+});
+
 // ── Шаг 2. Использование: клиент приходит от фабрики, а не от new ──────────
 public sealed class PaymentClient(IHttpClientFactory factory)  // 4) фабрику внедрили
 {
     public async Task&lt;PaymentStatus&gt; GetAsync(Guid id, CancellationToken ct)                         // типизированный ответ
     {
-        using var client = factory.CreateClient("payments");   // 5) клиент на этот вызов
+        using var client = factory.CreateClient("payments");   // 5) клиент на этот вызов — по ключу "payments"
 
         return await client.GetFromJsonAsync&lt;PaymentStatus&gt;($"/payments/{id}", ct)!;  // 6) запрос
     }
 }</code></pre>
     </div>
+    <p>Одна фабрика — один <strong>реестр клиентов по ключу-имени</strong>: «payments» и «orders» живут
+      рядом, у каждого свой адрес и таймаут, а потребитель просит нужный строкой —
+      <code>factory.CreateClient("payments")</code>. Это та же идея, что и в разминке с
+      <code>NotificationFactory.Create("sms")</code>, только фабрика к тому же сама управляет ресурсами:
+      обработчики и пул соединений — её, <code>using</code> вокруг клиента освобождает только лёгкую
+      обёртку.</p>
     <div class="box note">
       <span class="t">Что такое «ретраи» и «circuit breaker» в строке 3</span>
       <p><code>AddStandardResilienceHandler()</code> добавляет к клиенту готовый набор политик
