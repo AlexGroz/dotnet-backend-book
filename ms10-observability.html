@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 10 · Наблюдаемость распределённой системы</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -16,49 +19,281 @@
   <div class="chapter">
     <div class="part">Микросервисы · Часть IV. Вход и эксплуатация</div>
     <h1>Глава 10. Наблюдаемость распределённой системы</h1>
-    <p class="sublead">Заглушка. Логи, метрики, трейсы и корреляция уже разобраны в разделе .NET; здесь будет
-      добавлено то, что появляется только при нескольких сервисах: как собрать один запрос из пяти логов и
-      как понять, что «медленно» — это чей-то сосед.</p>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Пользователь говорит „сайт медленный“. В цепочке три сервиса и очередь. С чего
+        начнёте и как найдёте, кто именно тормозит?»</p>
+      <p><strong>Фокус ответа:</strong> сигналов три — логи, метрики и трейсы, и связывает их один trace-id:
+        сначала находим медленный спан в трейсе, потом по тому же trace-id подтягиваем логи и метрики нужного
+        сервиса; «виновник» — тот спан, у которого своё время меньше, чем время ожидания внутри него.
+        <em>(Антипаттерн, на котором сыплются: «у каждого сервиса свой request-id — потом сопоставим по
+          времени»)</em></p>
+    </div>
+    <p class="sublead">В одном сервисе логи и метрики работают сами по себе. Как только сервисов становится
+      несколько, «посмотреть логи» перестаёт отвечать на вопрос «где тормозит». Глава — про то, что связывает
+      сигналы между сервисами: один trace-id на цепочку, W3C <code>traceparent</code>, спаны, метрики и
+      health-пробы. С прогоном: три сервиса в одном процессе, шесть спанов одного запроса.</p>
     <p><span class="tag core">основная глава</span></p>
 
+    <h2>Почему «посмотреть логи» больше не работает</h2>
+    <p>Один запрос пользователя теперь — это несколько записей в разных логах: шлюз принял, заказы оформили,
+      биллинг списал. И это ещё не всё:</p>
+    <ul>
+      <li><strong>записей много</strong> — сервисов и реплик несколько, у каждого свой поток логов;</li>
+      <li><strong>часы разные</strong> — свести по времени на разных машинах точно не получится;</li>
+      <li><strong>непонятно, что чьё</strong> — без общего идентификатора строку «списание выполнено» не привязать
+        к конкретному заказу.</li>
+    </ul>
+    <p>Ответ отрасли — три сигнала и <strong>один идентификатор, который проходит через все сервисы</strong>:
+      trace-id. Он приезжает по проводу в стандартном заголовке <code>traceparent</code>, его же кладут в scope
+      логов и в теги метрик. Дальше идут <strong>трейсы</strong> (один запрос — дерево спанов), <strong>логи</strong>
+      (где именно и что случилось) и <strong>метрики</strong> (сколько таких запросов и как быстро).</p>
+
+    <h2>Один trace на цепочку: что реально идёт по проводу</h2>
+    <p>Прогон <code>scripts/probe/ObservabilityProbe/run.sh</code> (15 проверок, .NET 8, OpenTelemetry SDK
+      1.20) поднимает три настоящих Kestrel-хоста в одном процессе: <code>gateway</code> → <code>orders</code>
+      → <code>billing</code>, и делает один запрос <code>GET /checkout</code>. Результат в трейсе:</p>
+    <ul>
+      <li><strong>один trace на всю цепочку</strong> — у всех спанов запроса одинаковый <code>TraceId</code>
+        (в прогоне <code>42d21d8d270df41fa272545098d5abac</code>);</li>
+      <li><strong>шесть спанов</strong>: три серверных (<code>/checkout</code>, <code>/order</code>,
+        <code>/charge</code>) и три клиентских (внешний вызов, <code>gateway → orders</code>,
+        <code>orders → billing</code>).</li>
+    </ul>
+    <p>В листовой сервис <code>billing</code> приходит заголовок W3C Trace Context — те самые четыре части,
+      которые видно в прогоне:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">00-3276eb9cf408f10197ee9de0602cc107-e2bb3266abcd1706-01
+ │  └────────── trace-id: 32 hex ───────┘ └─ parent span-id ─┘ └─ flags: 01 = sampled</code></pre>
+    </div>
+    <p>Проверено там же: <code>parent-id</code> из <code>traceparent</code> совпадает с <code>SpanId</code>
+      клиентского спана вызова <code>orders → billing</code> (в прогоне оба — <code>e2bb3266abcd1706</code>).
+      То есть лист знает не только «какой trace», но и чей конкретно вызов он обслуживает — из этого и
+      собирается дерево.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// один и тот же блок в каждом сервисе: свой источник и две инструментации
+builder.Services.AddOpenTelemetry()                                  // SDK наблюдаемости
+    .WithTracing(tracing => tracing                                  // включаем трассировку
+        .AddSource("demo.orders")                                    // свой ActivitySource сервиса
+        .AddAspNetCoreInstrumentation()                              // спаны входящих HTTP-запросов
+        .AddHttpClientInstrumentation()                              // спаны исходящих HTTP-вызовов
+        .AddOtlpExporter());                                         // отправка в коллектор (в прогоне — свой процессор)</code></pre>
+    </div>
     <div class="box note">
-      <span class="t">Что здесь будет</span>
-      <ul>
-        <li>Три столпа применительно к распределённой системе: агрегация логов, метрики на сервис,
-          распределённая трассировка.</li>
-        <li>Корреляция: идентификатор запроса, который проходит через все сервисы, и что делать с чужими
-          запросами (без трейса).</li>
-        <li>Как выглядит «виновный» в трассировке: собственное время сервиса против времени ожидания
-          соседа.</li>
-        <li>Алерты, которые не шумят: SLO и бюджет ошибок вместо «CPU выше 80».</li>
-      </ul>
+      <span class="t">Почему в прогоне спанов ровно шесть</span>
+      <p>Внешний вызов, <code>gateway</code>, <code>orders</code> и <code>billing</code> дают по спану на каждую
+        сторону вызова: серверный спан создаёт ASP.NET Core-инструментация, клиентский — инструментация
+        <code>HttpClient</code>. Рукописного кода для этого не нужно, если <code>HttpClient</code> взят из DI
+        (<code>IHttpClientFactory</code>) и запрос идёт через него.</p>
     </div>
 
-    <h2>Читать сейчас</h2>
-    <table>
-      <thead><tr><th>Тема</th><th>Где ответ</th></tr></thead>
-      <tbody>
-        <tr><td>Структурные логи, scope, корреляция, трейсы</td>
-          <td><a href="ch21-logging.html">глава 21 «Логирование»</a> — три столпа, провайдеры, OpenTelemetry,
-            чек-лист готовности к инциденту</td></tr>
-        <tr><td>Метрики и гистограммы, профилирование</td>
-          <td><a href="ch22-measurements.html">глава 22 «Измерения»</a></td></tr>
-        <tr><td>Health-пробы и что они на самом деле проверяют</td>
-          <td><a href="ch29-scaling.html">глава 29 «Масштабирование»</a></td></tr>
-        <tr><td>Мониторинг очередей и брокеров</td>
-          <td><a href="mq05-operations-monitoring.html">глава 5 RabbitMQ</a>,
-            <a href="kf05-operations-retention.html">глава 5 Kafka</a></td></tr>
-        <tr><td>Мониторинг PostgreSQL</td>
-          <td><a href="sql33-monitoring.html">глава 33 SQL</a></td></tr>
-      </tbody>
-    </table>
+    <h2>Виновник виден по разнице спанов</h2>
+    <p>Спан сервиса включает в себя всё, что сервис ждал: если <code>orders</code> 60 мс из своих 62 мс ждал
+      <code>billing</code>, то виноват не <code>orders</code>. В прогоне это видно двумя числами одного trace:</p>
+    <ul>
+      <li>серверный спан <code>/order</code> — <strong>62,6 мс</strong> (всё, что заняло обслуживание запроса);</li>
+      <li>клиентский спан <code>/charge</code> внутри него — <strong>24,2 мс</strong> (ожидание соседа).</li>
+    </ul>
+    <p>Разница — собственное время сервиса; если же доля клиентского спана близка к длительности
+      серверного, идти надо в соседа (и дальше по цепочке) — пока не найдётся лист, у которого ждать некого.</p>
+
+
+    <h2>Лог и trace: как они связываются</h2>
+    <p>Сами по себе спаны не говорят, <em>что</em> сервис делал. Trace-id должен попасть в каждую запись лога.
+      В .NET это делает <code>LoggerFactory</code>: он добавляет в scope логов поля текущего спана, если
+      включить <code>ActivityTrackingOptions</code>. Проверено прогоном в обе стороны:</p>
+    <ul>
+      <li>по умолчанию — <strong>0 записей</strong> из 40 несут trace-id в scope;</li>
+      <li>после настройки — <strong>28 записей из 40</strong> (остальные — записи вне запроса) содержат
+        <code>TraceId=&lt;hex&gt;</code> и <code>SpanId=&lt;hex&gt;</code> в том же scope.</li>
+    </ul>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// trace-id и span-id в scope логов: без этой строки в записях их нет
+builder.Services.Configure&lt;LoggerFactoryOptions&gt;(o =&gt;       // настройки фабрики логгеров
+    o.ActivityTrackingOptions = ActivityTrackingOptions.TraceId | ActivityTrackingOptions.SpanId);   // что добавлять в scope
+
+// в обработчике отдельный scope не нужен — id уже в scope записи
+logger.LogInformation("списание выполнено");                  // запись уйдёт с TraceId и SpanId</code></pre>
+    </div>
+    <p>Тогда поиск выглядит так: в трейсе нашли медленный спан → взяли его <code>TraceId</code> → отфильтровали
+      логи сервиса по этому id. Без общего id пришлось бы сопоставлять по времени — а часы у машин разные.</p>
+
+    <h2>Метрики: счётчик с тегом и длина очереди</h2>
+    <p>Трейс отвечает на вопрос «где болит именно этот запрос», метрика — «сколько таких и что с ними
+      происходит». В прогоне проверены две формы:</p>
+    <ul>
+      <li><strong>счётчик с тегом</strong> <code>orders.created</code>: после одного <code>GET /checkout</code>
+        пришло измерение <code>1</code> с тегом <code>service=orders</code>;</li>
+      <li><strong>observable-gauge</strong> <code>queue.length</code>: в очередь положили 50 сообщений — снятие
+        показало <strong>50</strong>, разобрали — <strong>0</strong>.</li>
+    </ul>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// метрика: счётчик с тегом и gauge длины очереди
+using var meter = new Meter("demo.metrics");                         // свой Meter на процесс
+var ordersCreated = meter.CreateCounter&lt;long&gt;("orders.created");    // счётчик оформленных заказов
+ordersCreated.Add(1, new KeyValuePair&lt;string, object?&gt;("service", "orders"));   // +1 с тегом сервиса
+var queue = new ConcurrentQueue&lt;int&gt;();                             // очередь сообщений
+var queueGauge = meter.CreateObservableGauge("queue.length", () =&gt; queue.Count);   // длина очереди при опросе</code></pre>
+    </div>
+    <p>Длина очереди — тот самый «лаг», только измеренный без брокера: сколько сообщений ждут обработки прямо
+      сейчас. У брокеров та же метрика называется lag и считается по-своему: у Kafka — разница между
+      записанным и закоммиченным оффсетом, у RabbitMQ — число готовых и неподтверждённых сообщений
+      (подробно: <a href="kf05-operations-retention.html">Kafka, глава 5</a> и
+      <a href="mq05-operations-monitoring.html">RabbitMQ, глава 5</a>).</p>
+
+    <h2>Health: liveness и readiness отвечают на разные вопросы</h2>
+    <p>Третья часть наблюдаемости — не «что было», а «можно ли слать трафик». Ответов два, и путать их дорого:</p>
+    <ul>
+      <li><strong>liveness</strong> — «процесс жив» (в прогоне проверка <code>self</code> с тегом
+        <code>live</code>); если она падает, платформа перезапускает экземпляр;</li>
+      <li><strong>readiness</strong> — «готов принимать запросы» (проверка <code>billing</code> с тегом
+        <code>ready</code>): сервис <code>orders</code> опрашивает соседа и, пока тот не отвечает, трафик
+        получать не должен.</li>
+    </ul>
+    <div class="codewrap">
+      <pre><code class="language-csharp">health.AddCheck("self", () =&gt; HealthCheckResult.Healthy("процесс отвечает"), tags: new[] { "live" });   // liveness: жив ли процесс
+health.AddAsyncCheck("billing", async ct =&gt;                          // readiness: отвечает ли сосед
+{
+    using var client = new HttpClient { Timeout = TimeSpan.FromMilliseconds(500) };
+    var response = await client.GetAsync(billingUrl + "/ping", ct);
+    return response.IsSuccessStatusCode
+        ? HealthCheckResult.Healthy("сосед отвечает")
+        : HealthCheckResult.Unhealthy("сосед ответил " + (int)response.StatusCode);
+}, tags: new[] { "ready" });</code></pre>
+    </div>
+    <p>Результат прогона: пока <code>billing</code> поднят, обе проверки — <code>Healthy</code>. После остановки
+      <code>billing</code> liveness остаётся <code>Healthy</code>, а readiness становится
+      <code>Unhealthy</code> с причиной «сосед недоступен: HttpRequestException». Ровно так балансировщик и
+      должен перестать слать трафик в <code>orders</code>, не перезапуская его.</p>
+    <div class="box warn">
+      <span class="t">Readiness не должна проверять лишнего</span>
+      <p>Если в readiness положить проверку «процесс жив и CPU в норме», сервис будет «готов» при мёртвом
+        соседе. Если в liveness положить «сосед отвечает» — платформа начнёт перезапускать здоровые
+        экземпляры из-за чужой поломки. Правило: liveness — только про себя, readiness — про зависимости,
+        без которых запрос не обслужить.</p>
+    </div>
+
+
+    <h2>Пять ошибок</h2>
+    <ol>
+      <li><strong>Свой request-id в каждом сервисе.</strong> Тогда «склеить» запрос можно только по времени, а
+        часы у машин разные. Нужен один trace-id и стандартный <code>traceparent</code> — его понимают
+        инструментации всех языков.</li>
+      <li><strong>Трассировка без логов.</strong> Спан скажет «<code>/order</code> 62,6 мс», но не скажет, на
+        каком шаге сервис потратил остаток. И наоборот: логи без trace-id в scope — поток строк, который не
+        привязать к запросу (в прогоне без настройки — 0 из 40 записей с trace-id).</li>
+      <li><strong>Readiness, которая проверяет только себя.</strong> Сервис «готов», трафик идёт, запросы
+        падают на недоступном соседе. Проверка готовности должна включать зависимости, без которых запрос не
+        обслужить (в прогоне readiness падает ровно тогда, когда <code>billing</code> остановлен).</li>
+      <li><strong>Высокая кардинальность тегов метрик.</strong> <code>service=orders</code> — хорошо,
+        <code>orderId=…</code> в теге метрики — плохо: каждая комбинация создаёт свой ряд, и метрика
+        превращается в базу данных.</li>
+      <li><strong>Алерты по сырому CPU вместо SLO.</strong> «CPU выше 80 %» шумит и не отвечает на вопрос
+        «пользователю плохо?». Сигнал для дежурного — нарушение цели по ошибкам и задержке, а не догадка о
+        причине.</li>
+    </ol>
 
     <h2>Что спросят</h2>
-    <ul>
-      <li>Как найти, какой из пяти сервисов тормозит, если пользователь говорит «сайт медленный»?</li>
-      <li>Чем метрика отличается от лога и что из них делает трейс?</li>
-      <li>Какие метрики вы бы повесили на очередь, чтобы понять, что потребитель не успевает?</li>
-    </ul>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем метрика отличается от лога и что из них делает трейс?»</strong> — метрика — число с
+        тегами, агрегируемое по времени (<code>orders.created</code>, <code>queue.length</code>); лог —
+        событие с текстом и scope; трейс — дерево спанов одного запроса. Связывает их trace-id: он приезжает
+        в <code>traceparent</code>, попадает в scope логов и в теги метрик.</li>
+      <li><strong>«Что несёт заголовок <code>traceparent</code>?»</strong> — версию, trace-id (32 hex),
+        parent span-id (16 hex) и флаги; в прогоне целиком
+        <code>00-3276eb9cf408f10197ee9de0602cc107-e2bb3266abcd1706-01</code>, где flags <code>01</code> —
+        «сэмплировать». <code>parent-id</code> равен <code>SpanId</code> клиентского спана вызова.</li>
+      <li><strong>«Чем liveness отличается от readiness?»</strong> — liveness: жив ли процесс (падение —
+        перезапуск); readiness: можно ли принимать трафик (учитывает зависимости). В прогоне при остановленном
+        соседе liveness остаётся <code>Healthy</code>, readiness становится <code>Unhealthy</code>.</li>
+      <li><strong>«Какие метрики повесите на очередь, чтобы понять, что потребитель не успевает?»</strong> —
+        длина очереди (в прогоне gauge <code>queue.length</code>: 50 до разбора, 0 после) и лаг брокера
+        (у Kafka — разница записанного и закоммиченного оффсета; у RabbitMQ — готовые и неподтверждённые
+        сообщения). Растут обе — потребитель не справляется.</li>
+    </ol>
+
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Пользователь говорит „медленно“, а в трейсе цепочка из шести спанов. Как найти
+        виновника?»</strong> <span class="tag lead">Middle</span> — сравнить длительность серверного спана
+        с длительностью клиентского спана внутри него: в прогоне <code>/order</code> — 62,6 мс, а
+        <code>/charge</code> внутри — 24,2 мс; идём в тот спан, который съел больше всего времени.
+        <br><em>Добивка:</em> «а если медленных спанов много и они из разных запросов?» — ждут ответа про
+        агрегацию по метрикам: смотреть распределение (p95/p99) по эндпоинту, а трейс открывать как пример.</li>
+      <li><strong>«Сервис отдаёт 200, но данные неверные. Что вы добавите в наблюдаемость?»</strong>
+        <span class="tag lead">Middle</span> — лог с trace-id в scope на каждом шаге и метрику «сколько
+        обработано», чтобы отличать «запрос прошёл» от «запрос сделал то, что нужно»; health-пробы тут не
+        помогут — они про доступность, а не про правильность.
+        <br><em>Добивка:</em> «как не утонуть в объёме логов?» — ждут ответа про уровни логирования и
+        структурные поля (trace-id, критерии поиска), а не про «побольше печати».</li>
+      <li><strong>«Readiness проверяет соседа, и сосед лёг. Что произойдёт с системой?»</strong>
+        <span class="tag core">Senior</span> — все реплики сервиса одновременно станут
+        <code>Unhealthy</code> и уйдут из балансировки, то есть отказ соседа станет отказом сервиса. Это
+        осознанный выбор (не отдавать ошибки), но его надо ограничить: зависимость с коротким таймаутом,
+        кэш/деградация вместо полного отказа.
+        <br><em>Добивка:</em> «как заметить, что сломалась не зависимость, а сама проверка?» — ждут ответа
+        про отдельный сигнал «зависимость деградировала» (метрика, алерт), а не про readiness как
+        единственный индикатор.</li>
+      <li><strong>«В трейсе один trace, но у двух сервисов разные trace-id — как такое возможно?»</strong>
+        <span class="tag core">Senior</span> — где-то теряется контекст: запрос ушёл не через
+        инструментированный <code>HttpClient</code> (свой сокет, новый <code>HttpClient</code> мимо фабрики),
+        либо заголовок <code>traceparent</code> вырезан прокси/шлюзом, либо сервис не слушает входящий
+        контекст (нет инструментации). Проверять начинают с того места, где trace распался.
+        <br><em>Добивка:</em> «что делать с чужими вызовами без traceparent?» — ждут ответа, что сервер
+        создаёт новый trace (он станет корневым), и это нормально; важно, чтобы свой trace-id он всё равно
+        положил в логи.</li>
+    </ol>
+
+
+    <div class="box note">
+      <span class="t">Что здесь проверено, а что нет</span>
+      <p>Проверено прогоном <code>bash scripts/probe/ObservabilityProbe/run.sh</code> — 15 проверок на .NET 8
+        с OpenTelemetry SDK 1.20 (три настоящих Kestrel-хоста в одном процессе): один trace на цепочку из
+        трёх сервисов; шесть спанов (3 серверных + 3 клиентских); <code>traceparent</code> формата W3C с тем
+        же trace-id; <code>parent-id</code> = <code>SpanId</code> клиентского спана
+        <code>orders → billing</code>; серверный спан <code>/order</code> включает ожидание
+        <code>/charge</code> (62,6 мс против 24,2 мс); trace-id в scope логов — 0 из 40 записей без настройки
+        и 28 из 40 после <code>ActivityTrackingOptions</code>; счётчик <code>orders.created</code> с тегом
+        <code>service=orders</code>; gauge <code>queue.length</code> 50 → 0; liveness остаётся
+        <code>Healthy</code>, readiness становится <code>Unhealthy</code> после остановки соседа.</p>
+      <p>Не проверялось стендом: экспорт в настоящий OTLP-коллектор (в прогоне спаны собирает свой процессор
+        в памяти), сэмплирование и хвостовой сэмплер, брокерский lag (Kafka/RabbitMQ — только ссылки на
+        главы), алерты по SLO и стоимость хранения логов — это архитектурные рекомендации, а не результат
+        прогона.</p>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Для закрепления в основной книге</span>
+      <p>Глава самодостаточна, но механика логирования, метрик и health-проб разобрана подробно там:</p>
+      <table>
+        <thead><tr><th>Тема из этой главы</th><th>Где в основной книге</th><th>Что важно</th></tr></thead>
+        <tbody>
+          <tr><td>Структурные логи, scope, корреляция, три столпа, OpenTelemetry</td>
+            <td>«Backend на .NET», глава 21 «Логирование и наблюдаемость»</td><td>важна вся глава</td></tr>
+          <tr><td>Метрики, гистограммы, p95/p99, профилирование</td>
+            <td>«Backend на .NET», глава 22 «Измерения и профилирование»</td><td>важна вся глава</td></tr>
+          <tr><td>Health-пробы, прогрев, readiness и дренаж трафика</td>
+            <td>«Backend на .NET», глава 29 «Масштабирование и отказоустойчивость»</td>
+            <td>разделы про health-пробы и корректную остановку</td></tr>
+          <tr><td>Мониторинг очередей RabbitMQ: готовые, неподтверждённые, память</td>
+            <td>«RabbitMQ», глава 5 «Эксплуатация: мониторинг, память и кластер»</td><td>важна вся глава</td></tr>
+          <tr><td>Лаг потребителя и retention в Kafka</td>
+            <td>«Kafka», глава 5 «Эксплуатация: retention, compaction, lag и мониторинг»</td><td>важна вся глава</td></tr>
+          <tr><td>Мониторинг PostgreSQL: pg_stat_activity, блокировки, bloat</td>
+            <td>«SQL и PostgreSQL», глава 33 «Мониторинг и эксплуатация»</td><td>важна вся глава</td></tr>
+          <tr><td>Request-id и <code>traceparent</code> на стороне HTTP</td>
+            <td>«Backend на .NET», глава 21 (раздел про идентификатор запроса)</td>
+            <td>раздел про X-Request-Id и traceparent</td></tr>
+        </tbody>
+      </table>
+      <p>Сам раздел «наблюдаемость распределённой системы» (один trace на цепочку сервисов) в основной книге
+        целиком не разобран — он живёт здесь, в этой главе.</p>
+    </div>
 
     <div class="pager">
       <a href="ms09-gateway-discovery.html">← <span class="sp">Глава 9. Вход и обнаружение: шлюз, BFF и реестр сервисов</span></a>
@@ -66,5 +301,7 @@
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>
+

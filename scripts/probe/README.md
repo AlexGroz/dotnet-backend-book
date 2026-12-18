@@ -1025,4 +1025,32 @@ bash scripts/probe/ShutdownProbe/run.sh
 Вывод для главы: `ShutdownTimeout` обязан быть больше типовой длительности транзакции; по коду выхода
 (в обоих случаях `0`) потерю незафиксированной транзакции не увидеть.
 
+## Наблюдаемость: один trace на цепочку из трёх сервисов
+
+```bash
+bash scripts/probe/ObservabilityProbe/run.sh
+```
+
+Пятнадцать проверок, глава 10 «Наблюдаемость распределённой системы». Поднимает три настоящих Kestrel-хоста
+в одном процессе (`gateway` → `orders` → `billing`), OpenTelemetry SDK 1.20 из локального кеша NuGet
+(`dotnet restore --source "$HOME/.nuget/packages"`), instrumentation ASP.NET Core и HttpClient; спаны
+собирает свой `BaseProcessor<Activity>`:
+
+1. Один запрос `GET /checkout` даёт **один trace** и **шесть спанов**: 3 серверных (`/checkout`, `/order`,
+   `/charge`) и 3 клиентских.
+2. В `billing` приходит `traceparent` формата W3C
+   (`00-3276eb9cf408f10197ee9de0602cc107-e2bb3266abcd1706-01`), его `parent-id` равен `SpanId` клиентского
+   спана вызова `orders → billing`.
+3. Серверный спан `/order` включает ожидание соседа: 62,6 мс против 24,2 мс у клиентского спана `/charge`.
+4. Логи: без `ActivityTrackingOptions` trace-id в scope нет (0 из 40 записей), после
+   `ActivityTrackingOptions.TraceId | SpanId` — 28 из 40 записей несут `TraceId` и `SpanId` в scope.
+5. Метрики: счётчик `orders.created` получает `1` с тегом `service=orders`; observable-gauge
+   `queue.length` показывает 50 до разбора очереди и 0 после.
+6. Health: liveness (`self`, тег `live`) остаётся `Healthy`, readiness (`billing`, тег `ready`) становится
+   `Unhealthy` с причиной «сосед недоступен: HttpRequestException» после остановки `billing`.
+
+Особенность прогона: три хоста в одном процессе — каждый провайдер OpenTelemetry видит все источники,
+поэтому спаны собираются в словарь по `SpanId` (без дедупликации было бы по три копии каждого спана).
+
+
 
