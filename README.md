@@ -125,7 +125,7 @@
 - **Раздел Kafka:** готовы все 6 глав.
 - **Раздел Docker:** готовы главы 1–8 и 18, у глав 9–17 есть план.
 - **Раздел «Паттерны»:** готовы все 16 глав.
-- **Раздел «Микросервисы»:** готовы главы 1–14, глава 15 — заглушка.
+- **Раздел «Микросервисы»:** написан целиком — все 15 глав.
 
 Остальные главы — заготовки с планом, наполняются постепенно в порядке следования.
 
@@ -185,6 +185,7 @@ bash scripts/probe/RolloutProbe/run.sh            # Expand-Contract, Blue-Green,
 bash scripts/probe/AccessTokenProbe/run.sh        # шлюз → orders → billing: проброс против token exchange, 12 проверок
 bash scripts/probe/ComponentTestProbe/run.sh      # компонентный тест: WebApplicationFactory + Testcontainers, 8 проверок
 bash scripts/probe/ChassisProbe/run.sh            # шасси на два сервиса + конфигурация и ретраи, 10 проверок
+bash scripts/probe/MsCaseProbe/run.sh             # сквозной разбор: цепочка, Литтл, ретраи, доступность, очередь, 15 проверок
 bash scripts/probe/ShutdownProbe/run.sh           # ShutdownTimeout против транзакции: откат или коммит, 4 проверки
 ```
 
