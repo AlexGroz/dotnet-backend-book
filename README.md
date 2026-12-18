@@ -179,6 +179,8 @@ bash scripts/probe/LogParseProbe/run.sh           # разбор лога 200 00
 bash scripts/probe/PeriodicTimerProbe/run.sh      # PeriodicTimer: период, пропуск тиков, отмена, 16 проверок
 bash scripts/probe/replication/run.sh             # репликация PG: streaming, отставание, sync, promote, 11 проверок
 bash scripts/probe/pgbouncer/run.sh               # PgBouncer: 5 клиентов → 2 соединения, ловушки, 7 проверок
+bash scripts/probe/CancelProbe/run.sh             # отмена запроса, обрыв соединения, idle in transaction, 11 проверок
+bash scripts/probe/ShutdownProbe/run.sh           # ShutdownTimeout против транзакции: откат или коммит, 4 проверки
 ```
 
 Дословные цитаты из спецификаций (чтобы не пересказывать по памяти):
