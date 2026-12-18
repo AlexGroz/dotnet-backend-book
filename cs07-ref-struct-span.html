@@ -207,6 +207,25 @@ Func&lt;int&gt; f = () =&gt; line.Length;             // ошибка компи
         внутри метода берите <code>AsSpan()</code> — так делают почти всегда.</p>
     </div>
 
+    <h2>Цена и выигрыш в цифрах</h2>
+    <p>Числа — из прогона <code>scripts/probe/LogParseProbe/run.sh</code> (12 проверок, .NET 8; разбор описан в
+      главе 7 .NET-раздела): лог 9,7 МБ, 200 000 строк вида <code>… INFO sensor=123 temp=73.5</code>.</p>
+    <ul>
+      <li><strong>Наивный разбор</strong> (<code>File.ReadAllLines</code> + <code>Split</code>):
+        <strong>77,2 МБ</strong> аллокаций и 132 мс на 9,7 МБ файла.</li>
+      <li><strong>Тот же разбор по <code>ReadOnlySpan&lt;byte&gt;</code></strong> поверх буфера из
+        <code>ArrayPool</code>: <strong>0 Б</strong> и 39 мс — ответ совпал до последнего знака.</li>
+      <li><strong><code>ReadOnlyMemory&lt;byte&gt;</code></strong> (файл целиком, «переносимое» окно) тоже
+        разбирает за 0 Б и 42 мс — но само окно живёт в арендованном буфере: <code>Rent(10 200 000)</code> даёт
+        массив <code>16 777 216</code> Б (округление до степени двойки), а повторная аренда того же размера — это
+        уже <code>0 Б</code> и тот же экземпляр.</li>
+      <li><strong><code>stackalloc</code></strong>: 1000 разборов в стековом буфере — <code>0 Б</code>. Бокс
+        <code>int</code>, для сравнения, стоит <code>24 Б</code> за раз.</li>
+    </ul>
+    <p>Отсюда и правило главы: <code>Span</code> — для разбора внутри метода, <code>ReadOnlyMemory</code> — когда
+      окно должно пережить <code>await</code> или быть полем, а «прочитать файл целиком» — это буфер размером
+      с файл.</p>
+
     <h2>Когда <code>Span</code> действительно нужен</h2>
     <ul>
       <li><strong>Да:</strong> разбор текста и протоколов, работа с большими массивами, циклы с миллионами

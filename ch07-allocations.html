@@ -372,6 +372,59 @@ pipe         записей=200000  сумма=30016700000  аллокации=2
       <code>AdvanceTo</code> нужно вызывать на <em>каждой</em> итерации, иначе <code>PipeReader</code>
       заблокируется, ожидая освобождения буфера.</p>
 
+    <h2>Кейс: 200 000 строк лога — 77 МБ аллокаций или 0 Б</h2>
+    <p>Файл 9,7 МБ, 200 000 строк вида <code>2024-05-01T12:00:03.123Z INFO sensor=123 temp=73.5</code>.
+      Один и тот же разбор (сумма датчиков, сумма и максимум температур) тремя путями. Числа — из прогона
+      <code>scripts/probe/LogParseProbe/run.sh</code> (12 проверок, .NET 8), все три пути дали один ответ:
+      датчики <code>109830000</code>, температуры <code>11990000.000</code>, максимум <code>99.9</code>.</p>
+    <ul>
+      <li><strong>Наивный путь</strong> <code>File.ReadAllLines</code> + <code>Split(' ')</code> +
+        <code>Parse</code>: <strong>132 мс и 77,2 МБ</strong> аллокаций. Одна только <code>Split</code>-строка —
+        240 Б (массив и четыре подстроки).</li>
+      <li><strong>Байтовый путь</strong> (<code>FileStream</code> + <code>ArrayPool&lt;byte&gt;</code> порциями
+        по 64 КБ + <code>ReadOnlySpan&lt;byte&gt;</code> + <code>Utf8Parser</code>): <strong>39 мс и 0 Б</strong> на
+        чтение и разбор.</li>
+      <li><strong>Весь файл в памяти</strong> (<code>ReadOnlyMemory&lt;byte&gt;</code> поверх арендованного
+        буфера): <strong>42 мс</strong>, сам разбор — 0 Б. Но буфер стоит денег: <code>Rent(10 200 000)</code>
+        отдаёт массив <code>16 777 216</code> Б (округление вверх до степени двойки) и в первый раз
+        аллоцирует <code>16,8 МБ</code>. Повторная аренда того же размера — <code>0 Б</code> и тот же экземпляр;
+        пул переиспользует буферы 1, 2, 4, 8 и 16 МБ.</li>
+      <li><strong>Мелочи, которые видно в прогоне:</strong> <code>stackalloc</code> — 1000 разборов и
+        <code>0 Б</code>; бокс <code>int</code> — <code>24 Б</code> (и даже <code>GC.KeepAlive</code> на
+        <code>long</code> — это тот же бокс).</li>
+    </ul>
+    <p>Вывод: потоковый разбор порциями — бесплатный по памяти, а «прочитать файл целиком» — это буфер
+      размером в файл (и он живёт до возврата в пул). Чтение порциями — в разделе «Пулы» выше; сам разбор
+      строки по байтам — здесь:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// разбор одной строки лога по байтам: без строк, без Split
+static void ParseLine(ReadOnlySpan&lt;byte&gt; line, ref long sensorSum, ref double tempSum)
+{
+    var i = line.IndexOf("sensor="u8);                                  // начало поля датчика
+    if (i &gt;= 0)                                                        // поле «sensor=» найдено
+    {
+        var rest = line[(i + 7)..];                                     // остаток строки после «sensor=»
+        var end = rest.IndexOf((byte)' ');                              // до пробела
+        if (end &gt; 0 &amp;&amp; Utf8Parser.TryParse(rest[..end], out int sensor, out _))    // число прямо из байтов
+        {
+            sensorSum += sensor;                                        // копим сумму датчиков
+        }
+    }
+    var j = line.IndexOf("temp="u8);                                    // начало поля температуры
+    if (j &gt;= 0 &amp;&amp; Utf8Parser.TryParse(line[(j + 5)..], out double t, out _))  // температура из байтов
+    {
+        tempSum += t;                                                   // копим сумму температур
+    }
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Почему не <code>Split</code> и подстроки</span>
+      <p>Любой разбор, который сначала делает <code>string</code>, платит за каждую подстроку. Здесь разница —
+        77 МБ на 9,7 МБ файла (восьмикратный объём данных в куче): на потоке логов это работа GC, а не работа
+        с данными. Если же API требует <code>string</code> (например, ключ словаря — датчик), создавайте
+        строку только там, где она действительно нужна.</p>
+    </div>
+
     <h2>Исключения — не для управления потоком</h2>
     <p>Бросок исключения — <strong>дорогая</strong> операция: создаётся объект исключения (аллокация!) и
       собирается трассировка стека. Если этим обрабатывать <em>обычные</em> ситуации, платим и временем, и
