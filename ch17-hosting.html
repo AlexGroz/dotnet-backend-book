@@ -112,7 +112,7 @@ app.Run();                                          // запуск хоста �
         приложения»: читать очередь, обрабатывать пачки</td></tr>
     </table>
     <div class="codewrap">
-      <pre><code class="language-csharp">// scopes — фабрика scope вместо DbContext (гл. 15), log — логгер воркера
+      <pre><code class="language-csharp">// scopes — фабрика scope вместо DbContext (гл. 16), log — логгер воркера
 public sealed class ImportWorker(
     IServiceScopeFactory scopes,
     ILogger&lt;ImportWorker&gt; log) : BackgroundService
@@ -151,15 +151,71 @@ builder.Services.AddHostedService&lt;ImportWorker&gt;();</code></pre>
         <code>ExecuteAsync</code> не блокирует старт приложения.</li>
       <li><strong>Токен остановки</strong> (<code>stoppingToken</code>) приходит от хоста: в контейнере — по
         <code>SIGTERM</code>. Пока задача его слушает, остановка происходит быстро; если игнорировать —
-        хост подождёт <code>ShutdownTimeout</code> и убьёт процесс (гл. 28).</li>
+        хост подождёт <code>ShutdownTimeout</code> и убьёт процесс (гл. 29).</li>
       <li><strong>Исключение из <code>ExecuteAsync</code></strong> по умолчанию <strong>останавливает хост</strong>
         (<code>BackgroundServiceExceptionBehavior.StopHost</code>): фоновый сервис не должен падать молча.
         Поэтому «каждая итерация в своём try/catch», а не «весь цикл в одном».</li>
       <li><strong>Scope:</strong> фоновый сервис — singleton, поэтому scoped-сервисы (<code>DbContext</code>)
         берутся через <code>IServiceScopeFactory</code> на каждую единицу работы, иначе будет captive dependency
-        (гл. 15, паттерны гл. 4).</li>
+        (гл. 16, паттерны гл. 4).</li>
       <li><strong>Не <code>Task.Run</code> в контроллере</strong> и не <code>_ = …</code>: работа должна быть
-        зарегистрирована в хосте, чтобы её можно было остановить и увидеть её ошибки (C# гл. 10).</li>
+        зарегистрирована в хосте, чтобы её можно было остановить и увидеть её ошибки (C# гл. 20).</li>
+    </ul>
+
+    <h3>Опрос по расписанию: <code>PeriodicTimer</code></h3>
+    <p>Когда воркер не «крутится в цикле», а опрашивает что-то с заданным интервалом (датчики, чужие API),
+      паузу делает <code>PeriodicTimer</code>. Колбэка у него нет: тик — это <code>await</code>.
+      Всё, что ниже, — из прогона <code>scripts/probe/PeriodicTimerProbe</code> (16 проверок).</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// опрос по расписанию: тик — это await, а не колбэк
+public sealed class PollWorker(
+    IServiceScopeFactory scopes,
+    ILogger&lt;PollWorker&gt; log) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)          // главный цикл воркера
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));                    // период опроса — 5 секунд
+        while (!stoppingToken.IsCancellationRequested)                                   // пока хост не просит остановиться
+        {
+            try
+            {
+                await timer.WaitForNextTickAsync(stoppingToken);                         // ждём тик; отмена — исключением
+                await using var scope = scopes.CreateAsyncScope();                       // свой scope на итерацию
+                var db = scope.ServiceProvider.GetRequiredService&lt;AppDbContext&gt;();  // контекст из своего scope
+                await PollDevicesAsync(db, stoppingToken);                               // сама работа итерации
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) // штатная остановка хоста
+            {
+                break;                                                                   // выходим из цикла
+            }
+            catch (Exception ex)                                                         // ошибка итерации
+            {
+                log.LogError(ex, "опрос не удался — ждём следующего тика");              // хост не роняем
+            }
+        }
+    }
+}</code></pre>
+    </div>
+    <ul>
+      <li><strong>Тик — это ожидание.</strong> <code>WaitForNextTickAsync</code> возвращает
+        <code>ValueTask&lt;bool&gt;</code>, а не <code>Task</code>: у таймера один потребитель, и
+        <code>false</code> приходит только после <code>Dispose</code>. Ожидание не аллоцирует: 100 тиков —
+        <code>0 Б</code>.</li>
+      <li><strong>Первый тик — через период, а не сразу</strong> (период 20 мс: моменты 20, 41, 60, 80, 101 мс).
+        <code>Period</code> можно менять на ходу: после смены 1000 мс → 20 мс тики пошли 22, 41, 60 мс.</li>
+      <li><strong>Медленный обработчик не копит очередь тиков.</strong> Период 100 мс, работа 350 мс — за
+        1200 мс обработано 4 тика (без пропусков было бы 12): пропущенные тики не накапливаются, догонять
+        «долг» не придётся.</li>
+      <li><strong>Период не съезжает на длительность работы</strong> — в отличие от цикла с <code>Task.Delay</code>.
+        Десять итераций «пауза 50 мс + работа 30 мс»: <code>Task.Delay</code> — 809 мс,
+        <code>PeriodicTimer</code> с периодом 50 мс — 530 мс.</li>
+      <li><strong>Второй ожидающий — исключение</strong> (<code>InvalidOperationException</code>), и блокировать
+        ожидание нельзя: <code>GetAwaiter().GetResult()</code> на незавершённом <code>ValueTask</code> бросает то же
+        исключение. Отменённый <code>stoppingToken</code> даёт <code>TaskCanceledException</code> — поэтому
+        ожидание стоит внутри <code>try</code> с <code>catch (OperationCanceledException)</code>.</li>
+      <li><strong>Неверный период отклоняется сразу</strong>: <code>new PeriodicTimer(TimeSpan.Zero)</code> —
+        <code>ArgumentOutOfRangeException</code>. Тип реализует только <code>IDisposable</code> (не
+        <code>IAsyncDisposable</code>), поэтому в воркере <code>using</code>, а не <code>await using</code>.</li>
     </ul>
 
     <div class="box gold">
