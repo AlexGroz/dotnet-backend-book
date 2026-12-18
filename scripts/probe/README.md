@@ -1133,6 +1133,29 @@ top-level statements создаёт собственный `Program` (нужен
 ищет корень содержимого от `.sln`, а имя сборки сервиса должно совпадать с каталогом. Не проверялось:
 оформление в xunit, заглушки соседних сервисов, WireMock и подобные, время прогона в CI.
 
+## Шасси и внешняя конфигурация: одна библиотека на два сервиса
+
+```bash
+bash scripts/probe/ChassisProbe/run.sh
+```
+
+Десять проверок, глава 14 «Шасси микросервиса и внешняя конфигурация». Два проекта: библиотека `Chassis`
+(`AddServiceDefaults` — health-проверка, клиент `standard` с `AddStandardResilienceHandler`, трассировка
+OpenTelemetry с именем сервиса из конфигурации) и стенд, который поднимает два Kestrel-сервиса
+(`orders`, `billing`) и «нестабильного соседа» (503, 503, 200). Пакеты OpenTelemetry 1.20.1/1.20.2,
+`Microsoft.Extensions.Http.Resilience` 8.0.0 и `Microsoft.Extensions.Http` 8.0.1 — из локального кеша:
+
+1. Порядок источников `Shop:Mode`: `appsettings.json` → `appsettings.Production.json`
+   (`production-file`) → переменная `Shop__Mode=env` (`env`) → `--Shop:Mode=cmd` (`cmd`).
+2. `MapServiceDefaults()` даёт `/health/live` = `200` обоим сервисам; в обработчике `orders` активен спан
+   `Microsoft.AspNetCore` — трассировка из шасси работает.
+3. `IOptionsMonitor` увидел правку `appsettings.Production.json` (`привет` → `здравствуй`), `IOptions`
+   остался со старым значением `привет`.
+4. Клиент `standard` из шасси на «503, 503, 200» получил `200` за 3 попытки (счётчик соседа = 3).
+5. Сервис с `Shop:TimeoutSeconds = 0` и `ValidateOnStart()` не стартует: сообщение валидации
+   «TimeoutSeconds должен быть от 1 до 60».
+
+
 
 
 

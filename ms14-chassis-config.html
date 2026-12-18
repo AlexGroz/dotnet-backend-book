@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 14 · Шасси микросервиса и внешняя конфигурация</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -16,28 +19,282 @@
   <div class="chapter">
     <div class="part">Микросервисы · Часть IV. Вход и эксплуатация</div>
     <h1>Глава 14. Шасси микросервиса и внешняя конфигурация</h1>
-    <p class="sublead">Каждый сервис повторяет одну и ту же обвязку: логи, метрики, health-пробы, таймауты,
-      ретраи, конфигурацию. Два паттерна против этого — общее шасси (Microservice Chassis) и внешняя
-      конфигурация (Externalized Configuration).</p>
-    <p><span class="tag core">основная глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>План главы:</p>
-      <ul>
-        <li>Microservice Chassis: один пакет/метод <code>AddServiceDefaults</code> вместо копипасты в каждом
-          сервисе (логи, трейсы, метрики, health-пробы, ретраи).</li>
-        <li>Service Template: шаблон <code>dotnet new</code> — как создать новый сервис уже с шасси.</li>
-        <li>Externalized Configuration: всё, что отличается между средами, — вне кода; приоритет источников
-          конфигурации и секреты.</li>
-        <li>Что нельзя выносить в конфигурацию (и почему), проверка конфигурации на старте.</li>
-        <li>Прогон стенда: общее шасси и конфигурация, меняющаяся без пересборки.</li>
-      </ul>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «У вас десять сервисов, и в каждом свой <code>Program.cs</code> с одинаковой
+        обвязкой: логи, трейсы, health-пробы, ретраи. Плюс строки подключения зашиты в код. Что с этим делать?»</p>
+      <p><strong>Фокус ответа:</strong> общую обвязку выносят в одно шасси (библиотеку с
+        <code>AddServiceDefaults</code>), которое сервис подключает одной строкой, а всё, что отличается между
+        средами, — во внешнюю конфигурацию (файлы, переменные окружения, командная строка), с проверкой на
+        старте и перечитыванием без пересборки.
+        <em>(Антипаттерн, на котором сыплются: «закопируем
+          <code>Program.cs</code> в новый сервис — потом поправим»)</em></p>
     </div>
+    <p class="sublead">Каждый сервис повторяет одно и то же: логи, трассировку, health-пробы, ретраи,
+      чтение конфигурации. Два паттерна против этой копипасты — <strong>Microservice Chassis</strong> (общее
+      шасси) и <strong>Externalized Configuration</strong> (внешняя конфигурация). С прогоном: одна библиотека
+      на два сервиса, порядок источников конфигурации и ретраи, которые видны в счётчике попыток.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Проблема: одна и та же обвязка в каждом сервисе</h2>
+    <p>Скопируйте <code>Program.cs</code> в новый сервис — и через десять сервисов получите десять разных
+      версий одного и того же: где-то health-проба без <code>/ready</code>, где-то ретраи настроены иначе,
+      где-то строка подключения зашита в код. Каждый «потом поправим» делает поведение сервисов разным —
+      и это ровно та цена, которую микросервисы обещали убрать.</p>
+    <p>В каталоге микросервисных паттернов оба решения названы прямо (microservices.io, перевод):</p>
+    <ul>
+      <li><strong>Microservice chassis</strong> — «фреймворк, который берёт на себя сквозные задачи и
+        упрощает разработку сервисов» (cross-cutting concerns: логи, метрики, трассировка, health-проверки,
+        конфигурация);</li>
+      <li><strong>Externalized configuration</strong> — «вынести всю конфигурацию, такую как расположение
+        базы данных и учётные данные, за пределы кода».</li>
+    </ul>
+    <p>Там же есть третий родственный паттерн — <strong>Service Template</strong>: «шаблон, который
+      реализует стандартные сквозные задачи и предназначен для копирования разработчиком, чтобы быстро начать
+      новый сервис». Шаблон задаёт старт, шасси даёт реализацию.</p>
+
+    <h2>Шасси: одна строка в каждом сервисе</h2>
+    <p>В прогоне <code>scripts/probe/ChassisProbe/run.sh</code> (10 проверок, .NET 8) есть отдельный проект
+      <code>Chassis</code> — общая библиотека, и два сервиса (<code>orders</code> и <code>billing</code>),
+      которые её подключают. Весь <code>Program.cs</code> каждого сервиса в части обвязки — две строки:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs сервиса: вся обвязка — две строки из шасси
+builder.AddServiceDefaults();        // логи, трассировка, health-пробы, ретраи — из библиотеки Chassis
+var app = builder.Build();           // собираем приложение
+app.MapServiceDefaults();            // общие эндпоинты: здесь — /health/live</code></pre>
+    </div>
+    <p>Что делает <code>AddServiceDefaults</code> (код из библиотеки) — ровно то, что иначе копировали бы в
+      каждый сервис: health-проверка <code>self</code>, клиент <code>standard</code> с промышленными ретраями
+      (<code>AddStandardResilienceHandler</code>), трассировка OpenTelemetry с инструментацией ASP.NET Core и
+      <code>HttpClient</code> и имя сервиса из конфигурации (<code>ServiceName</code>).</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// шасси: одна библиотека, которую зовут все сервисы
+public static IHostApplicationBuilder AddServiceDefaults(this IHostApplicationBuilder builder)   // то, что зовёт каждый сервис
+{
+    builder.Services.AddHealthChecks()                                         // health-пробы из шасси
+        .AddCheck("self", () =&gt; HealthCheckResult.Healthy("процесс отвечает"));   // liveness: процесс жив
+
+    builder.Services.AddHttpClient("standard")                                 // «стандартный» HttpClient из шасси
+        .AddStandardResilienceHandler(o =&gt;                                     // промышленный набор ретраев (Polly под капотом)
+        {
+            o.Retry.MaxRetryAttempts = 3;                                      // три повтора при 5xx
+            o.Retry.Delay = TimeSpan.FromMilliseconds(50);                     // короткая пауза между попытками
+            o.AttemptTimeout.Timeout = TimeSpan.FromSeconds(2);                // таймаут одной попытки
+        });
+
+    builder.Services.AddOpenTelemetry()                                        // трассировка из шасси
+        .WithTracing(tracing =&gt; tracing                                        // только спаны
+            .ConfigureResource(r =&gt; r.AddService(                              // имя сервиса — из конфигурации
+                builder.Configuration["ServiceName"] ?? "service"))
+            .AddAspNetCoreInstrumentation()                                    // входящие HTTP-запросы
+            .AddHttpClientInstrumentation());                                  // исходящие HTTP-вызовы
+
+    return builder;                                                            // продолжение цепочки builder
+}</code></pre>
+    </div>
+    <p>Проверено прогоном: одна и та же строка <code>MapServiceDefaults()</code> даёт рабочий
+      <code>GET /health/live</code> обоим сервисам — <code>orders 200</code>, <code>billing 200</code>; а
+      трассировка из шасси активна в обработчике <code>orders</code> — <code>Activity.Current.Source.Name</code>
+      равен <code>Microsoft.AspNetCore</code> (спан входящего запроса создан инструментацией, подключённой в
+      шасси).</p>
+
+
+    <h2>Ретраи из шасси: 503, 503, 200</h2>
+    <p>Ретраи — та часть обвязки, которую чаще всего «настраивают по-своему в каждом сервисе». В прогоне
+      «сосед» отвечает <code>503</code> на первые два вызова и <code>200</code> на третий, а <code>billing</code>
+      зовёт его клиентом <code>standard</code> из шасси:</p>
+    <ul>
+      <li>ответ эндпоинта <code>/call-flaky</code> — <strong><code>status 200</code></strong>;</li>
+      <li>счётчик обращений на «соседе» — <strong>3 попытки</strong>: два повтора и успех.</li>
+    </ul>
+    <p>Это и есть смысл шасси: сервис не пишет цикл повторов, он получает готовый клиент с политикой
+      (лимит попыток, пауза, таймауты) и одинаковое поведение во всех сервисах — достаточно взять
+      <code>IHttpClientFactory.CreateClient("standard")</code>.</p>
+
+    <h2>Внешняя конфигурация: порядок источников</h2>
+    <p>Вторая половина главы — <strong>Externalized Configuration</strong>. В .NET источники конфигурации
+      складываются в один ключ по приоритету: побеждает тот, что добавлен позже. В прогоне один и тот же ключ
+      <code>Shop:Mode</code> последовательно перебивается источниками (начиная с файлов):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// источники конфигурации: что перебивает что
+// appsettings.json           -&gt; "Shop": { "Mode": "file" }                        // базовый файл
+// appsettings.Production.json -&gt; "Shop": { "Mode": "production-file" }           // файл среды — важнее базового
+// переменная окружения      -&gt; Shop__Mode=env                                     // «__» превращается в «:»
+// командная строка         -&gt; --Shop:Mode=cmd                                    // самый высокий приоритет
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions             // обычный хост сервиса
+{
+    ContentRootPath = cfgDir, EnvironmentName = "Production", Args = new[] { "--Shop:Mode=cmd" },
+});
+var value = builder.Configuration["Shop:Mode"];                                  // что победило: "cmd"</code></pre>
+    </div>
+    <ul>
+      <li>только файлы: <code>Shop:Mode</code> = <strong>production-file</strong> — файл среды важнее
+        базового;</li>
+      <li>плюс переменная окружения <code>Shop__Mode=env</code>: <strong>env</strong> — переменные важнее
+        файлов, а двойное подчёркивание <code>__</code> — это разделитель <code>:</code>;</li>
+      <li>плюс аргумент <code>--Shop:Mode=cmd</code>: <strong>cmd</strong> — командная строка важнее
+        переменной.</li>
+    </ul>
+    <p>Практический вывод: строка подключения, адрес брокера, адреса соседей — всё это приходит из
+      окружения; в коде и в образе остаются только значения по умолчанию для локального запуска.</p>
+
+
+    <h2>Конфигурация на лету: <code>IOptionsMonitor</code> против <code>IOptions</code></h2>
+    <p>Файл конфигурации можно перечитать без перезапуска и пересборки — но не все способы чтения это видят.
+      В прогоне <code>/config</code> сервиса <code>billing</code> отдаёт два значения одного и того же
+      <code>Greeting</code>: из <code>IOptions&lt;ShopOptions&gt;</code> и из
+      <code>IOptionsMonitor&lt;ShopOptions&gt;</code>. После правки <code>appsettings.Production.json</code> на
+      диске (<code>привет</code> → <code>здравствуй</code>) и паузы 1,5 с:</p>
+    <ul>
+      <li><strong><code>IOptionsMonitor</code></strong> уже отдаёт <strong>здравствуй</strong> — он следит за
+        изменениями;</li>
+      <li><strong><code>IOptions</code></strong> всё ещё отдаёт <strong>привет</strong> — значение
+        закэшировано (это же показано в главе 13 раздела «Паттерны», стенд <code>OptionsProbe</code>).</li>
+    </ul>
+    <p>Отсюда правило: то, что должно меняться без рестарта (фиче-флаги, лимиты, адреса), читают через
+      <code>IOptionsMonitor</code> (или снимок <code>IOptionsSnapshot</code> на запрос); неизменяемые настройки
+      старта — через <code>IOptions</code>.</p>
+
+    <h2>Плохая конфигурация: лучше не стартовать</h2>
+    <p>Ошибка в конфигурации, замеченная через час после выкатки, стоит дороже, чем отказ старта. В прогоне
+      сервис с <code>Shop:TimeoutSeconds = 0</code> и <code>ValidateOnStart()</code> не поднимается:
+      исключение валидации содержит текст <code>TimeoutSeconds должен быть от 1 до 60</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// проверка конфигурации на старте: сервис не поднимется с неверным значением
+builder.Services.AddOptions&lt;ShopOptions&gt;()                                  // свои опции сервиса
+    .BindConfiguration("Shop")                                                  // секция Shop из конфигурации
+    .Validate(o =&gt; o.TimeoutSeconds is &gt;= 1 and &lt;= 60, "TimeoutSeconds должен быть от 1 до 60")   // правило
+    .ValidateOnStart();                                                         // проверить до приёма трафика</code></pre>
+    </div>
+    <p>Та же строка проверяет и обязательные адреса, и форматы URL: лучше отказ на старте, чем «работает
+      наполовину» с пустой строкой подключения.</p>
+
+    <h2>Service Template: шаблон нового сервиса</h2>
+    <p><strong>Service Template</strong> — следующий шаг после шасси: шаблон <code>dotnet new</code>, в котором
+      уже подключено шасси, настроены health-пробы, трассировка и структура проекта. Новый сервис создаётся
+      командой, а не копированием <code>Program.cs</code>. Стендом в этой главе шаблон не проверялся — это
+      организационный шаг, а не API; в прогоне проверено шасси, которое шаблон подключает.</p>
+
+    <h2>Пять ошибок</h2>
+    <ol>
+      <li><strong>Копипаста <code>Program.cs</code>.</strong> Десять сервисов — десять версий обвязки; лечится
+        шасси: одна библиотека, одна строка <code>AddServiceDefaults()</code>.</li>
+      <li><strong>Конфигурация в коде.</strong> Строка подключения, зашитая в <code>Program.cs</code>, — это
+        отдельная сборка на каждую среду; в прогоне конфигурация пришла из файлов и окружения, а не из
+        кода.</li>
+      <li><strong>Ожидать, что <code>IOptions</code> увидит правку файла.</strong> Он не увидит (в прогоне
+        остался <code>привет</code>); изменяемые значения — через <code>IOptionsMonitor</code>.</li>
+      <li><strong>Не проверять конфигурацию на старте.</strong> Тогда неверное значение всплывёт в первом
+        запросе пользователя; <code>ValidateOnStart</code> роняет старт с понятным текстом
+        <code>TimeoutSeconds должен быть от 1 до 60</code>.</li>
+      <li><strong>Секреты в <code>appsettings.json</code> в репозитории.</strong> Файл — про форму и значения по
+        умолчанию; пароли и токены приходят из окружения или хранилища секретов (глава 18 .NET «Конфигурация и
+        опции»).</li>
+    </ol>
+
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Что такое Microservice Chassis?»</strong> — общая библиотека, которая берёт на себя сквозные
+        задачи сервиса: логи, трассировку, health-пробы, ретраи, конфигурацию. В прогоне один
+        <code>AddServiceDefaults()</code> даёт двум сервисам одинаковые <code>/health/live</code> (оба
+        <code>200</code>) и активную трассировку (<code>Activity.Current.Source.Name</code> =
+        <code>Microsoft.AspNetCore</code>).</li>
+      <li><strong>«Что такое Externalized Configuration?»</strong> — конфигурация вне кода: файлы, переменные
+        окружения, командная строка. Приоритет: базовый файл → файл среды → переменные окружения → командная
+        строка; в прогоне значение <code>Shop:Mode</code> прошло путь
+        <code>production-file → env → cmd</code>, а <code>Shop__Mode</code> превращается в ключ
+        <code>Shop:Mode</code>.</li>
+      <li><strong>«Чем <code>IOptionsMonitor</code> отличается от <code>IOptions</code>?»</strong> —
+        <code>IOptions</code> кэширует значение (после правки файла в прогоне остался <code>привет</code>),
+        <code>IOptionsMonitor</code> следит за изменениями и отдаёт новое (<code>здравствуй</code>).</li>
+      <li><strong>«Зачем проверять конфигурацию на старте?»</strong> — чтобы неверное значение не всплывало в
+        первом запросе: <code>ValidateOnStart()</code> роняет старт, и в прогоне сообщение содержит
+        <code>TimeoutSeconds должен быть от 1 до 60</code>.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Сервисов десять, и каждый по-своему ретраит. Что делать?»</strong>
+        <span class="tag lead">Middle</span> — подключить общее шасси: один именованный клиент с политикой
+        ретраев (<code>AddStandardResilienceHandler</code>: 3 попытки, пауза, таймауты) и одна health-проба.
+        В прогоне такой клиент превращает «503, 503, 200» в <code>200</code> за 3 попытки.
+        <br><em>Добивка:</em> «а если один сервис хочет иначе?» — ждут ответа про настройку поверх политики
+        шасси и про то, что исключение должно быть осознанным, а не случайной копипастой.</li>
+      <li><strong>«Вы поменяли лимит в конфиге на проде — приложение его не видит. Почему?»</strong>
+        <span class="tag lead">Middle</span> — либо читают через <code>IOptions</code> (кэш навсегда — в прогоне
+        так и остался <code>привет</code>), либо переопределил источник с более высоким приоритетом (переменная
+        окружения перебивает файл: в прогоне <code>env</code> победил <code>production-file</code>).
+        <br><em>Добивка:</em> «как узнать, какой источник победил?» — ждут ответа про порядок источников и
+        проверку значения на старте.</li>
+      <li><strong>«Конфигурация проверена на старте, но сервис всё равно упал в проде. Что ещё проверять?»</strong>
+        <span class="tag core">Senior</span> — валидация ловит форму (числа, URL), но не связность: адрес может
+        быть формально верным и недоступным. Поэтому readiness-проба проверяет зависимости (глава 10), а
+        правило «сервис не стартует» касается только значений, без которых он не имеет смысла.
+        <br><em>Добивка:</em> «какие значения нельзя выносить в конфигурацию?» — ждут ответа про то, что
+        меняет логику (алгоритм, формат ключа кэша): это код и ревью, а не настройка.</li>
+      <li><strong>«Шасси общее для десяти сервисов. Что будет, если ошибиться в нём?»</strong>
+        <span class="tag core">Senior</span> — ошибка в общем шасси — это ошибка во всех сервисах сразу;
+        поэтому шасси версионируют, обновляют сервисы постепенно (глава 11) и покрывают тестами (глава 13), а
+        новая обвязка раскатывается сначала на одном сервисе.
+        <br><em>Добивка:</em> «как не превратить шасси в божественный объект?» — ждут ответа: шасси только про
+        сквозные задачи, бизнес-логики в нём нет, и сервис всегда может подключить только часть через
+        настройки.</li>
+    </ol>
+
+
+    <div class="box note">
+      <span class="t">Что здесь проверено, а что нет</span>
+      <p>Проверено прогоном <code>bash scripts/probe/ChassisProbe/run.sh</code> — 10 проверок на .NET 8
+        (библиотека <code>Chassis</code> + два Kestrel-сервиса, <code>OpenTelemetry</code> 1.20 и
+        <code>Microsoft.Extensions.Http.Resilience</code> 8.0.0 из локального кеша): порядок источников
+        <code>production-file → env → cmd</code> и <code>Shop__Mode</code> → <code>Shop:Mode</code>;
+        <code>/health/live</code> = <code>200</code> у обоих сервисов; в обработчике <code>orders</code> активен
+        спан <code>Microsoft.AspNetCore</code>; <code>IOptionsMonitor</code> увидел правку файла
+        (<code>здравствуй</code>), <code>IOptions</code> — нет (<code>привет</code>); клиент из шасси с ретраями
+        получил <code>200</code> за 3 попытки на «503, 503, 200»; сервис с <code>TimeoutSeconds = 0</code> не
+        стартует с сообщением <code>TimeoutSeconds должен быть от 1 до 60</code>.</p>
+      <p>Не проверялось стендом: шаблон <code>dotnet new</code> (Service Template), хранилища секретов
+        (Vault, Key Vault, user-secrets), перечитывание конфигурации из центрального хранилища, метрики из
+        шасси (в прогоне только трассировка) и остальные параметры политик ретраев, кроме лимита попыток,
+        паузы и таймаутов.</p>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Для закрепления в основной книге</span>
+      <p>Глава самодостаточна, но механика конфигурации и устойчивости разобрана подробно там:</p>
+      <table>
+        <thead><tr><th>Тема из этой главы</th><th>Где в основной книге</th><th>Что важно</th></tr></thead>
+        <tbody>
+          <tr><td>Конфигурация и опции: источники, порядок, секции, секреты</td>
+            <td>«Backend на .NET», глава 18 «Конфигурация и опции»</td><td>важна вся глава</td></tr>
+          <tr><td><code>IOptions</code>, <code>IOptionsSnapshot</code>, <code>IOptionsMonitor</code>, валидация</td>
+            <td>«Паттерны», глава 13 «Options» (стенд <code>OptionsProbe</code>)</td><td>важна вся глава</td></tr>
+          <tr><td>Ретраи, предохранитель, таймауты для внешних вызовов</td>
+            <td>«Backend на .NET», глава 28 «Устойчивость внешних вызовов»</td><td>важна вся глава</td></tr>
+          <tr><td>Точка входа и хостинг: <code>Program.cs</code>, Generic Host</td>
+            <td>«Backend на .NET», глава 17 «Точка входа и хостинг приложения»</td><td>важна вся глава</td></tr>
+          <tr><td>Что даёт наблюдаемость: спаны, trace-id, health-пробы</td>
+            <td><a href="ms10-observability.html">глава 10 этого раздела</a></td><td>важна вся глава</td></tr>
+          <tr><td>Выкатка: конфигурация меняется без пересборки, версии шасси</td>
+            <td><a href="ms11-rollout.html">глава 11 этого раздела</a></td><td>раздел про Expand-Contract и rolling</td></tr>
+        </tbody>
+      </table>
+      <p>Сами паттерны «Microservice Chassis» и «Externalized Configuration» в основной книге целиком не
+        разобраны — они живут здесь, в этой главе (определения — из каталога microservices.io, в переводе).</p>
+    </div>
+
     <div class="pager">
       <a href="ms13-component-tests.html">← <span class="sp">Глава 13. Тестирование микросервисов: компонентные тесты</span></a>
       <a href="ms15-case-interview.html"><span class="sp">Глава 15. Сквозной разбор и вопросы на интервью</span> →</a>
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>
+
