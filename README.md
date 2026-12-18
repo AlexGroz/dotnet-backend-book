@@ -181,6 +181,7 @@ bash scripts/probe/replication/run.sh             # репликация PG: str
 bash scripts/probe/pgbouncer/run.sh               # PgBouncer: 5 клиентов → 2 соединения, ловушки, 7 проверок
 bash scripts/probe/CancelProbe/run.sh             # отмена запроса, обрыв соединения, idle in transaction, 11 проверок
 bash scripts/probe/ObservabilityProbe/run.sh      # три сервиса, один trace, traceparent, метрики и health, 15 проверок
+bash scripts/probe/RolloutProbe/run.sh            # Expand-Contract, Blue-Green, rolling update с дренажом, 17 проверок
 bash scripts/probe/ShutdownProbe/run.sh           # ShutdownTimeout против транзакции: откат или коммит, 4 проверки
 ```
 
