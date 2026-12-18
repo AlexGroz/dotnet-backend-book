@@ -907,6 +907,31 @@ bash scripts/probe/PeriodicTimerProbe/run.sh
 7. **Против `Task.Delay`** — десять итераций «пауза 50 мс + работа 30 мс»: `Task.Delay` — 809 мс,
    `PeriodicTimer` с периодом 50 мс — 530 мс (период не съезжает на длительность работы).
 
+## Репликация PostgreSQL: primary + streaming standby
+
+```bash
+bash scripts/probe/replication/run.sh
+```
+
+Одиннадцать проверок, глава 26a «Репликация: чтение с реплик, отставание и переключение». Поднимает в Docker
+пару `postgres:16` (сеть `pgrep-net`, контейнеры `pgrep-primary` и `pgrep-standby`), реплику — через
+`pg_basebackup -R`, и убирает всё за собой по `trap`:
+
+1. `pg_is_in_recovery()`: мастер — `f`, реплика — `t`.
+2. `pg_stat_replication`: `state = streaming`, `sync_state = async` по умолчанию.
+3. Запись на реплику: `25006: cannot execute CREATE TABLE in a read-only transaction`.
+4. Детерминированное отставание: `pg_wal_replay_pause()` на реплике → `CREATE TABLE t1` + `INSERT` на мастере →
+   `to_regclass('t1')` на реплике = `NULL` → `pg_wal_replay_resume()` → строка доехала (`count(*) = 1`).
+5. `synchronous_standby_names = '*'` + `pg_reload_conf()` → `sync_state = sync`; `synchronous_commit` = `on`.
+6. `hot_standby_feedback`: при `off` и долгом чтении на реплике `backend_xmin` в `pg_stat_replication` — `NULL`;
+   при `on` — заполнен (номер транзакции).
+7. `pg_promote()` → `pg_is_in_recovery()` = `f`, запись после promote проходит (`after_promote`: 1 строка).
+
+Не проверялось стендом: логическая репликация, каскадные реплики, старый мастер после переключения, время
+ожидания коммита при синхронной репликации, переключение хостов внутри `Npgsql` (`MultiHostDataSource` есть в
+сборке 8.0.6 из локального кеша — проверено по сборке, не прогоном).
+
+
 
 ## Разбор лога без аллокаций: 200 000 строк тремя путями
 

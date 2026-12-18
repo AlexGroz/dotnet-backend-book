@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 26a · Репликация: чтение с реплик, отставание и переключение</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/sql.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="sql.html">← Оглавление</a>
+  <span class="booktitle">SQL и PostgreSQL</span>
+  <a href="sql27-oracle-pg-arch.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">SQL · Часть VII · Большие данные и обслуживание</div>
+    <h1>Глава 26a. Репликация: чтение с реплик, отставание и переключение</h1>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Вы развели чтение по репликам, и пользователь стал получать 404 на только что
+        созданный заказ: запись прошла на мастер, а чтение через 50 мс попало на реплику. Что произошло и как
+        это чинить?»</p>
+      <p><strong>Фокус ответа:</strong> реплика — асинхронная копия: между коммитом на мастере и применением WAL
+        на реплике есть окно, поэтому «прочитать своё» идёт на мастер, а на реплику уходит то, где задержка
+        допустима; синхронная реплика сужает окно ценой задержки записи.
+        <em>(Антипаттерн, на котором сыплются: «просто уведём всё чтение на реплику — там же те же данные»)</em></p>
+    </div>
+    <p class="sublead">Зачем вторая копия базы, что именно она отстаёт и почему это не «ещё один мастер», а
+      чтение с оговорками.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Зачем реплика</h2>
+    <p>Чтения в типичном сервисе сильно перевешивают записи: каталог, отчёты, карточки. <strong>Реплика</strong>
+      (standby) — это вторая копия базы, которая получает тот же поток изменений (WAL), что пишет мастер
+      (primary), и применяет его у себя. Мастер принимает запись, реплика — только чтение: это не «второй
+      мастер», а копия, которая догоняет.</p>
+    <ul>
+      <li><strong>Масштабирование чтения:</strong> отчёты и фоновые задачи уводят с мастера.</li>
+      <li><strong>Запас на отказ:</strong> из реплики можно сделать нового мастера (ниже —
+        <code>pg_promote()</code>).</li>
+      <li><strong>Резервные копии:</strong> снимают с реплики, чтобы не грузить мастер.</li>
+    </ul>
+    <p>Числа и поведение ниже — из прогона <code>scripts/probe/replication/run.sh</code> (11 проверок,
+      <code>postgres:16</code> в Docker: мастер + streaming-реплика, поднятая <code>pg_basebackup -R</code>).</p>
+
+    <h2>Пара из прогона: кто есть кто и что видно в <code>pg_stat_replication</code></h2>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- на реплике: она в режиме восстановления из WAL (t) или это мастер (f)
+SELECT pg_is_in_recovery();                            -- t на реплике, f на мастере
+
+-- на мастере: кто подключён репликой, стримит ли и синхронный ли он
+SELECT client_addr, state, sync_state, backend_xmin    -- адрес, состояние, синхронность, горизонт реплики
+FROM pg_stat_replication;                              -- по строке на каждую подключённую реплику</code></pre>
+    </div>
+    <ul>
+      <li>Мастер: <code>pg_is_in_recovery()</code> = <code>f</code>, реплика: <code>t</code>.</li>
+      <li>В <code>pg_stat_replication</code> у реплики <code>state = streaming</code>,
+        <code>sync_state = async</code> — по умолчанию репликация <strong>асинхронная</strong>.</li>
+      <li>Запись на реплику невозможна: <code>CREATE TABLE</code> там падает с
+        <code>25006: cannot execute CREATE TABLE in a read-only transaction</code> (SQLSTATE
+        <code>25006</code>, <code>read_only_sql_transaction</code>).</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Реплика — не «та же база»</span>
+      <p>Попытка писать на реплику (<code>CREATE TABLE</code> — в прогоне) отвечает кодом <code>25006</code>, а
+        не «соединение недоступно»: приложение, случайно попавшее на реплику с записью, увидит именно эту
+        ошибку.</p>
+    </div>
+
+    <h2>Отставание: откуда берётся 404 через 50 мс после записи</h2>
+    <p>Асинхронная реплика применяет WAL <em>позже</em>, чем мастер закоммитил. Между коммитом и появлением
+      строки на реплике — окно, которое и даёт «создал и не нашёл». В прогоне это окно делают
+      <strong>детерминированным</strong>: применение WAL на реплике ставят на паузу.</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- на реплике: остановить применение WAL (пауза доставки данных)
+SELECT pg_wal_replay_pause();                          -- реплика перестаёт догонять мастер
+
+-- на мастере: пишем строку как обычно
+CREATE TABLE t1(id int PRIMARY KEY);                   -- новая таблица
+INSERT INTO t1 VALUES (1);                             -- и строка в ней
+
+-- на реплике: таблицы ещё нет → ровно тот самый «404»
+SELECT to_regclass('t1');                              -- NULL: таблица ещё не доехала
+
+-- на реплике: возобновить применение WAL
+SELECT pg_wal_replay_resume();                         -- реплика догоняет мастер</code></pre>
+    </div>
+    <ul>
+      <li>На паузе: <code>to_regclass('t1')</code> на реплике — <code>NULL</code>, на мастере таблица с
+        строкой уже есть.</li>
+      <li>После <code>pg_wal_replay_resume()</code> строка доходит: <code>SELECT count(*) FROM t1</code> = 1.
+        Отставание конечно — но его размер заранее не обещан.</li>
+    </ul>
+    <p>Отсюда правило: <strong>«прочитать только что записанное» идёт на мастер</strong>. Реплика — для чтений,
+      где допустимо увидеть данные «чуть раньше»: отчёты, ленты, каталог, фоновые пересчёты.</p>
+
+    <h2>Что делать в приложении</h2>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// отчёт: задержка реплики не важна — читаем с реплики
+var total = await replicaDb.Articles.AsNoTracking().CountAsync(ct);   // тяжёлое чтение ушло с мастера
+
+// пользователь создал заказ и сразу открывает его — читаем с мастера
+await primaryDb.Orders.AddAsync(order, ct);                            // запись идёт только на мастер
+await primaryDb.SaveChangesAsync(ct);                                  // коммит на мастере
+var saved = await primaryDb.Orders.FirstAsync(o =&gt; o.Id == order.Id, ct);   // read-your-writes: мастер</code></pre>
+    </div>
+    <ul>
+      <li><strong>Read-your-writes:</strong> после записи читаем с мастера — либо тем же соединением
+        (залипание на мастере на время сессии), либо до истечения «окна свежести».</li>
+      <li><strong>Не всё на реплику:</strong> проверки прав, остатки, «есть ли уже такой ключ
+        идемпотентности» — это чтения «после записи», им нужен мастер.</li>
+      <li><strong>Несколько хостов в строке подключения:</strong> в сборке <code>Npgsql</code> 8.0.6 есть тип
+        <code>MultiHostDataSource</code> (проверено по сборке из локального кеша). Поведение переключения между
+        хостами в книге стендом <strong>не проверялось</strong>.</li>
+    </ul>
+
+    <h2>Синхронная реплика: сузить окно ценой задержки</h2>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- на мастере: любая подключённая реплика становится синхронной
+ALTER SYSTEM SET synchronous_standby_names = '*';      -- «*» — любая реплика из списка
+SELECT pg_reload_conf();                               -- применить без перезапуска
+
+-- проверить, что реплика теперь синхронная
+SELECT sync_state FROM pg_stat_replication;            -- sync вместо async
+SHOW synchronous_commit;                               -- on по умолчанию: коммит ждёт синхронную реплику</code></pre>
+    </div>
+    <ul>
+      <li>После <code>synchronous_standby_names = '*'</code> в <code>pg_stat_replication</code> становится
+        <code>sync_state = sync</code>; <code>synchronous_commit</code> по умолчанию — <code>on</code>.</li>
+      <li>Смысл: коммит на мастере подтверждается <strong>после</strong> подтверждения от синхронной реплики —
+        окно «404» сужается, но коммит теперь ждёт реплику. Если реплика отстала или недоступна, ждёт и
+        запись: это плата за синхронность.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Синхронная репликация не бесплатна</span>
+      <p>В прогоне проверено только переключение <code>sync_state</code> в <code>sync</code> и значение
+        <code>synchronous_commit</code>. Время ожидания коммита стенд не измерял: оно зависит от сети и
+        здоровья реплики, а при её недоступности останавливаются и записи.</p>
+    </div>
+
+
+    <h2><code>hot_standby_feedback</code>: долгие чтения на реплике против VACUUM на мастере</h2>
+    <p>Мастер не знает, какие версии строк ещё нужны реплике для её длинных запросов. Параметр
+      <code>hot_standby_feedback</code> включает обратную связь: реплика сообщает мастеру свой
+      <strong>горизонт</strong> (<code>backend_xmin</code>).</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- на реплике: включить обратную связь и перечитать конфигурацию
+ALTER SYSTEM SET hot_standby_feedback = on;            -- реплика начнёт сообщать горизонт
+SELECT pg_reload_conf();                               -- применить без перезапуска
+
+-- на мастере: горизонт, который приехал от реплики
+SELECT backend_xmin FROM pg_stat_replication;          -- NULL, пока реплика молчит</code></pre>
+    </div>
+    <ul>
+      <li><strong><code>off</code> (по умолчанию)</strong> при долгом чтении на реплике:
+        <code>backend_xmin</code> в <code>pg_stat_replication</code> — <code>NULL</code>.</li>
+      <li><strong><code>on</code></strong> при той же транзакции: <code>backend_xmin</code> заполнен (в прогоне —
+        номер транзакции). Это значит, что горизонт реплики виден мастеру.</li>
+      <li><strong>Плата:</strong> мастер обязан сохранять версии строк, нужные реплике, — то есть держит bloat
+        (глава 25). Если обратную связь не включать, мастер уберёт версии, а запрос на реплике будет
+        отменён или повторится позже.</li>
+    </ul>
+
+    <h2>Переключение: реплика становится мастером</h2>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- на реплике: запустить promotion (выход из режима восстановления)
+SELECT pg_promote();                                   -- t — промоушен запущен
+SELECT pg_is_in_recovery();                            -- f — бывшая реплика теперь мастер
+
+-- запись разрешена: read-only снят
+CREATE TABLE after_promote(id int);                    -- создаём таблицу на новом мастере
+INSERT INTO after_promote VALUES (7);                  -- и пишем строку</code></pre>
+    </div>
+    <p>В прогоне <code>pg_promote()</code> переводит реплику в мастер (<code>pg_is_in_recovery()</code> =
+      <code>f</code>), после чего запись проходит. Что делать со <em>старым</em> мастером (двух мастеров
+      одновременно быть не должно) и как выстраивать остальные реплики за новым — это уже процедура
+      переключения, она стендом не проверялась.</p>
+
+    <div class="box note">
+      <span class="t">Что проверено, а что нет</span>
+      <p>Проверено прогоном (11 проверок): recovery и read-only реплики, <code>streaming/async</code>,
+        детерминированное отставание через паузу replay, переход в <code>sync</code>, значение
+        <code>synchronous_commit</code>, <code>backend_xmin</code> при <code>hot_standby_feedback</code>
+        <code>off</code>/<code>on</code>, <code>pg_promote()</code> и запись после него. Не проверялось:
+        логическая репликация и каскадные реплики, «старый мастер после переключения», время ожидания коммита
+        при синхронной репликации, переключение хостов внутри <code>Npgsql</code>.</p>
+    </div>
+
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем отличается мастер от реплики?»</strong> — мастер принимает запись, реплика применяет
+        тот же поток WAL и доступна только для чтения: <code>pg_is_in_recovery()</code> = <code>t</code> на
+        реплике и <code>f</code> на мастере, запись на реплике падает с <code>25006</code>.</li>
+      <li><strong>«Что показывает <code>pg_stat_replication</code>?»</strong> — по строке на каждую реплику:
+        <code>state</code> (<code>streaming</code>), <code>sync_state</code> (<code>async</code> или
+        <code>sync</code>) и <code>backend_xmin</code> — горизонт, который реплика сообщила мастеру.</li>
+      <li><strong>«Почему репликация по умолчанию асинхронная?»</strong> — коммит на мастере не ждёт реплику:
+        <code>sync_state = async</code>, <code>synchronous_standby_names</code> пуст. Отсюда окно, в котором
+        на реплике ещё нет только что закоммиченных строк.</li>
+      <li><strong>«Что делает <code>hot_standby_feedback</code>?»</strong> — реплика сообщает мастеру свой
+        горизонт: при <code>off</code> <code>backend_xmin</code> в <code>pg_stat_replication</code> пуст, при
+        <code>on</code> заполнен; мастер держит нужные реплике версии строк (и это bloat).</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Пользователь создал заказ, а через 50 мс получил 404 при открытии. Чтение уже на реплике.
+        Что делать?»</strong> <span class="tag lead">Middle</span> — окно между коммитом и применением WAL:
+        чтение «сразу после записи» отправляют на мастер (read-your-writes), остальное — на реплику.
+        <br><em>Добивка:</em> «А если запросов много и мастер не выдержит?» — ждут ответа про залипание на
+        мастере только для «своих» чтений и про выбор, какие чтения вообще обязаны быть свежими.</li>
+      <li><strong>«Сделать реплику синхронной, чтобы 404 исчезли. Чем заплатим?»</strong>
+        <span class="tag core">Senior</span> — <code>synchronous_standby_names = '*'</code> переводит
+        <code>sync_state</code> в <code>sync</code>: коммит ждёт реплику. Платим задержкой записи и риском:
+        недоступная синхронная реплика останавливает записи, а не только отстаёт.
+        <br><em>Добивка:</em> «Чем это отличается от «просто чаще читать с мастера»?» — ждут ответа, что
+        синхронная реплика сужает окно для всех читателей реплики, но цену платит каждый коммит.</li>
+      <li><strong>«На реплике идёт часовой отчёт, и на мастере распухла таблица. Как связаны эти вещи?»</strong>
+        <span class="tag core">Senior</span> — если включён <code>hot_standby_feedback</code>, горизонт реплики
+        (<code>backend_xmin</code>) виден мастеру, и мастер не удаляет нужные реплике версии: bloat растёт.
+        Если выключить — запрос на реплике рискует быть отменённым.
+        <br><em>Добивка:</em> «Где это увидеть?» — <code>backend_xmin</code> в
+        <code>pg_stat_replication</code> и <code>VACUUM</code>/bloat на мастере (глава 25).</li>
+    </ol>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>Реплика — асинхронная копия: <code>pg_is_in_recovery()</code> = <code>t</code>, запись на неё —
+          <code>25006</code>.</li>
+        <li>В <code>pg_stat_replication</code>: <code>state = streaming</code>, <code>sync_state = async</code>
+          по умолчанию, <code>backend_xmin</code> — горизонт реплики.</li>
+        <li>Окно «404» реально: пауза replay на реплике → таблицы на ней нет → <code>pg_wal_replay_resume()</code>
+          → строка доехала.</li>
+        <li>Лечение — read-your-writes на мастер и синхронная реплика (<code>sync_state = sync</code>), которая
+          сужает окно ценой задержки записи.</li>
+        <li><code>hot_standby_feedback</code> меняет <code>backend_xmin</code> с <code>NULL</code> на число:
+          плата — версии строк, которые мастер не может удалить.</li>
+        <li><code>pg_promote()</code> выводит реплику из recovery: она становится мастером и принимает запись.</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="sql26-partitioning.html">← <span class="sp">Глава 26. Секционирование таблиц: Range, List, Hash и pruning</span></a>
+      <a href="sql27-oracle-pg-arch.html"><span class="sp">Глава 27. Архитектурные различия Oracle и PostgreSQL</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
+
