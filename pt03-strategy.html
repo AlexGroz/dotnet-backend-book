@@ -137,6 +137,26 @@ public sealed class OrderService([FromKeyedServices] Func&lt;CustomerType, IPric
         дженерики, <code>TryAdd</code>) разобраны в книге «Backend на .NET», глава 16.</p>
     </div>
     <div class="box note">
+      <span class="t">Что такое ключ в <code>CustomerType.Vip</code></span>
+      <p><code>CustomerType</code> — не что-то встроенное в .NET: это обычное перечисление (<code>enum</code>),
+        которое разработчик объявляет сам, а имена вариантов придумывает под задачу
+        (<code>Regular</code>, <code>Vip</code>, <code>Partner</code>). Ключом может быть любой объект —
+        <code>enum</code>, строка, число: в сигнатуре
+        <code>AddKeyedScoped&lt;TService, TImplementation&gt;</code> параметр ключа имеет тип
+        <code>object</code> (XML-доки платформы .NET 8). Контейнер не знает, что такое «VIP», — он просто
+        сравнивает ключи; важно только, чтобы ключ при регистрации и при запросе совпал по типу и значению:</p>
+      <div class="codewrap">
+        <pre><code class="language-csharp">// CustomerType — обычный enum, объявленный в проекте: имена вариантов придумывает разработчик
+public enum CustomerType { Regular, Vip, Partner }                        // три типа клиента — как угодно названные
+
+builder.Services.AddKeyedScoped&lt;IPricingStrategy, VipPricing&gt;(CustomerType.Vip);   // ключ при регистрации: CustomerType.Vip
+var strategy = provider.GetRequiredKeyedService&lt;IPricingStrategy&gt;(CustomerType.Vip);   // тот же ключ при запросе — совпал</code></pre>
+      </div>
+      <p>Ошибиться легко именно здесь: зарегистрировали с ключом <code>CustomerType.Vip</code>, а просите
+        <code>"vip"</code> — это разные ключи, и контейнер ответит <code>InvalidOperationException</code>
+        (неизвестный ключ проверен в разделе «Уровень 3» ниже).</p>
+    </div>
+    <div class="box note">
       <span class="t">Разбираем строку <code>resolve(type).Calculate(order)</code></span>
       <ul>
         <li><strong><code>Func&lt;CustomerType, IPricingStrategy&gt;</code></strong> — это <strong>делегат</strong>:
@@ -185,8 +205,10 @@ public sealed class OrderService([FromKeyedServices] Func&lt;CustomerType, IPric
     <h2>Как это выглядит в реальном проде</h2>
     <p>В рабочем проекте стратегий не три, а десяток, и добавляют их разные люди в разное время. Главная
       работа здесь — не написать интерфейс, а <strong>собрать регистрации так, чтобы выбор нельзя было
-      перепутать</strong>. Ниже три уровня, и все числа взяты из прогона
-      <code>dotnet run --project scripts/probe/DiProbe</code> (33 проверки, расхождений нет).</p>
+      перепутать</strong>. Ниже — <strong>три альтернативных способа</strong> это сделать (руками, сканом
+      сборки и ключами в контейнере <code>.NET 8+</code>): это не этапы одного процесса и не шаги, которые
+      проходят по очереди, а три подхода под разные задачи проекта — выбирают один из них. Все числа взяты из
+      прогона <code>dotnet run --project scripts/probe/DiProbe</code> (33 проверки, расхождений нет).</p>
 
     <h3>Уровень 1. Руками: строки регистраций</h3>
     <div class="codewrap">
@@ -194,10 +216,19 @@ public sealed class OrderService([FromKeyedServices] Func&lt;CustomerType, IPric
 builder.Services.AddScoped&lt;IPricingStrategy, CashStrategy&gt;();           // вторая регистрация подряд
 var strategy = provider.GetRequiredService&lt;IPricingStrategy&gt;();       // resolve без ключа</code></pre>
     </div>
+    <p>В рабочем коде такую строку пишет не тест, а потребитель — сервис, который просит интерфейс в
+      конструкторе и о двух регистрациях ничего не знает:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class Checkout(IPricingStrategy strategy)               // потребитель просит интерфейс без ключа
+{
+    public decimal Total(Order order) =&gt; strategy.Calculate(order);   // и не знает, что реализаций две
+}</code></pre>
+    </div>
     <div class="box warn">
       <span class="t">Прогон: тихая подмена вместо ошибки</span>
       <p>Стенд дал ровно это: <code>GetRequiredService&lt;IPricingStrategy&gt;()</code> вернул
-        <strong>CashStrategy</strong> — последнюю зарегистрированную. Контейнер не упал и ничего не
+        <strong>CashStrategy</strong> — последнюю зарегистрированную, — и именно она молча попадает в
+        конструктор <code>Checkout</code> выше. Контейнер не упал и ничего не
         предупредил. Обе реализации при этом живы: <code>GetServices&lt;IPricingStrategy&gt;()</code> вернул
         <strong>2</strong> штуки. То есть «руками и без ключа» — это выбор, который не проверяют ни
         компилятор, ни контейнер.</p>
@@ -205,7 +236,22 @@ var strategy = provider.GetRequiredService&lt;IPricingStrategy&gt;();       // r
 
     <h3>Уровень 2. Scrutor: скан сборки</h3>
     <p>Когда стратегии — это подключаемые модули (скидки, способы доставки, форматы экспорта), регистрации
-      вручную не пишут: одна строка скана находит все реализации контракта в сборке.</p>
+      вручную не пишут: одна строка скана находит все реализации контракта в сборке. Чтобы стратегию потом
+      можно было найти по ключу, контракт должен уметь назвать свой ключ: в стенде у
+      <code>IPricingStrategy</code> для этого одно свойство <code>Kind</code> (это другой вариант контракта,
+      чем в наглядном примере выше: там интерфейс умел считать, а здесь — называть свой ключ), а ключ зашит
+      прямо в класс реализации — поэтому имена классов в регистрации не пишутся:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public interface IPricingStrategy                                 // контракт для выбора по ключу
+{
+    string Kind { get; }                                          // ключ стратегии: "card", "cash", "bonus"
+}
+
+public sealed class CardStrategy : IPricingStrategy { public string Kind =&gt; "card"; }   // реализация: ключ "card" прямо в классе</code></pre>
+    </div>
+    <p>Скан ниже найдёт все три такие реализации (в стенде это <code>CardStrategy</code>,
+      <code>CashStrategy</code> и <code>BonusStrategy</code>), а словарь по ключу потом берёт ключи прямо из
+      свойства <code>Kind</code> собранных объектов:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">builder.Services.Scan(scan =&gt; scan                                   // Scan — расширение Scrutor
     .FromAssemblyOf&lt;IPricingStrategy&gt;()                                // сборка, где живут стратегии
