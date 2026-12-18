@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Стенд главы 24 «Подключение к БД из .NET»: отмена запроса, обрыв соединения и idle in transaction.
+# Поднимает postgres:16 в Docker с портом 55433 и запускает стенд с Npgsql 8.0.6.
+set -uo pipefail
+
+CONTAINER=cancelprobe-db                          # имя контейнера стенда
+PORT=55433                                        # порт на хосте
+cd "$(dirname "$0")" || exit 1                    # работаем от каталога стенда
+
+docker rm -f "$CONTAINER" >/dev/null 2>&1         # убрать контейнер прошлого прогона
+trap 'docker rm -f "$CONTAINER" >/dev/null 2>&1' EXIT   # уборка при выходе
+
+docker run -d --rm --name "$CONTAINER" -p "$PORT":5432 \
+    -e POSTGRES_PASSWORD=secret -e POSTGRES_DB=probe postgres:16 >/dev/null   # сам PostgreSQL
+
+for _ in $(seq 1 30); do                          # ждём готовности сервера (до 30 с)
+    docker exec "$CONTAINER" pg_isready -U postgres -d probe >/dev/null 2>&1 && break
+    sleep 1
+done
+
+rm -rf bin obj                                    # чистая сборка каждый прогон
+dotnet restore --source "$HOME/.nuget/packages" -v q >/dev/null   # Npgsql и зависимости — из локального кеша
+dotnet run --no-restore -- "Host=localhost;Port=$PORT;Username=postgres;Password=secret;Database=probe"   # проверки стенда

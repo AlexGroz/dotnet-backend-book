@@ -985,3 +985,25 @@ bash scripts/probe/LogParseProbe/run.sh
 Времена зависят от машины; проверяются условия `bytesMs < naiveMs`, равенство результатов и нулевые аллокации
 на путях без `string`.
 
+## Отмена запроса, обрыв соединения и idle in transaction
+
+```bash
+bash scripts/probe/CancelProbe/run.sh
+```
+
+Одиннадцать проверок, глава 24 «Подключение к БД из .NET: ADO.NET и пул соединений». Поднимает `postgres:16` на
+порту 55433, собирает стенд с `Npgsql` 8.0.6 (пакет и зависимости — из локального кеша NuGet:
+`dotnet restore --source "$HOME/.nuget/packages"`), контейнер убирается по `trap`:
+
+1. Отмена токеном (`CancellationTokenSource(300)` на `SELECT pg_sleep(5)`): `OperationCanceledException` с
+   внутренним `PostgresException 57014`, ожидание прервано за ~350 мс, backend после отмены — `idle`.
+2. Отмена внутри транзакции: следующая команда получает `25P02` (transaction is aborted), вставленная до
+   отмены строка после `ROLLBACK` в базе не остаётся.
+3. `pg_terminate_backend` во время транзакции: клиент видит `PostgresException 57P01`, незафиксированная
+   строка в базу не попадает.
+4. `idle in transaction`: состояние видно в `pg_stat_activity`, второй писатель той же строки ждёт
+   (`wait_event_type = Lock`, в `pg_locks` есть невыданная блокировка).
+5. `SET idle_in_transaction_session_timeout = 500`: после 1,5 с простоя в транзакции следующая команда
+   получает `25P03`.
+
+

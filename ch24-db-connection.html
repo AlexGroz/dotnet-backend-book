@@ -226,6 +226,60 @@ await tx2.CommitAsync(ct);                                          // 7) сра
       уведомление, брокер), — до или после; а событие для соседей надёжно сохраняется в <code>outbox</code> внутри
       той же транзакции.</p>
 
+    <h2>Отмена запроса, обрыв соединения и <code>idle in transaction</code></h2>
+    <p>Открытая транзакция — это ещё и ответственность за то, что будет, если запрос отменят или соединение
+      оборвётся. Числа и коды ниже — из прогона <code>scripts/probe/CancelProbe/run.sh</code> (11 проверок,
+      Npgsql 8.0.6, <code>postgres:16</code>).</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">await using var conn = new NpgsqlConnection(cs);                  // соединение приложения
+await conn.OpenAsync(ct);                                         // открыли (взяли из пула Npgsql)
+
+await using var begin = new NpgsqlCommand("BEGIN", conn);         // начали транзакцию вручную
+await begin.ExecuteNonQueryAsync(ct);                             // выполнили BEGIN
+await using var ins = new NpgsqlCommand("INSERT INTO t(id, v) VALUES (1, 0)", conn);   // пишем строку
+await ins.ExecuteNonQueryAsync(ct);                               // строка видна только нам
+
+using var timeout = new CancellationTokenSource(300);             // отменяем запрос через 300 мс
+try
+{
+    await using var sleep = new NpgsqlCommand("SELECT pg_sleep(5)", conn);   // долгий запрос в транзакции
+    await sleep.ExecuteScalarAsync(timeout.Token);                // отмена придёт сюда
+}
+catch (OperationCanceledException ex)                             // Npgsql: отмена + 57014 внутри
+{
+    // транзакция теперь aborted: следующая команда — 25P02
+}
+
+await using var rb = new NpgsqlCommand("ROLLBACK", conn);         // выйти из aborted можно только откатом
+await rb.ExecuteNonQueryAsync(ct);                                // строка не попадёт в базу</code></pre>
+    </div>
+    <ul>
+      <li><strong>Отмена токеном прерывает ожидание:</strong> <code>SELECT pg_sleep(5)</code> с отменой через
+        300 мс закончился за <strong>352 мс</strong> — <code>OperationCanceledException</code>, внутри
+        <code>PostgresException</code> с кодом <code>57014</code> (<code>query_canceled</code>). После отмены
+        backend снова <code>idle</code>.</li>
+      <li><strong>Отмена внутри транзакции её ломает:</strong> следующая же команда в той же транзакции
+        получает <code>25P02</code> (<code>current transaction is aborted</code>) — выйти можно только
+        <code>ROLLBACK</code>; вставленная до отмены строка в базу не попала (<code>count = 0</code>).</li>
+      <li><strong>Обрыв соединения сервером</strong> (<code>pg_terminate_backend</code>) клиент видит как
+        <code>PostgresException 57P01</code>, а незафиксированная транзакция откатывается: строки в базе нет.</li>
+      <li><strong><code>idle in transaction</code> держит блокировки:</strong> соединение после
+        <code>UPDATE</code> без коммита видно в <code>pg_stat_activity</code> как
+        <code>idle in transaction</code>; второй писатель той же строки стоит в ожидании
+        (<code>wait_event_type = Lock</code>, в <code>pg_locks</code> — невыданная блокировка).</li>
+      <li><strong>Таймаут спасает от «забытых» транзакций:</strong> с
+        <code>SET idle_in_transaction_session_timeout = 500</code> сессия, простоявшая в транзакции 1,5 с без
+        команд, рвётся — следующая команда получает <code>25P03</code>.</li>
+    </ul>
+    <div class="box tip">
+      <span class="t">Что из этого следует в коде</span>
+      <p>Передавайте <code>CancellationToken</code> во все вызовы БД (он же приходит от HTTP-запроса) и
+        закрывайте транзакцию в <code>using</code>: после отмены или обрыва незафиксированное изменение
+        откатится, но соединение всё равно надо вернуть в пул освобождённым. И следите за
+        <code>idle in transaction</code> в <code>pg_stat_activity</code> — это не «пустой» простаивающий
+        сеанс, а удержанное соединение и блокировки.</p>
+    </div>
+
     <h2><code>TransactionScope</code>: legacy-транзакция «через Ambient»</h2>
     <p>В старом коде транзакцию часто открывали не на соединении, а «вокруг» кода:
       <code>new TransactionScope()</code> создаёт <em>ambient</em>-транзакцию (<code>Transaction.Current</code>),
