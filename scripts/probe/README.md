@@ -931,6 +931,29 @@ bash scripts/probe/replication/run.sh
 ожидания коммита при синхронной репликации, переключение хостов внутри `Npgsql` (`MultiHostDataSource` есть в
 сборке 8.0.6 из локального кеша — проверено по сборке, не прогоном).
 
+## PgBouncer: пул поверх пула и ловушки Transaction Pooling
+
+```bash
+bash scripts/probe/pgbouncer/run.sh
+```
+
+Семь проверок, глава 32a «PgBouncer и Transaction Pooling: пул поверх пула». Поднимает в Docker `postgres:16`
+(`pgb-pg`) и `edoburu/pgbouncer` (`pgb`, образ PgBouncer 1.26.2) в сети `pgb-net`: режим
+`POOL_MODE=transaction`, `AUTH_TYPE=scram-sha-256`, `DEFAULT_POOL_SIZE=2`; всё убирается по `trap`.
+
+1. Клиент подключается через пулер: `psql -h pgb -U postgres -d probe` → `select 1` = 1.
+2. `SHOW CONFIG` в админ-консоли (`-d pgbouncer`): `pool_mode = transaction`; настройка
+   `max_prepared_statements` есть и в прогоне равна `200`.
+3. Временная таблица первого клиента видна второму (`SELECT count(*) FROM tt` = 1), а повторное
+   `CREATE TEMP TABLE tt` даёт `already exists` — сессионное состояние остаётся на серверном соединении.
+4. SQL-`PREPARE p1` в одном клиенте и `EXECUTE p1(1)` при занятом соединении пула →
+   `prepared statement "p1" does not exist`.
+5. Пять клиентов одновременно в транзакциях → на PostgreSQL только 2 клиентских backend'а
+   (`DEFAULT_POOL_SIZE=2`).
+
+Не проверялось: поведение `Npgsql` с протокольными prepared statements, сессионные `SET`, `LISTEN`,
+advisory-локи, режим `session`, команды `PAUSE`/`RESUME`/`RELOAD`, отказоустойчивость самого PgBouncer.
+
 
 
 ## Разбор лога без аллокаций: 200 000 строк тремя путями

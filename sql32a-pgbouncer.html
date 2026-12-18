@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 32a · PgBouncer и Transaction Pooling: пул поверх пула</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/sql.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="sql.html">← Оглавление</a>
+  <span class="booktitle">SQL и PostgreSQL</span>
+  <a href="sql33-monitoring.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">SQL · Часть IX · Практика</div>
+    <h1>Глава 32a. PgBouncer и Transaction Pooling: пул поверх пула</h1>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «У вас десять инстансов приложения, у каждого свой пул соединений, и база
+        упирается в <code>max_connections</code>. Поставили PgBouncer в режиме transaction — и начались
+        ошибки «prepared statement does not exist» и странные временные таблицы. Что произошло?»</p>
+      <p><strong>Фокус ответа:</strong> в transaction-режиме серверное соединение возвращается в пул после
+        каждой транзакции, поэтому сессионное состояние (временные таблицы, SQL-<code>PREPARE</code>) больше
+        не принадлежит одному клиенту; пул ограничивает число серверных соединений, но требует отказаться от
+        «сессионных» привычек.
+        <em>(Антипаттерн, на котором сыплются: «поставим PgBouncer и ничего в коде не поменяем — это же
+          прозрачный прокси»)</em></p>
+    </div>
+    <p class="sublead">Зачем пул поверх пула, чем transaction-режим отличается от session и какие привычки
+      приложения он ломает.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Зачем пул поверх пула</h2>
+    <p>Каждое соединение к PostgreSQL — отдельный процесс на сервере, и число таких процессов ограничено
+      <code>max_connections</code>. Встроенный пул <code>Npgsql</code> (глава 32) живёт <em>внутри одного
+      процесса</em>: десять инстансов приложения — это десять независимых пулов, каждый из которых может
+      занять свои соединения. <strong>PgBouncer</strong> ставят между приложением и базой: он держит мало
+      серверных соединений и мультиплексирует на них много клиентских.</p>
+    <ul>
+      <li><strong>Клиентское соединение</strong> — приложение → PgBouncer;</li>
+      <li><strong>серверное соединение</strong> — PgBouncer → PostgreSQL.</li>
+    </ul>
+    <p>Числа и поведение ниже — из прогона <code>scripts/probe/pgbouncer/run.sh</code> (7 проверок,
+      <code>postgres:16</code> + <code>edoburu/pgbouncer</code> в Docker, режим <code>transaction</code>,
+      <code>DEFAULT_POOL_SIZE=2</code>).</p>
+
+    <h2>Что показал прогон</h2>
+    <ul>
+      <li>Пять клиентов одновременно внутри транзакций — а к PostgreSQL всего <strong>два соединения</strong>
+        (по <code>DEFAULT_POOL_SIZE=2</code>): <code>pg_stat_activity</code> на сервере показывает 2 клиентских
+        backend'а.</li>
+      <li>Режим виден в админ-консоли: <code>SHOW CONFIG</code> → <code>pool_mode | transaction</code>.</li>
+      <li>Клиент подключается к PgBouncer как к обычному PostgreSQL — в прогоне через
+        <code>psql -h pgb -U postgres -d probe</code> (в строке подключения меняются только хост и порт).</li>
+    </ul>
+
+    <h2>Режимы пулирования: что именно возвращается в пул</h2>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- админ-консоль PgBouncer: посмотреть режим и размер пула
+SHOW CONFIG;                       -- строки pool_mode и default_pool_size
+-- pool_mode: session — серверное соединение занято, пока жив клиент
+-- pool_mode: transaction — соединение возвращается в пул после каждой транзакции</code></pre>
+    </div>
+    <ul>
+      <li><strong><code>session</code></strong> — серверное соединение закреплено за клиентом на всю его сессию:
+        выигрыш меньше (клиент держит соединение, пока не отключится), зато привычная семантика сессии
+        сохраняется.</li>
+      <li><strong><code>transaction</code></strong> — серверное соединение возвращается в пул после
+        <code>COMMIT</code>/<code>ROLLBACK</code>: именно поэтому пул из двух соединений обслуживает пятерых
+        клиентов. Плата — всё «сессионное» перестаёт принадлежать одному клиенту.</li>
+    </ul>
+
+    <h2>Ловушки transaction-режима (проверено прогоном)</h2>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- клиент 1: временная таблица живёт на серверном соединении
+CREATE TEMP TABLE tt(id int);      -- таблица сессии
+INSERT INTO tt VALUES (1);         -- строка в ней
+
+-- клиент 2 (другое соединение клиента, то же серверное — из пула)
+SELECT count(*) FROM tt;           -- 1: состояние клиента 1 ему видно
+CREATE TEMP TABLE tt(id int);      -- ERROR: relation "tt" already exists
+
+-- клиент 1: SQL-уровневый prepared statement тоже привязан к серверному соединению
+PREPARE p1(int) AS SELECT $1;      -- готовим запрос
+EXECUTE p1(1);                     -- здесь — ERROR: prepared statement "p1" does not exist</code></pre>
+    </div>
+    <ul>
+      <li><strong>Временная таблица «перетекает» к другому клиенту.</strong> Клиент 2 читает
+        <code>tt</code> первого клиента (<code>count(*) = 1</code>), а попытка создать свою таблицу с тем же
+        именем даёт <code>already exists</code>. В session-режиме такого не было бы: соединение не отдавали
+        другому.</li>
+      <li><strong>SQL-<code>PREPARE</code> теряется.</strong> Пока серверное соединение занято другим клиентом,
+        запрос уходит на другое — <code>prepared statement "p1" does not exist</code>.</li>
+      <li><strong>Протокольные prepared statements — отдельная история.</strong> У PgBouncer 1.26 есть
+        настройка <code>max_prepared_statements</code> (в прогоне <code>SHOW CONFIG</code> показал
+        <code>200</code>): она про prepared statements <em>протокола</em> (их шлют драйверы), а не про SQL
+        <code>PREPARE</code>. Поведение с реальным драйвером (<code>Npgsql</code>) стендом
+        <strong>не проверялось</strong>.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Что ломается в transaction-пулинге</span>
+      <p>Всё, что привязано к сессии, а не к транзакции: временные таблицы, SQL-<code>PREPARE</code>,
+        сессионные <code>SET</code>, <code>LISTEN</code>, сессионные advisory-локи. В прогоне проверены
+        временные таблицы и <code>PREPARE</code>; остальное — по документации, стендом не проверялось.</p>
+    </div>
+
+
+    <div class="box note">
+      <span class="t">Что проверено, а что нет</span>
+      <p>Проверено прогоном (7 проверок): подключение через PgBouncer, <code>pool_mode = transaction</code> в
+        <code>SHOW CONFIG</code>, наличие настройки <code>max_prepared_statements</code>, «перетекание»
+        временной таблицы между клиентами и <code>already exists</code> при повторном создании, потеря
+        SQL-<code>PREPARE</code> на другом соединении пула, ограничение серверных соединений (5 клиентов → 2
+        соединения). Не проверялось: поведение <code>Npgsql</code> с протокольными prepared statements,
+        сессионные <code>SET</code>, <code>LISTEN</code> и advisory-локи, режим <code>session</code>,
+        админ-команды <code>PAUSE</code>/<code>RESUME</code>/<code>RELOAD</code>, отказоустойчивость самого
+        PgBouncer.</p>
+    </div>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Зачем PgBouncer, если у Npgsql уже есть пул?»</strong> — пул Npgsql живёт внутри процесса:
+        у каждого инстанса приложения он свой. PgBouncer стоит <em>между</em> ними и держит общее малое число
+        серверных соединений: в прогоне пять клиентов обслужили два соединения к PostgreSQL.</li>
+      <li><strong>«Чем transaction-режим отличается от session?»</strong> — в <code>session</code> серверное
+        соединение закреплено за клиентом до конца его сессии, в <code>transaction</code> возвращается в пул
+        после каждой транзакции. Второй даёт больше переиспользования, но ломает всё сессионное.</li>
+      <li><strong>«Почему в transaction-режиме падает <code>PREPARE</code>?»</strong> — SQL-уровневый prepared
+        statement принадлежит серверному соединению: если следующий запрос клиента попал на другое соединение
+        пула, получаем <code>prepared statement "p1" does not exist</code>.</li>
+      <li><strong>«Что ещё ломается в transaction-режиме?»</strong> — временные таблицы (в прогоне таблица
+        первого клиента видна второму, а повторное создание даёт <code>already exists</code>), сессионные
+        <code>SET</code>, <code>LISTEN</code>, сессионные advisory-локи.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Приложение использует временные таблицы, а мы хотим transaction-пулинг. Что делать?»</strong>
+        <span class="tag lead">Middle</span> — отказаться от временных таблиц в пользу CTE/подзапросов либо
+        включить session-режим для этого приложения (или отдельный пул под него): сессионное состояние в
+        transaction-режиме не изолировано.
+        <br><em>Добивка:</em> «Как понять, что дело именно в пулинге?» — ждут ответа про ошибку
+        <code>already exists</code>/«таблица пропала» и про <code>SHOW POOLS</code>/<code>SHOW CONFIG</code>
+        в админ-консоли.</li>
+      <li><strong>«Драйвер шлёт prepared statements. Что настроить в PgBouncer?»</strong>
+        <span class="tag core">Senior</span> — у PgBouncer 1.26 есть <code>max_prepared_statements</code> (в
+        прогоне <code>200</code>); но это про протокольные prepared statements, а не про SQL
+        <code>PREPARE</code>, и поведение конкретного драйвера надо проверять, а не предполагать.
+        <br><em>Добивка:</em> «Чем отличается SQL <code>PREPARE</code> от протокольного prepared statement?» —
+        ждут ответа, что первый — команда сессии, а второй — часть расширенного протокола, которую пулер может
+        отслеживать.</li>
+      <li><strong>«В прогоне пять клиентов дали два соединения. Сколько поставить
+        <code>DEFAULT_POOL_SIZE</code>?»</strong> <span class="tag lead">Middle</span> — размер пула
+        подбирают от числа одновременных транзакций, а не от числа клиентов: это компромисс между ожиданием
+        клиентов в очереди и числом процессов PostgreSQL.
+        <br><em>Добивка:</em> «Где увидеть, что клиенты ждут?» — в админ-консоли PgBouncer (<code>SHOW
+        POOLS</code>: активные и ожидающие клиенты); стендом это не проверялось.</li>
+    </ol>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>PgBouncer — пул <em>между</em> приложением и PostgreSQL: много клиентских соединений на малое число
+          серверных (5 клиентов → 2 соединения при <code>DEFAULT_POOL_SIZE=2</code>).</li>
+        <li><code>pool_mode</code>: <code>session</code> — соединение за клиентом до конца сессии;
+          <code>transaction</code> — возвращается в пул после каждой транзакции.</li>
+        <li>Проверенные ловушки transaction-режима: temp-таблица видна другому клиенту и даёт
+          <code>already exists</code>; SQL-<code>PREPARE</code> на другом соединении —
+          <code>prepared statement "p1" does not exist</code>.</li>
+        <li><code>max_prepared_statements</code> (в прогоне <code>200</code>) — про протокольные prepared
+          statements, а не про SQL <code>PREPARE</code>.</li>
+        <li>Сессионное в transaction-режиме не изолировано — это надо либо убрать из кода, либо пустить такое
+          приложение через <code>session</code>.</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="sql32-dotnet-npgsql.html">← <span class="sp">Глава 32. Работа с PostgreSQL из .NET</span></a>
+      <a href="sql33-monitoring.html"><span class="sp">Глава 33. Мониторинг и эксплуатация</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
+
