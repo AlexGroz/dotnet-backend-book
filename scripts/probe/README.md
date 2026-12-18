@@ -1105,6 +1105,34 @@ Kestrel-хоста (`gateway`, `orders`, `billing`) и «STS» с HMAC-подп�
 Не проверялось стендом: настоящий OAuth 2.0 / OpenID Connect (роль STS играет сам стенд), refresh-токены,
 mTLS и сетевые политики, аудит и маскирование `Authorization` в логах.
 
+## Компонентный тест: WebApplicationFactory + Testcontainers
+
+```bash
+bash scripts/probe/ComponentTestProbe/run.sh
+```
+
+Восемь проверок, глава 13 «Тестирование микросервисов: компонентные тесты». В каталоге два проекта и
+решение `ComponentTestProbe.sln`: сервис заказов (`Service` — `POST /orders` пишет строку в PostgreSQL и
+публикует событие в RabbitMQ) и сам стенд-тест (`ComponentTestProbe`). Пакеты `Mvc.Testing` 8.0.11 и
+`Testcontainers.*` 3.10.0 в офлайн-кеше отсутствуют — `ensure-feed.py` скачивает их замыкание с
+globalcdn.nuget.org в `scripts/.cache/feed` (каталог `.cache` в `.gitignore`), затем restore идёт из кеша и
+этого фида:
+
+1. `WebApplicationFactory<Program>` поднимает сервис в памяти: `BaseAddress` = `http://localhost/`.
+2. Testcontainers поднимает настоящие `postgres:16` и `rabbitmq:3.13-management`; сервер базы отвечает
+   `PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1)`.
+3. `POST /orders {id:1, amount:100}` → `201`; в базе контейнера строка `id = 1` (проверка своим
+   `NpgsqlConnection`), в очереди `orders.created` — событие `{"id":1,"amount":100}` (проверка своим
+   `RabbitMQ.Client`).
+4. `GET /orders/1` → `200`, `{"id":1,"amount":100}`.
+5. Второй заказ → строка `id = 2` и событие `{"id":2,…}`.
+6. `POST /orders {id:3, amount:-5}` → `400`, в базе 0 строк `id = 3` и в очереди 0 событий.
+
+Грабли, которые пришлось пройти стенду: `public partial class Program;` в сервисе; консольный тест с
+top-level statements создаёт собственный `Program` (нужен явный класс с `Main`); `WebApplicationFactory`
+ищет корень содержимого от `.sln`, а имя сборки сервиса должно совпадать с каталогом. Не проверялось:
+оформление в xunit, заглушки соседних сервисов, WireMock и подобные, время прогона в CI.
+
 
 
 
