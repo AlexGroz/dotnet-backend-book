@@ -261,9 +261,10 @@ ok   | время: Fluent Builder медленнее конструктора, �
     </div>
     <h2>Как это выглядит в реальном проде</h2>
     <p>В главе строитель собирал заказ. В проекте на том же приёме держится вся инициализация: конфигурация,
-      хост, модель EF Core и правила валидации. Всё ниже прогнано стендом
+      хост, модель EF Core и правила валидации. Метаданные и числа ниже — из прогона стендом
       <code>dotnet run --project scripts/probe/BuilderProbe</code> (25 проверок, расхождений нет) на .NET 8,
-      Microsoft.EntityFrameworkCore.Sqlite 8.0.13 и FluentValidation 12.2.0.</p>
+      Microsoft.EntityFrameworkCore.Sqlite 8.0.13 и FluentValidation 12.2.0; боевой код приложения добавлен в
+      каждый уровень и проверен отдельно (сказано в конце раздела).</p>
 
     <h3>Уровень 1: <code>ConfigurationBuilder</code> — порядок источников и есть сценарий</h3>
     <p>Конфигурация в .NET собирается ровно как в главе: шаги <code>Add…</code> добавляют источники,
@@ -286,6 +287,30 @@ ok   | время: Fluent Builder медленнее конструктора, �
       <p>Отсюда правило прода: порядок <code>Add…</code> — это приоритет. Источник, добавленный последним, побеждает
         предыдущие — приоритет задаётся порядком вызовов, а не отдельной настройкой.</p>
     </div>
+
+    <p>В проекте та же цепочка собирает конфигурацию приложения: файл, переменные среды, аргументы командной
+      строки — и побеждает источник, добавленный последним:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: порядок строк — это приоритет источников
+var configuration = new ConfigurationBuilder()                        // fluent-интерфейс из BCL
+    .SetBasePath(Directory.GetCurrentDirectory())                     // где искать файлы
+    .AddJsonFile("appsettings.json", optional: false)                 // источник №1: файл настроек
+    .AddEnvironmentVariables("SHOP_")                                 // источник №2: переменные окружения SHOP_*
+    .AddCommandLine(args)                                             // источник №3: аргументы запуска — самый сильный
+    .Build();                                                         // Build() собирает источники в один объект
+
+public sealed class ShopOptions(IConfiguration configuration)         // потребитель — обычный сервис
+{
+    public string Name =&gt; configuration["Shop:Name"]                  // ключ из самого приоритетного источника
+        ?? throw new InvalidOperationException("Shop:Name не задан"); // без ключа — понятная ошибка на старте
+}</code></pre>
+    </div>
+    <p>В ASP.NET Core такой <code>ConfigurationBuilder</code> собирает за вас хост:
+      <code>WebApplication.CreateBuilder(args)</code> уже включает источники в нужном порядке — в прогоне вне
+      репозитория у хоста в списке провайдеров видны два <code>JsonConfigurationProvider</code> (файлы
+      настроек), провайдеры переменных окружения и <code>ChainedConfigurationProvider</code>. Поэтому свой
+      <code>ConfigurationBuilder</code> в обычном
+      приложении пишут только там, где хоста нет, — в консольной утилите, миграторе или библиотеке.</p>
 
     <h3>Уровень 2: <code>WebApplicationBuilder</code> — регистрация до <code>Build()</code>, сервис после</h3>
     <p>Тот самый <code>var builder = WebApplication.CreateBuilder(args);</code> из каждого <code>Program.cs</code> —
@@ -311,6 +336,22 @@ var settings = app.Services.GetRequiredService&lt;ShopSettings&gt;();  // сер
           настроек и переменных равно <code>Production</code>.</li>
       </ul>
     </div>
+    <p>Боевой <code>Program.cs</code> держит ту же границу: настройки и регистрации — до <code>Build()</code>,
+      а после него собирается только конвейер; сервисы контейнера получают параметрами эндпоинтов, а не
+      достают из <code>app.Services</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: до Build() — конфигурация и регистрации, после Build() — только конвейер
+var builder = WebApplication.CreateBuilder(args);                     // хост уже прочитал конфигурацию
+builder.Services.Configure&lt;ShopOptions&gt;(builder.Configuration.GetSection("Shop")); // настройки — до Build()
+builder.Services.AddSingleton&lt;ReportBuilder&gt;();                        // сервисы — до Build()
+var app = builder.Build();                                            // контейнер и конвейер собраны
+app.MapGet("/shop", (IOptions&lt;ShopOptions&gt; options) =&gt; options.Value.Name); // сервис приходит параметром эндпоинта
+app.Run();                                                            // запуск хоста</code></pre>
+    </div>
+    <p>Правило то же, что в прогоне: всё, что участвует в сборке, регистрируется до <code>Build()</code>, а
+      сам <code>WebApplicationBuilder</code> из <code>Program.cs</code> — тот же строитель, что проверялся
+      выше.</p>
+
     <h3>Уровень 3: <code>ModelBuilder</code> EF Core — сборка модели до первой строки SQL</h3>
     <p>В <code>OnModelCreating</code> EF Core передаёт <code>ModelBuilder</code> — тот же строитель: шаги
       <code>Entity&lt;T&gt;().Property(…)</code> описывают модель, а результат виден в метаданных
@@ -340,6 +381,34 @@ var settings = app.Services.GetRequiredService&lt;ShopSettings&gt;();  // сер
         а метаданные читаются из <code>db.Model</code>.</p>
     </div>
 
+    <p>В проекте контекст регистрируется в <code>Program.cs</code>, а правила модели не копятся в
+      <code>OnModelCreating</code>: у каждой сущности свой класс
+      <code>IEntityTypeConfiguration&lt;T&gt;</code>, который находит одна строка:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: контекст регистрируется один раз на приложение
+builder.Services.AddDbContext&lt;ShopDb&gt;(options =&gt; options.UseSqlite(cs)); // строка сборки контейнера
+
+// правила одной сущности — отдельным классом
+public sealed class DbOrderConfiguration : IEntityTypeConfiguration&lt;DbOrder&gt; // тот же ModelBuilder, только для DbOrder
+{
+    public void Configure(EntityTypeBuilder&lt;DbOrder&gt; builder)        // вызывается при сборке модели
+    {
+        builder.Property(o =&gt; o.Note).HasMaxLength(200);             // длина строки — 200, как в прогоне
+        builder.Property(o =&gt; o.Total).HasPrecision(10, 2);           // decimal(10, 2)
+    }
+}
+
+public sealed class ShopDb(DbContextOptions&lt;ShopDb&gt; options) : DbContext(options) // контекст
+{
+    public DbSet&lt;DbOrder&gt; Orders =&gt; Set&lt;DbOrder&gt;();                // таблица заказов
+    protected override void OnModelCreating(ModelBuilder modelBuilder) // ModelBuilder на входе
+        =&gt; modelBuilder.ApplyConfigurationsFromAssembly(typeof(ShopDb).Assembly); // все IEntityTypeConfiguration из сборки
+}</code></pre>
+    </div>
+    <p>Результат тот же, что в прогоне: <code>GetMaxLength()</code> — <code>200</code>,
+      <code>GetPrecision()</code>/<code>GetScale()</code> — <code>10</code>/<code>2</code>, только настройки
+      разложены по классам рядом со своими сущностями и <code>OnModelCreating</code> не растёт.</p>
+
     <h3>Уровень 4: FluentValidation — тот же fluent-стиль для правил</h3>
     <p>FluentValidation строит не объект, а <em>набор правил</em>: <code>RuleFor(…).GreaterThan(0)</code> — это тот
       же fluent-интерфейс, что <code>WithTotal(…)</code>, только «шагами» описывается валидация, а
@@ -365,6 +434,40 @@ var settings = app.Services.GetRequiredService&lt;ShopSettings&gt;();  // сер
         <li>Цена проверки: <code>632 Б</code> аллокаций на одну валидацию валидного объекта — <code>Validate()</code>
           не «бесплатный getter»: результат проверки тоже объект.</li>
       </ul>
+    </div>
+
+    <p>В проекте валидаторы регистрируются сканом сборки, а потребитель просит
+      <code>IValidator&lt;Order&gt;</code> конструктором и проверяет команду до работы с ней:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: все валидаторы сборки — в контейнер
+builder.Services.AddValidatorsFromAssemblyContaining&lt;OrderValidator&gt;(); // пакет FluentValidation.DependencyInjectionExtensions
+
+public sealed class CreateOrderHandler(IValidator&lt;Order&gt; validator, ILogger&lt;CreateOrderHandler&gt; logger) // валидатор — обычная зависимость
+{
+    public async Task&lt;string&gt; HandleAsync(Order order, CancellationToken ct) // метод, который зовёт эндпоинт
+    {
+        var result = await validator.ValidateAsync(order, ct);            // все правила за один вызов
+        if (!result.IsValid)                                              // есть ошибки
+            throw new ValidationException(result.Errors);                 // исключение FluentValidation — заказ не создан
+        logger.LogInformation("Заказ на {Total} принят", order.Total);     // что приняли — в лог
+        return "ok";                                                      // эндпоинт отдаёт результат
+    }
+}</code></pre>
+    </div>
+    <p>Та же строка <code>ValidateAsync</code>, что в главе, но правила приехали из контейнера: новый класс
+      правил не требует правки обработчика — достаточно положить валидатор в сборку.</p>
+    <div class="box note">
+      <span class="t">Эти примеры — не из прогона стенда</span>
+      <p>Боевой код уровней (<code>ConfigurationBuilder</code> с <code>AddJsonFile</code>/<code>AddCommandLine</code>,
+        <code>Configure&lt;ShopOptions&gt;</code>, <code>ApplyConfigurationsFromAssembly</code>,
+        <code>AddValidatorsFromAssemblyContaining</code> и <code>CreateOrderHandler</code>) в
+        <code>BuilderProbe</code> не прогонялся: стенд проверяет сам приём (порядок источников, метаданные
+        модели, правила FluentValidation). Код примеров проверен компиляцией и прогоном вне репозитория:
+        аргумент <code>--Shop:Name</code> перекрыл файл (провайдеры в порядке JSON → переменные окружения →
+        аргументы); хост собрал <code>IOptions&lt;ShopOptions&gt;</code> из <code>appsettings.json</code>;
+        <code>ApplyConfigurationsFromAssembly</code> дал <code>Note</code> 200 и <code>Total</code> 10/2;
+        валидатор из DI вернул ошибку <code>Total: Сумма должна быть больше нуля</code>, а обработчик бросил
+        <code>ValidationException</code>.</p>
     </div>
 
     <h3>Чем за это платишь</h3>
