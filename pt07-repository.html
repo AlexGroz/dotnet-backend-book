@@ -337,8 +337,9 @@ builder.Services.AddScoped&lt;OrderService&gt;();</code></pre>
     <h2>Как это выглядит в реальном проде</h2>
     <p>В главе интерфейс репозитория написан руками: <code>IOrderRepository</code> с двумя методами. В проектах
       эту границу часто строят на библиотеке <strong>Ardalis.Specification</strong>: запрос становится классом с
-      именем, а репозиторий — типовым, без <code>IQueryable</code> наружу. Посмотрим, что из этого следует: всё
-      ниже прогнано стендом <code>SpecificationProbe</code> на EF Core 8 + SQLite.</p>
+      именем, а репозиторий — типовым, без <code>IQueryable</code> наружу. Посмотрим, что из этого следует: SQL и
+      числа ниже — из прогона стендом <code>SpecificationProbe</code> на EF Core 8 + SQLite, а боевой код
+      сценариев проверен отдельно (об этом сказано в конце раздела).</p>
 
     <h3>Уровень 1: запрос как класс</h3>
     <div class="codewrap">
@@ -381,6 +382,29 @@ ORDER BY "o"."Total"</code></pre>
       </ul>
     </div>
 
+    <p>В проекте спецификацию вызывает не <code>db.Orders</code>, а репозиторий: потребитель — обработчик
+      сценария, который получает <code>IRepositoryBase&lt;Order&gt;</code> конструктором
+      (<code>OrderRepository</code> — наследник <code>RepositoryBase&lt;Order&gt;</code> из уровня 2):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: контекст и репозиторий агрегата — scoped, сценарий чтения — тоже scoped
+builder.Services.AddDbContext&lt;ShopDb&gt;(o =&gt; o.UseSqlite(cs));                 // единица работы на запрос
+builder.Services.AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;();       // репозиторий агрегата
+builder.Services.AddScoped&lt;OverdueOrdersQuery&gt;();                             // сценарий чтения
+
+public sealed class OverdueOrdersQuery(IRepositoryBase&lt;Order&gt; orders, ILogger&lt;OverdueOrdersQuery&gt; logger) // зависимости видны в конструкторе
+{
+    public async Task&lt;IReadOnlyList&lt;Order&gt;&gt; ListAsync(string customer, DateTime today, CancellationToken ct) // метод, который зовёт эндпоинт
+    {
+        var spec = new OverdueOrdersSpec(customer, today);                    // запрос — именованный класс
+        var result = await orders.ListAsync(spec, ct);                         // в SQL уходят WHERE и ORDER BY из спецификации
+        logger.LogInformation("Просроченных заказов у {Customer}: {Count}", customer, result.Count); // что вернулось — в лог
+        return result;                                                        // эндпоинт отдаёт список
+    }
+}</code></pre>
+    </div>
+    <p>Тот же SQL, что в прогоне выше, только <code>IQueryable</code> наружу не выходит: сценарий видит
+      <code>ListAsync(spec)</code>, а не <code>db.Orders</code>.</p>
+
     <h3>Уровень 2: библиотечный репозиторий без IQueryable</h3>
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed class OrderRepository(ShopDb db, ISpecificationEvaluator evaluator) // репозиторий одного агрегата
@@ -409,6 +433,30 @@ services.AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;();      
     <p>Вот и ответ на спор «репозиторий поверх EF Core — лишний слой»: лишний он тогда, когда пробрасывает
       <code>IQueryable</code>; здесь абстракция отдаёт <em>именованные запросы</em> и ничего, кроме них.</p>
 
+    <p>В приложении этот же узел регистрируется в <code>Program.cs</code> и используется сценарием, который
+      знает только интерфейс библиотеки:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: контекст, оценщик спецификаций и репозиторий агрегата
+builder.Services.AddDbContext&lt;ShopDb&gt;(o =&gt; o.UseSqlite(cs));                 // контекст scoped — единица работы на запрос
+builder.Services.AddSingleton&lt;ISpecificationEvaluator&gt;(SpecificationEvaluator.Default); // оценщик — один на приложение
+builder.Services.AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;();       // репозиторий агрегата — scoped
+builder.Services.AddScoped&lt;PayOrderHandler&gt;();                                // сценарий оплаты — scoped
+
+public sealed class PayOrderHandler(IRepositoryBase&lt;Order&gt; orders, ILogger&lt;PayOrderHandler&gt; logger) // зависимости видны в конструкторе
+{
+    public async Task PayAsync(int id, CancellationToken ct)                  // метод, который зовёт эндпоинт
+    {
+        var order = await orders.GetByIdAsync(id, ct)                         // поиск по ключу — метод библиотеки
+            ?? throw new KeyNotFoundException($"Заказ {id} не найден");        // нет заказа — явная ошибка
+        order.Status = OrderStatus.Paid;                                      // правило смены статуса — в сущности
+        await orders.SaveChangesAsync(ct);                                     // один SaveChanges — одна транзакция
+        logger.LogInformation("Заказ {Id} оплачен", id);                        // что сделали — в лог
+    }
+}</code></pre>
+    </div>
+    <p>Обратите внимание: репозиторий здесь и хранилище, и единица работы — <code>SaveChangesAsync</code>
+      его же метод, отдельный <code>IUnitOfWork</code> из «Как это выглядит в DI» не нужен.</p>
+
     <h3>Уровень 3: Unit of Work — это scoped DbContext</h3>
     <p>Отдельного класса-«менеджера транзакций» в этом варианте нет: единица работы — сам
       <code>DbContext</code>, а её граница — scope контейнера.</p>
@@ -426,6 +474,43 @@ services.AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;();      
           (<code>ReferenceEquals</code> — <code>True</code>), в другом scope — другим; для <code>ShopDb</code>
           то же самое: контексты двух scope — разные объекты.</li>
       </ul>
+    </div>
+
+    <p>В ASP.NET Core отдельная регистрация «единицы работы» не нужна: scope контейнера создаётся на
+      каждый HTTP-запрос, поэтому scoped-репозиторий и его <code>ShopDb</code> внутри одного запроса — один
+      и тот же объект (это и проверено в прогоне выше: <code>ReferenceEquals</code> — <code>True</code> в
+      одном scope и <code>False</code> в разных):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: scope на запрос создаёт сам ASP.NET Core — руками ничего открывать не нужно
+builder.Services.AddDbContext&lt;ShopDb&gt;(o =&gt; o.UseSqlite(cs));                 // scoped: контекст живёт один запрос
+builder.Services.AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;();       // scoped: тот же контекст внутри запроса
+
+public sealed class CreateOrderHandler(IRepositoryBase&lt;Order&gt; orders)       // scoped: получает scoped-репозиторий
+{
+    public async Task&lt;int&gt; HandleAsync(string customer, int total, CancellationToken ct) // метод, который зовёт эндпоинт
+    {
+        var order = new Order { Customer = customer, Total = total, DueDate = DateTime.UtcNow.AddDays(7), Status = OrderStatus.Open }; // новая сущность
+        await orders.AddAsync(order, ct);                                      // в очередь на вставку
+        await orders.SaveChangesAsync(ct);                                     // одна транзакция на запрос
+        return order.Id;                                                       // эндпоинт вернёт идентификатор
+    }
+}</code></pre>
+    </div>
+    <p>Если работа начинается вне запроса (фоновая служба, очередь), scope открывают руками через
+      <code>IServiceScopeFactory</code> — как в главе pt04 «Фабрика», уровень 2. Иначе singleton получил бы
+      scoped-контекст, живущий дольше одного запроса, — ровно то, о чём предупреждает раздел «Как это
+      выглядит в DI»: изменения перестают быть атомарными.</p>
+
+    <div class="box note">
+      <span class="t">Эти примеры — не из прогона стенда</span>
+      <p>Боевой код уровней (<code>OverdueOrdersQuery</code>, <code>PayOrderHandler</code>,
+        <code>CreateOrderHandler</code>, регистрация в <code>Program.cs</code>) в
+        <code>SpecificationProbe</code> не прогонялся: стенд проверяет API библиотеки и SQL, а не сценарии
+        приложения. Версии — Ardalis.Specification 9.1.0 и EF Core 8.0.13 (те же, что в стенде). Код
+        примеров проверен компиляцией и прогоном вне репозитория: просроченные заказы клиента вернулись
+        с сортировкой по сумме (<code>50, 100</code>), оплата через <code>GetByIdAsync</code> +
+        <code>SaveChangesAsync</code> сменила статус на <code>Paid</code>, создание заказа добавило строку
+        в таблицу.</p>
     </div>
 
     <h3>Чем за это платишь</h3>
