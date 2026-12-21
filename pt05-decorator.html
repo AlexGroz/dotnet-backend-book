@@ -354,7 +354,8 @@ builder.Services.AddHttpClient("payments")                                      
       В проекте декораторов обычно два-три, и порядок слоёв — это то, что нельзя доверять памяти.
       Ниже два способа написать его явно; все числа — из прогона
       <code>dotnet run --project scripts/probe/DiProbe</code> (33 проверки, расхождений нет). В стенде
-      контракт назван <code>IPriceCalculator</code> (чтобы не тащить базу), порядок слоёв тот же.</p>
+      контракт назван <code>IPriceCalculator</code> (чтобы не тащить базу), порядок слоёв тот же; боевой код
+      приложения добавлен в каждый уровень и проверен отдельно (сказано в конце раздела).</p>
 
     <h3>Уровень 1. Scrutor: <code>Decorate</code> вместо ручной обёртки</h3>
     <p>Scrutor 4.2.2 даёт расширение <code>Decorate</code>: декоратор описывается отдельной строкой и не
@@ -376,6 +377,23 @@ builder.Services.Decorate&lt;IPriceCalculator, LoggingPriceCalculator&gt;();   /
     <p>Это и есть главная ловушка <code>Decorate</code>: <em>«кто оказался снаружи» решает порядок строк</em>.
       Если переставить два <code>Decorate</code> местами, кэш окажется снаружи логирования, и в журнал
       начнут попадать только промахи. Порядок, который важен бизнесу, стоит закрепить тестом.</p>
+    <p>В проекте у этой регистрации есть потребитель — сервис, который получает интерфейс конструктором и о
+      двух декораторах не знает:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddScoped&lt;Checkout&gt;();                                  // потребитель — scoped, как и база
+
+public sealed class Checkout(IPriceCalculator calculator, ILogger&lt;Checkout&gt; logger) // потребитель видит только интерфейс
+{
+    public decimal Price(string sku)                               // метод, который зовёт эндпоинт
+    {
+        var price = calculator.Price(sku);                         // вызов проходит сквозь все слои декораторов
+        logger.LogInformation("Цена {Sku}: {Price}", sku, price);   // что вернулось — в лог
+        return price;                                              // эндпоинт отдаёт цену
+    }
+}
+
+app.MapGet("/price/{sku}", (string sku, Checkout checkout) =&gt; checkout.Price(sku)); // эндпоинт</code></pre>
+    </div>
 
     <h3>Способ 2. Autofac: <code>RegisterDecorator</code></h3>
     <p>В Autofac декоратор — тоже отдельная регистрация:</p>
@@ -386,6 +404,34 @@ cb.RegisterDecorator&lt;LoggingPriceCalculator, IPriceCalculator&gt;();         
     <p>Прогон: <code>scope.Resolve&lt;IPriceCalculator&gt;()</code> вернул
       <strong>LoggingPriceCalculator</strong>, а скан сборки Autofac нашёл те же <strong>3</strong>
       реализации стратегий, что и Scrutor, — контейнеры дают одинаковый результат разными вызовами.</p>
+
+    <p>В приложении Autofac подключается как контейнер целиком — и декоратор регистрируется там же, где база:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: Autofac как контейнер приложения + декоратор отдельной строкой
+builder.Host.UseServiceProviderFactory(new AutofacServiceProviderFactory()); // контейнер приложения — Autofac
+builder.Host.ConfigureContainer&lt;ContainerBuilder&gt;(cb =&gt;                  // регистрации Autofac — здесь
+{
+    cb.RegisterType&lt;EfPriceCalculator&gt;().As&lt;IPriceCalculator&gt;().InstancePerLifetimeScope(); // база: калькулятор цен
+    cb.RegisterDecorator&lt;LoggingPriceCalculator, IPriceCalculator&gt;();     // декоратор поверх IPriceCalculator
+    cb.RegisterType&lt;Checkout&gt;().InstancePerLifetimeScope();               // потребитель — тот же Checkout
+});</code></pre>
+    </div>
+    <p>Потребитель — тот же <code>Checkout(IPriceCalculator calculator, ILogger&lt;Checkout&gt; logger)</code>: код
+      сервиса от смены контейнера не меняется. В стенде для Autofac проверен один декоратор; порядок слоёв и
+      здесь задают регистрации, поэтому тест на порядок вызовов из «чем за это платишь» остаётся обязательным.</p>
+    <div class="box note">
+      <span class="t">Эти примеры — не из прогона стенда</span>
+      <p>Боевой код уровней (потребитель <code>Checkout</code> с <code>ILogger</code> и эндпоинт
+        <code>/price/{sku}</code>, подключение Autofac в <code>Program.cs</code> через
+        <code>UseServiceProviderFactory</code>/<code>ConfigureContainer</code>) в <code>DiProbe</code> не
+        прогонялся: стенд проверяет сам контейнер (<code>Decorate</code>, <code>RegisterDecorator</code>, скан
+        сборки). Версии те же — Scrutor 4.2.2, Autofac 8.1.1, Autofac.Extensions.DependencyInjection 9.0.0.
+        Код примеров проверен компиляцией и прогоном вне репозитория: в контейнере Scrutor получился тот же
+        журнал, что в прогоне (<code>log:begin &gt; cache:miss &gt; ef &gt; log:end</code>, затем
+        <code>log:begin &gt; cache:hit &gt; log:end</code>) и то же значение <code>1000 == 1000</code>; в
+        контейнере Autofac <code>IPriceCalculator</code> — это <code>LoggingPriceCalculator</code>, а тот же
+        <code>Checkout</code> получил цену <code>1000</code>.</p>
+    </div>
 
     <h3>Чем за это платишь</h3>
     <ul>
