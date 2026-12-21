@@ -280,6 +280,7 @@ var checks = provider.GetServices&lt;IOrderCheck&gt;();             // все т
       Команда и поведения объявляются так:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed record CreateOrder(string Customer, decimal Total) : IRequest&lt;Guid&gt;;   // команда: запрос с ответом Guid
+public sealed class MediatRValidationException(string message) : Exception(message); // своё исключение — его бросает валидация ниже
 
 // поведение — класс с методом Handle: получает next и сам решает, звать ли следующее звено
 public sealed class AuditBehavior&lt;TRequest, TResponse&gt;                               // поведение «аудит»
@@ -366,14 +367,24 @@ public sealed class ValidationBehavior&lt;TRequest, TResponse&gt;(IEnumerable&lt
 }</code></pre>
     </div>
     <p>Команда при этом не обрастает проверками: правила живут в отдельном классе-валидаторе, поведение
-      находит его по типу запроса, а в <code>Program.cs</code> всё вместе — три строки регистрации:</p>
+      находит его по типу запроса, а в <code>Program.cs</code> всё вместе — регистрация сервисов и семь
+      звеньев цепочки (пять дополнительных — ниже):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddValidatorsFromAssemblyContaining&lt;CreateOrderValidator&gt;(); // все валидаторы сборки — в DI
+      <pre><code class="language-csharp">builder.Services.AddDbContext&lt;ShopDb&gt;(options =&gt; options.UseSqlite(cs));     // контекст: транзакции и обработчики
+builder.Services.AddMemoryCache();                                          // кэш для CachingBehavior
+builder.Services.AddSingleton&lt;IdempotencyStore&gt;();                          // ключи повторов (в проекте — БД или Redis)
+builder.Services.AddScoped&lt;IUserContext, HttpUserContext&gt;();                // кто работает — из claims токена (глава 41)
+builder.Services.AddValidatorsFromAssemblyContaining&lt;CreateOrderValidator&gt;(); // все валидаторы сборки — в DI
 builder.Services.AddMediatR(cfg =&gt;                                       // регистрация MediatR
 {
     cfg.RegisterServicesFromAssembly(typeof(Program).Assembly);              // все обработчики сборки
-    cfg.AddOpenBehavior(typeof(LoggingBehavior&lt;,&gt;));                         // логирование — самое внешнее
-    cfg.AddOpenBehavior(typeof(ValidationBehavior&lt;,&gt;));                      // валидация — внутри логирования
+    cfg.AddOpenBehavior(typeof(LoggingBehavior&lt;,&gt;));                         // 1) снаружи: видит всё, включая отказы
+    cfg.AddOpenBehavior(typeof(PerformanceBehavior&lt;,&gt;));                     // 2) время всей цепочки
+    cfg.AddOpenBehavior(typeof(ValidationBehavior&lt;,&gt;));                      // 3) правила команды — без похода в БД
+    cfg.AddOpenBehavior(typeof(AuthorizationBehavior&lt;,&gt;));                   // 4) права на ресурс — до работы
+    cfg.AddOpenBehavior(typeof(IdempotencyBehavior&lt;,&gt;));                     // 5) повтор не выполняется дважды
+    cfg.AddOpenBehavior(typeof(CachingBehavior&lt;,&gt;));                         // 6) кэш чтения — только для ICachedQuery
+    cfg.AddOpenBehavior(typeof(TransactionBehavior&lt;,&gt;));                     // 7) транзакция — ближе всего к обработчику
 });
 
 public sealed record CreateOrder(string Customer, decimal Total) : IRequest&lt;Guid&gt;; // команда — без проверок внутри
@@ -445,6 +456,134 @@ public sealed class CreateOrderHandler(ShopDb db) : IRequestHandler&lt;CreateOrd
       откатывает при исключении), <code>ValidationBehavior</code> получает результат или исключение,
       <code>LoggingBehavior</code> пишет время. Не вызвало звено <code>next()</code> — нижние звенья не
       выполняются вовсе.</p>
+    <p>На схеме — три звена для наглядности; в коде их семь, порядок тот же — сверху вниз по регистрации.
+      Каждое из пяти дополнительных устроено так же: смотрит на маркер запроса, что-то делает до
+      <code>next()</code> и (если нужно) после:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// маркеры: по ним поведение понимает, к каким запросам оно применимо
+public interface ICommand&lt;TResponse&gt; : IRequest&lt;TResponse&gt; { }             // команда: меняет состояние
+public interface IOrderCommand { string Owner { get; } }                   // команда над заказом: знает владельца
+public interface IIdempotentCommand&lt;TResponse&gt; : IRequest&lt;TResponse&gt; { string IdempotencyKey { get; } } // с ключом повтора
+public interface ICachedQuery { string CacheKey { get; } TimeSpan CacheFor { get; } } // запрос, ответ которого кэшируем
+
+// 1) Транзакция — только для команд (по маркеру)
+public sealed class TransactionBehavior&lt;TRequest, TResponse&gt;(ShopDb db)    // транзакция вокруг обработчика
+    : IPipelineBehavior&lt;TRequest, TResponse&gt; where TRequest : notnull        // контракт MediatR: обёртка вокруг обработчика
+{
+    public async Task&lt;TResponse&gt; Handle(TRequest request, RequestHandlerDelegate&lt;TResponse&gt; next, CancellationToken ct) // стандартная сигнатура
+    {
+        if (request is not ICommand&lt;TResponse&gt;)                          // запрос только читает
+            return await next();                                         // — транзакция не нужна
+        await using var tx = await db.Database.BeginTransactionAsync(ct); // BEGIN
+        try
+        {
+            var response = await next();                                 // обработчик внутри транзакции
+            await tx.CommitAsync(ct);                                    // COMMIT
+            return response;                                             // результат наружу
+        }
+        catch                                                            // исключение из обработчика или звеньев ниже
+        {
+            await tx.RollbackAsync(ct);                                  // ROLLBACK при исключении
+            throw;                                                       // исключение не глотаем
+        }
+    }
+}
+
+// 2) Кэш чтения — для запросов с маркером ICachedQuery
+public sealed class CachingBehavior&lt;TRequest, TResponse&gt;(IMemoryCache cache) // кэш поверх обработчика
+    : IPipelineBehavior&lt;TRequest, TResponse&gt; where TRequest : notnull        // контракт MediatR: обёртка вокруг обработчика
+{
+    public async Task&lt;TResponse&gt; Handle(TRequest request, RequestHandlerDelegate&lt;TResponse&gt; next, CancellationToken ct) // стандартная сигнатура
+    {
+        if (request is not ICachedQuery cached)                          // не кэшируемый запрос
+            return await next();                                         // — идём к обработчику
+        if (cache.TryGetValue(cached.CacheKey, out TResponse? hit))      // попадание?
+            return hit!;                                                 // да — обработчик не зовём
+        var response = await next();                                     // промах — читаем данные
+        cache.Set(cached.CacheKey, response, cached.CacheFor);           // запоминаем на срок
+        return response;                                                 // ответ наружу
+    }
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// 3) Замер — вокруг всей остальной работы
+public sealed class PerformanceBehavior&lt;TRequest, TResponse&gt;(ILogger&lt;PerformanceBehavior&lt;TRequest, TResponse&gt;&gt; logger) // замер времени
+    : IPipelineBehavior&lt;TRequest, TResponse&gt; where TRequest : notnull        // контракт MediatR: обёртка вокруг обработчика
+{
+    public async Task&lt;TResponse&gt; Handle(TRequest request, RequestHandlerDelegate&lt;TResponse&gt; next, CancellationToken ct) // стандартная сигнатура
+    {
+        var started = Stopwatch.GetTimestamp();                          // монотонное время до вызова
+        try
+        {
+            return await next();                                         // обработчик и остальные звенья
+        }
+        finally
+        {
+            var elapsed = Stopwatch.GetElapsedTime(started);             // сколько заняло
+            logger.LogInformation("{Request} за {Ms:0.0} мс", typeof(TRequest).Name, elapsed.TotalMilliseconds); // в лог
+        }
+    }
+}
+
+// 4) Ресурсная авторизация — до обработчика: чужой заказ не трогаем
+public interface IUserContext                                             // кто сейчас работает (в проекте — из JWT, глава 41)
+{
+    string UserName { get; }                                             // имя пользователя
+    bool IsAdmin { get; }                                                // админ видит всё
+}
+
+public sealed class AuthorizationBehavior&lt;TRequest, TResponse&gt;(IUserContext user) // права по данным запроса
+    : IPipelineBehavior&lt;TRequest, TResponse&gt; where TRequest : notnull        // контракт MediatR: обёртка вокруг обработчика
+{
+    public async Task&lt;TResponse&gt; Handle(TRequest request, RequestHandlerDelegate&lt;TResponse&gt; next, CancellationToken ct) // стандартная сигнатура
+    {
+        if (request is IOrderCommand owned &amp;&amp; !user.IsAdmin &amp;&amp; owned.Owner != user.UserName) // чужой заказ
+            throw new UnauthorizedAccessException($"Пользователь {user.UserName} не владелец {owned.Owner}"); // next() не зовём
+        return await next();                                             // свои и остальные запросы — дальше
+    }
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// 5) Идемпотентность — повтор с тем же ключом не выполняется второй раз
+public sealed class IdempotencyBehavior&lt;TRequest, TResponse&gt;(IdempotencyStore store) // ключ → готовый ответ
+    : IPipelineBehavior&lt;TRequest, TResponse&gt; where TRequest : notnull        // контракт MediatR: обёртка вокруг обработчика
+{
+    public async Task&lt;TResponse&gt; Handle(TRequest request, RequestHandlerDelegate&lt;TResponse&gt; next, CancellationToken ct) // стандартная сигнатура
+    {
+        if (request is not IIdempotentCommand&lt;TResponse&gt; cmd)            // у команды нет ключа повтора
+            return await next();                                         // — обычный вызов
+        if (store.TryGet&lt;TResponse&gt;(cmd.IdempotencyKey, out var saved))  // ключ уже обработан
+            return saved!;                                               // отдаём прежний результат
+        var response = await next();                                     // первый раз — выполняем
+        await store.SaveAsync(cmd.IdempotencyKey, response!, ct);        // запоминаем ответ под ключом
+        return response;                                                 // наружу — ответ
+    }
+}
+
+public sealed class IdempotencyStore                                     // где живут ключи (в проекте — таблица БД или Redis)
+{
+    private readonly ConcurrentDictionary&lt;string, object?&gt; _done = new(); // ключ → готовый ответ
+    public bool TryGet&lt;T&gt;(string key, out T? value)                      // был такой ключ?
+    {
+        if (_done.TryGetValue(key, out var raw))                         // ключ есть
+        {
+            value = (T)raw!;                                             // готовый ответ
+            return true;                                                 // это повтор
+        }
+        value = default;                                                 // ключа нет
+        return false;                                                    // выполняем впервые
+    }
+    public Task SaveAsync&lt;T&gt;(string key, T value, CancellationToken ct)  // запомнить ответ
+    {
+        _done[key] = value;                                              // в словарь — в проекте INSERT в БД
+        return Task.CompletedTask;                                       // запись синхронная
+    }
+}
+
+// команда, к которой применимы права, идемпотентность и транзакция — все три по маркерам
+public sealed record CancelOrderCommand(Guid OrderId, string Owner, string IdempotencyKey) // команда отмены заказа
+    : ICommand&lt;bool&gt;, IOrderCommand, IIdempotentCommand&lt;bool&gt;;       // маркеры: команда, чья и с ключом повтора</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Этот пример — не из прогона стенда</span>
       <p>Связка «поведение MediatR + FluentValidation» в стенде главы не прогонялась: в
@@ -453,7 +592,13 @@ public sealed class CreateOrderHandler(ShopDb db) : IRequestHandler&lt;CreateOrd
         XML-доков этих пакетов. Код примера проверен компиляцией и отдельным прогоном вне репозитория:
         с суммой <code>0m</code> правило <code>GreaterThan(0)</code> не пустило к обработчику, с
         <code>250m</code> — запрос дошёл до обработчика. Список поведений и схема-«матрёшка» выше — описание
-        общей практики, а не результат прогона.</p>
+        общей практики, а не результат прогона. Код пяти дополнительных поведений и регистрация семи звеньев
+        проверены компиляцией и прогоном вне репозитория (MediatR 12.4.1, EF Core 9 на SQLite, FluentValidation
+        12.2.0): чужой заказ отбит до обработчика (<code>UnauthorizedAccessException</code>, вызовов обработчика
+        <code>0</code>); повтор с тем же ключом вернул прежний ответ при <code>1</code> вызове обработчика; два
+        запроса <code>GetTotalQuery</code> дали <code>1</code> вызов обработчика (второй — из кэша,
+        <code>100 == 100</code>); исключение после <code>SaveChanges</code> откатило вставку (заказов
+        <code>2 → 2</code>).</p>
     </div>
 
     <h3>Чем за это платишь</h3>
