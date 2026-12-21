@@ -325,6 +325,31 @@ Check("ValidationProblem кладёт ошибки в errors",   // ValidationPr
       Если в вашем коде ошибка одна и обрабатывается сразу на месте, ни структура, ни пакет не нужны:
       хватит <code>TryParse</code> и <code>Results.Problem</code>.</p>
 
+    <p>В проекте это две строки на границе: разбор параметра маршрута без исключения и проверка тела —
+      ошибки сразу в формате ProblemDetails:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// эндпоинты: разбор без исключения и ошибка как данные — хватает платформы
+app.MapGet("/orders/{id}", IResult (string id) =&gt;                  // id приходит строкой из маршрута
+{
+    if (!int.TryParse(id, out var orderId))                        // разбор без исключения
+        return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "id должен быть числом"); // 400 + ProblemDetails
+    return Results.Ok(orderId);                                    // 200 и число
+});
+
+app.MapPost("/orders", IResult (OrderDto dto) =&gt;                  // проверка на границе — ошибки по полям
+{
+    if (string.IsNullOrWhiteSpace(dto.Customer))                   // простое правило
+        return TypedResults.ValidationProblem(new Dictionary&lt;string, string[]&gt;
+        {
+            ["customer"] = ["Клиент обязателен"]                   // поле → текст ошибки
+        });
+    return Results.Ok();                                           // всё хорошо — 200
+});</code></pre>
+    </div>
+    <p>Оба ответа — <code>400</code> и <code>application/problem+json</code>: у первого <code>title</code>
+      задан свой, у второго платформа сама положила ошибки в <code>errors</code> по полям — и это видно уже
+      в том, что вернул <code>TypedResults.ValidationProblem</code>, без отдельного класса ошибок.</p>
+
     <h3>Уровень 2: свой <code>Result&lt;T&gt;</code> — когда исходов несколько и они едут через слои</h3>
     <p>Как только «не найдено», «нет на складе» и «не тот статус» должны дойти из домена до HTTP с
       разными кодами, <code>bool</code> с <code>out</code> перестаёт помещаться в сигнатуру. Тогда
@@ -350,6 +375,38 @@ Check("свой Result → Results.Problem",              // граница сл
         знают друг о друге: домен вернул <code>Result</code>, граница — <code>IResult</code>.</p>
     </div>
 
+    <p>В проекте та же функция <code>ToHttp</code> получает ещё и перевод кода ошибки в HTTP-статус — иначе
+      разные исходы сливаются в один <code>400</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: сервис склада возвращает Result, эндпоинт переводит его в HTTP по коду ошибки
+builder.Services.AddSingleton&lt;StockService&gt;();                       // склад: в проекте — БД, здесь словарь остатков
+
+public sealed class StockService(Dictionary&lt;int, int&gt; left)          // простейшее хранилище остатков
+{
+    public Result&lt;int&gt; Reserve(int orderId) =&gt;                       // сценарий возвращает Result, а не бросает
+        !left.TryGetValue(orderId, out var count)                     // приём из BCL: TryGetValue вместо исключения
+            ? Result&lt;int&gt;.Fail(new ResultError("E_NOT_FOUND", "заказ не найден")) // код для машины
+            : count &gt; 0                                               // есть на складе?
+                ? Result&lt;int&gt;.Ok(orderId)                              // успех — значение
+                : Result&lt;int&gt;.Fail(new ResultError("E_STOCK", "товара не хватает")); // нет — второй код
+}
+
+app.MapPost("/orders/{id:int}/reserve", IResult (int id, StockService stock) =&gt; // эндпоинт
+    ToHttp(stock.Reserve(id)));                                      // граница слоёв: Result → IResult
+
+static IResult ToHttp(Result&lt;int&gt; result) =&gt;                         // та же функция, но статус — по коду ошибки
+    result.IsSuccess                                                 // успех?
+        ? Results.Ok(result.Value)                                   // да — 200 и значение
+        : Results.Problem(statusCode: StatusOf(result.Error), title: result.Error.Message); // нет — ProblemDetails
+
+static int StatusOf(ResultError error) =&gt; error.Code switch        // код для машины → HTTP-статус
+{
+    "E_NOT_FOUND" =&gt; StatusCodes.Status404NotFound,                // заказа нет
+    "E_STOCK" =&gt; StatusCodes.Status409Conflict,                    // товара не хватает
+    _ =&gt; StatusCodes.Status400BadRequest                          // всё остальное — 400
+};</code></pre>
+    </div>
+
     <h3>Уровень 3: FluentResults — метаданные, склейка и <code>Try</code> поверх исключающего API</h3>
     <p>В приложении ошибка редко бывает одной строкой: у неё код, она приходит пачкой из валидации, а
       часть операций надо склеить (<code>Result.Merge</code>) или обернуть чужой метод, который бросает
@@ -360,6 +417,56 @@ Check("свой Result → Results.Problem",              // граница сл
       летит), <code>Result.Merge</code> → <code>IsFailed=True, ошибок=1</code>. Плата — <code>≈120 Б</code>
       на каждый <code>Result</code>: типы библиотеки классы, и успешный результат тоже выделяется в
       куче.</p>
+
+    <p>В проекте это выглядит так: слой сервисов собирает ошибки с кодами в один результат, чужой
+      бросающий API оборачивается через <code>Result.Try</code>, а граница отдаёт ошибки в теле
+      ProblemDetails:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// слой сервисов: сценарий на FluentResults — ошибки с кодом, пачкой и из чужих исключений
+public sealed class ReserveService                                     // сценарий, который собирает ошибки
+{
+    public Result&lt;int&gt; Reserve(int orderId, IReadOnlyList&lt;string&gt; lines) // результат — с пачкой ошибок
+    {
+        var errors = new List&lt;IError&gt;();                                 // ошибки собираются списком
+        if (lines.Count == 0)                                            // правило №1
+            errors.Add(new Error("нет строк заказа").WithMetadata("code", "empty")); // код для машины
+        if (orderId &lt;= 0)                                                // правило №2
+            errors.Add(new Error("неверный номер заказа").WithMetadata("code", "bad_id")); // второй код
+        return errors.Count &gt; 0                                          // есть ошибки?
+            ? Result.Fail&lt;int&gt;(errors)                                   // один провал с пачкой
+            : Result.Ok(orderId);                                        // успех — значение
+    }
+
+    public Result&lt;int&gt; ParseLine(string text) =&gt;                         // чужой API, который бросает
+        Result.Try(() =&gt; int.Parse(text),                                // исключение наружу не летит
+            ex =&gt; new Error($"не число: {ex.Message}"));                  // исключение → Error
+}
+
+app.MapPost("/reserve", IResult (ReserveRequest request, ReserveService service) =&gt; // эндпоинт
+{
+    var result = service.Reserve(request.OrderId, request.Lines);    // результат с пачкой ошибок
+    return result.IsSuccess                                          // успех?
+        ? Results.Ok(result.Value)                                   // да — 200 и значение
+        : Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Заказ не зарезервирован", // нет — ProblemDetails
+            extensions: new Dictionary&lt;string, object?&gt; { ["errors"] = result.Errors }); // ошибки — в тело ответа
+});</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Эти примеры — не из прогона стенда</span>
+      <p>Боевой код уровней (эндпоинты с <code>Results.Problem</code>/<code>TypedResults.ValidationProblem</code>,
+        <code>StockService</code> с <code>Result&lt;int&gt;</code> и <code>StatusOf</code>, <code>ReserveService</code>
+        на FluentResults) в <code>ResultProbe</code> не прогонялся: стенд проверяет приёмы (аллокации
+        <code>TryParse</code>, <code>Results.Problem</code>, свой <code>Result&lt;T&gt;</code>,
+        <code>FluentResults</code>). Версии — FluentResults 3.15.2 (стенд главы). Код примеров проверен
+        компиляцией и прогоном вне репозитория: <code>Results.Problem</code> дал <code>400</code> и
+        <code>application/problem+json</code> с <code>title</code>, <code>ValidationProblem</code> — <code>400</code>
+        и <code>errors: { customer: [«Клиент обязателен»] }</code>; <code>ToHttp</code> вернул <code>404</code> для
+        <code>E_NOT_FOUND</code>, <code>409</code> для <code>E_STOCK</code> и <code>200</code> на успех;
+        <code>Reserve(0, [])</code> дал 2 ошибки с метаданными <code>code=empty</code> и <code>code=bad_id</code>,
+        <code>ParseLine("abc")</code> — <code>не число: The input string 'abc' was not in a correct format.</code>,
+        а ответ с <code>extensions["errors"]</code> ушёл в тело как массив с <code>message</code> и
+        <code>metadata</code>.</p>
+    </div>
 
     <h3>Чем за это платишь</h3>
     <p>Один и тот же масштаб — 200 000 операций; время и аллокации меряет <code>Measure</code> из стенда
