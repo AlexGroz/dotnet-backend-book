@@ -465,6 +465,72 @@ SELECT count(*) FROM payments WHERE id = 45;                -- 0 — строк�
         <code>COMMIT</code>/<code>ROLLBACK</code> убирают все закладки.</li>
     </ul>
 
+    <div class="box warn">
+      <span class="t">Цена подтранзакций и блока <code>EXCEPTION</code> под нагрузкой</span>
+      <p>Блок с <code>EXCEPTION</code> — это подтранзакция, и в документации PostgreSQL 16 про такие блоки прямо
+        сказано: «A block containing an EXCEPTION clause is significantly more expensive to enter and exit than a
+        block without one. Therefore, don't use EXCEPTION without need» (43.6.8 Trapping Errors). Вот из чего
+        складывается эта цена на уровне движка (по исходникам PostgreSQL 16):</p>
+      <ul>
+        <li><strong>Свой XID у подтранзакции.</strong> XID выдаёт <code>GetNewTransactionId(bool isSubXact)</code> —
+          комментарий в <code>varsup.c</code>: «Allocate the next FullTransactionId for a new transaction or
+          subtransaction». Выдаётся он не «на вход», а когда транзакция делает то, что XID требует: «We do not
+          assign XIDs to transactions until/unless this is called» (<code>xact.c</code>) — и тогда XID получают и
+          родители («any parent TransactionStates that don't yet have XIDs are assigned one», <code>xact.c</code>),
+          а в <code>pg_subtrans</code> пишется связь «подтранзакция → родитель» (<code>SubTransSetParent</code>).
+          Цикл, где на каждой итерации пишется строка и срабатывает <code>EXCEPTION</code>, — это новый XID на
+          итерацию.</li>
+        <li><strong>Маленький кэш <code>pg_subtrans</code>.</strong> Это SLRU: 4 байта на XID
+          (<code>#define SUBTRANS_XACTS_PER_PAGE (BLCKSZ / sizeof(TransactionId))</code> в <code>subtrans.c</code> —
+          при стандартном <code>BLCKSZ</code> 8 КБ это 2048 XID на странице), а буферов под него в PostgreSQL 16
+          всего 32 (<code>#define NUM_SUBTRANS_BUFFERS 32</code>, <code>src/include/access/subtrans.h</code>) —
+          около 65 536 XID. Когда подтранзакции расходятся по большему числу страниц, кэш вытесняет их и читает с
+          диска, а каждое обращение идёт через общую блокировку <code>SubtransSLRULock</code>
+          (<code>LWLockAcquire(SubtransSLRULock, LW_EXCLUSIVE)</code> в <code>SubTransSetParent</code>).</li>
+        <li><strong>След для <code>VACUUM</code>.</strong> XID подтранзакции — настоящий XID: он тратит общее
+          пространство XID (а в <code>GetNewTransactionId</code> есть пороги <code>xidVacLimit</code> /
+          <code>xidWarnLimit</code> / <code>xidStopLimit</code>, после которых PostgreSQL форсирует autovacuum и
+          предупреждает о wraparound — глава 25), откат подтранзакции оставляет мёртвые версии строк, которые
+          затем вычищает <code>VACUUM</code>, а файлы <code>pg_subtrans</code> обрезаются только на checkpoint —
+          <code>TruncateSUBTRANS(oldestXact)</code>, где <code>oldestXact</code> — «the oldest TransactionXmin of
+          any running transaction» (<code>subtrans.c</code>): пока есть старая открытая транзакция, они не
+          уменьшаются.</li>
+      </ul>
+      <p><strong>Чем заменить.</strong> Чаще всего <code>EXCEPTION WHEN unique_violation</code> стоял вокруг
+        вставки, которая могла не пройти по <code>UNIQUE</code>. В PostgreSQL для этого есть атомарный оператор,
+        которому подтранзакция не нужна:</p>
+      <div class="codewrap">
+        <pre><code class="language-sql">-- было: вставка внутри блока с EXCEPTION → подтранзакция на каждый вызов
+BEGIN                                                              -- начало тела блока с обработчиком
+    INSERT INTO payments (id, external_ref, status)                -- попытка вставки платежа
+        VALUES (p_id, p_ref, 'sent');                              -- дубликат external_ref — ошибка
+    RETURN 'sent';                                                 -- ошибки не было — выходим здесь
+EXCEPTION                                                          -- ветка «если упало»
+    WHEN unique_violation THEN                                     -- сработал unique-индекс
+        RETURN 'retry';                                            -- дубликат обработан
+END;                                                               -- конец блока с обработчиком
+
+-- стало: один оператор, без подтранзакции и без EXCEPTION
+INSERT INTO payments (id, external_ref, status)                    -- та же вставка
+    VALUES (42, 'pay_999', 'sent')                                 -- строка с external_ref = 'pay_999' уже есть
+ON CONFLICT (external_ref) DO NOTHING;                             -- дубликат — не ошибка, а INSERT 0 0
+IF NOT FOUND THEN                                                  -- строку не вставили: FOUND = false
+    UPDATE payments SET status = 'retry' WHERE id = 42;            -- ветка «если упало» — обычный IF
+END IF;                                                            -- конец ветвления</code></pre>
+      </div>
+      <p><code>ON CONFLICT</code> не бросает ошибку: конфликт виден через <code>FOUND</code> — «UPDATE, INSERT,
+        DELETE, and MERGE statements set FOUND true if at least one row is affected, false if no row is affected»
+        (документация 43.5.5), поэтому ветвление делается обычным <code>IF NOT FOUND</code>. Так же убирают и
+        другие частые поводы для <code>EXCEPTION</code>: <code>NULLIF(y, 0)</code> вместо перехвата
+        <code>division_by_zero</code> («The NULLIF function returns a null value if value1 equals value2»;
+        деление на <code>NULL</code> даёт <code>NULL</code>, а не ошибку), <code>UPDATE … RETURNING</code> с
+        <code>IF NOT FOUND</code> — вместо «сначала <code>SELECT</code>, потом <code>UPDATE</code>».</p>
+      <p><strong>Ограничение:</strong> <code>ON CONFLICT</code> — конструкция <code>INSERT</code>. В функции
+        <code>pay()</code> выше конфликт создаёт <code>UPDATE … SET external_ref = p_ref</code>, и там
+        <code>ON CONFLICT</code> не применим: либо операцию перестраивают под вставку/upsert по своему ключу, либо
+        оставляют <code>EXCEPTION</code> как редкую страховку — но не на пути, который выполняется на каждый
+        запрос.</p>
+    </div>
     <div class="box gold">
       <span class="t">★ Что запомнить из главы</span>
       <ul>
