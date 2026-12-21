@@ -208,7 +208,8 @@ var strategy = provider.GetRequiredKeyedService&lt;IPricingStrategy&gt;(Customer
       перепутать</strong>. Ниже — <strong>три альтернативных способа</strong> это сделать (руками, сканом
       сборки и ключами в контейнере <code>.NET 8+</code>): это не этапы одного процесса и не шаги, которые
       проходят по очереди, а три подхода под разные задачи проекта — выбирают один из них. Все числа взяты из
-      прогона <code>dotnet run --project scripts/probe/DiProbe</code> (33 проверки, расхождений нет).</p>
+      прогона <code>dotnet run --project scripts/probe/DiProbe</code> (33 проверки, расхождений нет); боевой
+      код добавлен в каждый уровень и проверен отдельно (сказано в конце раздела).</p>
 
     <h3>Уровень 1. Руками: строки регистраций</h3>
     <div class="codewrap">
@@ -270,6 +271,23 @@ var strategy = byKey["card"];                                   // выбор п
     </div>
     <p>Прогон: словарь по ключу работает, а неизвестный ключ падает <strong>явно</strong> —
       <code>KeyNotFoundException</code>. Это уже лучше тихой подмены: ошибка видна в логах и в тестах.</p>
+    <p>В проекте словарь собирает не стенд, а сам потребитель: все стратегии приходят конструктором, а сценарий
+      просит нужную по ключу из данных. Сам расчёт — метод вашего контракта (в наглядной версии выше это
+      <code>Calculate</code>), поэтому здесь показан только выбор:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddScoped&lt;PricingStrategyCatalogue&gt;();               // каталог стратегий — одна строка регистрации
+
+public sealed class PricingStrategyCatalogue(IEnumerable&lt;IPricingStrategy&gt; strategies) // все стратегии из контейнера
+{
+    private readonly Dictionary&lt;string, IPricingStrategy&gt; _byKey =    // словарь строится один раз
+        strategies.ToDictionary(s =&gt; s.Kind, s =&gt; s);                 // «ключ → стратегия»
+
+    public IPricingStrategy Get(string kind) =&gt;                       // выбор по ключу, который пришёл в данных
+        _byKey.TryGetValue(kind, out var strategy)                    // ключ известен?
+            ? strategy                                                // да — отдаём стратегию
+            : throw new KeyNotFoundException($"Нет стратегии для {kind}"); // нет — явная ошибка, как в прогоне
+}</code></pre>
+    </div>
 
     <h3>Уровень 3. Keyed services: ключ встроен в контейнер (.NET 8+)</h3>
     <p>Начиная с .NET 8 ключи есть в стандартном контейнере — словарь и резолвер писать не нужно.</p>
@@ -300,6 +318,34 @@ builder.RegisterAssemblyTypes(typeof(IPricingStrategy).Assembly)        // ск�
     </div>
     <p>Прогон: Autofac нашёл те же <strong>3</strong> стратегии, что и Scrutor, — поведение одинаковое,
       различается только API. Версии пакетов зафиксированы в стенде: Scrutor 4.2.2, Autofac 8.1.1.</p>
+
+    <p>В приложении тот же скан регистрируется в контейнере Autofac, подключённом как провайдер сервисов хоста:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: Autofac как контейнер приложения — скан стратегий регистрируется здесь
+builder.Host.UseServiceProviderFactory(new AutofacServiceProviderFactory()); // контейнер приложения — Autofac
+builder.Host.ConfigureContainer&lt;ContainerBuilder&gt;(cb =&gt;                  // регистрации Autofac — здесь
+{
+    cb.RegisterAssemblyTypes(typeof(IPricingStrategy).Assembly)          // скан сборки стратегий
+        .AssignableTo&lt;IPricingStrategy&gt;()                               // все реализации контракта
+        .AsImplementedInterfaces()                                      // регистрируем под интерфейсом
+        .InstancePerLifetimeScope();                                    // время жизни = scoped, как в стенде
+    cb.RegisterType&lt;PricingStrategyCatalogue&gt;().InstancePerLifetimeScope(); // потребитель — тот же каталог
+});</code></pre>
+    </div>
+    <p>Потребитель не меняется: <code>PricingStrategyCatalogue(IEnumerable&lt;IPricingStrategy&gt;)</code>
+      получает от Autofac те же три стратегии — контейнер отдаёт <code>IEnumerable&lt;T&gt;</code> так же, как
+      стандартный.</p>
+    <div class="box note">
+      <span class="t">Эти примеры — не из прогона стенда</span>
+      <p>Боевой код (<code>PricingStrategyCatalogue</code> и подключение Autofac в <code>Program.cs</code>)
+        в <code>DiProbe</code> не прогонялся: стенд проверяет сам контейнер (скан Scrutor и Autofac, словарь по
+        ключу, keyed services). Версии те же — Scrutor 4.2.2, Autofac 8.1.1,
+        Autofac.Extensions.DependencyInjection 9.0.0. Код примеров проверен компиляцией и прогоном вне
+        репозитория: каталог из Scrutor-скана дал <code>3</code> стратегии и <code>CardStrategy</code> по ключу
+        <code>"card"</code>, неизвестный ключ <code>"crypto"</code> — <code>KeyNotFoundException: Нет стратегии
+        для crypto</code>; контейнер Autofac отдал каталогу те же <code>3</code> стратегии
+        (<code>"bonus"</code> → <code>BonusStrategy</code>).</p>
+    </div>
 
     <h3>Чем за это платишь</h3>
     <ul>
