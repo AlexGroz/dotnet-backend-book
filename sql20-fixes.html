@@ -69,6 +69,19 @@ SELECT id, created_at, total FROM orders ORDER BY created_at DESC LIMIT 20 OFFSE
       клиент присылает <em>значения последней увиденной строки</em>, и запрос продолжает с этого места.
       Разберём это на маленькой таблице, потому что именно здесь обычно возникает вопрос «а откуда я знаю
       этот <code>id</code>?».</p>
+    <div class="box note">
+      <span class="t">Слова <code>KEYSET</code> в SQL нет</span>
+      <p><code>Keyset</code> (seek method) — не команда и не ключевое слово SQL, а <strong>архитектурное
+        название приёма</strong>. В запросе не пишут ни <code>KEYSET</code>, ни <code>SEEK</code>: приём
+        собирается из четырёх обычных частей — составного индекса <code>(created_at, id)</code>, условия
+        <code>WHERE</code> по значениям последней увиденной строки, того же <code>ORDER BY</code> и
+        <code>LIMIT</code>. Ниже это и показано: «keyset» — это строка
+        <code>WHERE (created_at, id) &lt; (…)</code> плюс индекс под неё.</p>
+    </div>
+    <p><strong>«Шаг 1–3» ниже — это хронология запросов клиента, а не три метода на сервере.</strong> «Шаг 1» —
+      первый запрос к эндпоинту (курсора ещё нет), «Шаг 2» — сервер упаковал последнюю строку в курсор и вернул
+      его в ответе, «Шаг 3» — <em>тот же</em> эндпоинт, вызванный второй раз, но уже с курсором в параметре.
+      Кода на сервере один, а не три — это видно в примере C#-эндпоинта в конце раздела.</p>
     <p>Пусть в <code>orders</code> шесть строк, и у трёх из них <strong>одинаковое</strong>
       <code>created_at</code> — так почти всегда и бывает в реальности:</p>
     <table>
@@ -232,6 +245,52 @@ LIMIT  20;</code></pre>
     </table>
     <p>В примерах книги это встречалось в кейсе эндпоинта (<code>GET /api/orders?page=1</code>,
       глава 21): «страница» там — как раз <code>OFFSET</code>.</p>
+
+    <p><strong>Тот же приём в C#: один эндпоинт на все страницы.</strong> Курсор — необязательный параметр,
+      поэтому <code>if (!string.IsNullOrEmpty(cursor))</code> добавляет условие только со второй страницы;
+      строка <code>limit + 1</code> берётся, чтобы узнать, есть ли ещё данные, а <code>nextCursor</code>
+      собирается из последней строки страницы:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: один эндпоинт на все страницы — курсор необязателен
+app.MapGet("/orders", async (string? cursor, int limit, AppDbContext db, CancellationToken ct) =&gt;
+{
+    var query = db.Orders.OrderByDescending(o =&gt; o.CreatedAt).ThenByDescending(o =&gt; o.Id).AsQueryable(); // тот же порядок, что в индексе
+    if (!string.IsNullOrEmpty(cursor))                                     // курсор пришёл — продолжаем с него
+    {
+        var (createdAt, id) = Cursor.Decode(cursor);                       // base64 → (дата, id) последней строки
+        query = query.Where(o =&gt; o.CreatedAt &lt; createdAt                  // дата раньше — точно «после неё»
+            || (o.CreatedAt == createdAt &amp;&amp; o.Id &lt; id));                 // дата та же → решает id (tie-breaker)
+    }
+    var rows = await query.Take(limit + 1).ToListAsync(ct);                // +1 строка — чтобы узнать, есть ли ещё
+    var page = rows.Take(limit).ToList();                                  // сама страница — limit строк
+    var nextCursor = rows.Count &gt; limit                                   // есть следующая страница?
+        ? Cursor.Encode(page[^1].CreatedAt, page[^1].Id)                   // курсор из последней строки страницы
+        : null;                                                            // это была последняя страница
+    return Results.Ok(new { items = page, nextCursor });                   // клиент вернёт nextCursor в следующий раз
+});
+
+public static class Cursor                                                 // курсор — те же два значения в base64
+{
+    public static string Encode(DateTime createdAt, int id) =&gt;             // упаковать последнюю строку
+        Convert.ToBase64String(Encoding.UTF8.GetBytes($"{createdAt.ToString("O", CultureInfo.InvariantCulture)}|{id}")); // "2026-01-05T10:00:00.0000000|101"
+    public static (DateTime CreatedAt, int Id) Decode(string cursor)       // распаковать то, что вернул клиент
+    {
+        var parts = Encoding.UTF8.GetString(Convert.FromBase64String(cursor)).Split('|'); // "дата|id"
+        return (DateTime.Parse(parts[0], CultureInfo.InvariantCulture), int.Parse(parts[1], CultureInfo.InvariantCulture)); // два значения
+    }
+}</code></pre>
+    </div>
+    <p>Что здесь важно (проверено запуском вне репозитория на EF Core + SQLite: <code>AppDbContext</code> —
+      контекст с <code>DbSet&lt;Order&gt; Orders</code>, у <code>Order</code> есть <code>Id</code> и
+      <code>CreatedAt</code>). Условие с <code>||</code> EF переводит в тот же <code>OR</code>, что и ручной
+      <code>WHERE created_at &lt; … OR (created_at = … AND id &lt; …)</code>: в SQL это
+      <code>("o"."CreatedAt" &lt; @p OR ("o"."CreatedAt" = @p AND "o"."Id" &lt; 101))</code>. На шести строках из
+      таблицы выше эндпоинт выдал <code>102,101</code> → <code>100,99</code> → <code>98,97</code>, на третьей
+      странице <code>nextCursor</code> — <code>null</code>. Курсор первой страницы — base64 от
+      <code>2026-01-05T10:00:00.0000000|101</code>; в JSON-примере выше строка записана коротко
+      (<code>2026-01-05T10:00:00|101</code>) — её base64 <code>MjAyNi0wMS0wNVQxMDowMDowMHwxMDE=</code> совпадает
+      с показанной, а формат <code>:O</code> в коде сохраняет и доли секунды — иначе на строках с долями
+      секунды граница страницы «съедет».</p>
 
     <h2>Огромная таблица: партиционирование и материализованные представления</h2>
     <p>Дальше — два ответа на строку «Очень большая таблица» из вводной таблицы главы. Задачи у них
