@@ -379,6 +379,25 @@ validator.Validate();                                  // запускает п�
       Options в том виде, в каком он живёт в .NET: <strong>настройки — зависимость</strong>, которую
       объявляют и проверяют в одном месте.</p>
 
+    <p>Потребитель настроек в проекте — обычный сервис, который просит <code>IOptions&lt;ShopOptions&gt;</code>
+      конструктором и о секции <code>Shop</code> не знает:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class PriceClient(IOptions&lt;ShopOptions&gt; options, ILogger&lt;PriceClient&gt; logger) // настройки — обычная зависимость
+{
+    private readonly ShopOptions _settings = options.Value;        // значение собрано один раз при старте
+
+    public string Endpoint =&gt; _settings.Endpoint;                  // сервис не знает ни про файл, ни про ключи
+
+    public Task CallAsync(CancellationToken ct)                    // метод, который зовёт эндпоинт
+    {
+        logger.LogInformation("Ходим в {Endpoint}, повторов: {RetryCount}", _settings.Endpoint, _settings.RetryCount); // что настроено — в лог
+        return Task.CompletedTask;                                 // дальше — сам вызов HttpClient по _settings.Endpoint
+    }
+}
+
+app.MapGet("/price", (PriceClient client) =&gt; client.Endpoint);     // эндпоинт получает сервис из контейнера</code></pre>
+    </div>
+
     <h3>Уровень 2: FluentValidation — правила отдельно от класса опций</h3>
     <p>Когда проверок много и они сложнее одного свойства, правила уносят в валидатор FluentValidation
       (пакет 12.2.0 в стенде) и подключают его делегатом <code>.Validate(...)</code>. Ценность двойная:
@@ -387,6 +406,32 @@ validator.Validate();                                  // запускает п�
       <code>OptionsValidationException</code> окажется текст, переданный в
       <code>.Validate(predicate, message)</code>, а не сообщение из <code>WithMessage</code> (прогон:
       <code>ShopOptions не прошёл правила FluentValidation</code>).</p>
+    <p>В проекте это выглядит так: валидатор — отдельный класс, в цепочку опций он подключён одним делегатом,
+      а правила взяты те же, что в главе:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: правила FluentValidation — отдельным классом, в цепочку опций — одним делегатом
+builder.Services.AddOptions&lt;ShopOptions&gt;()
+    .Bind(builder.Configuration.GetSection("Shop"))                // секция → свойства
+    .Validate(o =&gt; new ShopOptionsValidator().Validate(o).IsValid, // делегат вызывает FluentValidation
+        "ShopOptions не прошёл правила FluentValidation")         // этот текст попадёт в OptionsValidationException
+    .ValidateOnStart();                                            // проверка при старте приложения
+
+public sealed class ShopOptionsValidator : AbstractValidator&lt;ShopOptions&gt; // правила — отдельный класс
+{
+    public ShopOptionsValidator()                                  // правила задаются в конструкторе
+    {
+        RuleFor(o =&gt; o.Endpoint)                                   // правило для адреса
+            .NotEmpty()                                            // адрес обязателен
+            .Must(e =&gt; e.StartsWith("https://", StringComparison.Ordinal)) // только https
+            .WithMessage("Endpoint должен начинаться с https://"); // текст для разработчика
+        RuleFor(o =&gt; o.RetryCount)                                 // правило для повторов
+            .Must((o, retry) =&gt; retry &lt;= o.TimeoutSeconds / 5)      // кросс-полевая проверка
+            .WithMessage("RetryCount больше, чем позволяет TimeoutSeconds"); // текст ошибки
+    }
+}</code></pre>
+    </div>
+    <p>Класс опций при этом остаётся описанием данных, а правила — класс, который тестируется без контейнера и
+      без файлов.</p>
 
     <h3>Уровень 3: <code>IOptionsMonitor</code> в синглтоне — и денежки в байтах</h3>
     <p>Фоновая служба, обработчик или кэш — синглтоны, и снимок <code>IOptionsSnapshot</code> им не
@@ -414,6 +459,51 @@ Console.WriteLine(feed.Endpoint);                      // значение жи�
         отказа — <code>Endpoint=https://api.example</code>. Сравните с
         <code>SnapshotConsumer</code> из того же прогона: снимок в синглтоне даёт
         <code>Cannot consume scoped service</code>, монитор — нет.</p>
+    </div>
+
+    <p>Тот же <code>PriceFeed</code>, но как синглтон выглядит в приложении: подписывается на <code>OnChange</code>
+      и держит то, что зависит от настройки, чтобы пересобрать по изменению:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: те же опции, а живой монитор получает синглтон
+builder.Services.AddOptions&lt;ShopOptions&gt;()
+    .Bind(builder.Configuration.GetSection("Shop"))                // та же привязка секции
+    .ValidateOnStart();                                            // и та же проверка на старте
+builder.Services.AddSingleton&lt;PriceFeed&gt;();                        // синглтон с монитором — законно
+
+public sealed class PriceFeed : IDisposable                        // синглтон с живыми настройками
+{
+    private readonly IDisposable _subscription;                    // подписку нужно освобождать
+    private string _endpoint;                                      // текущее значение для тяжёлого объекта
+
+    public PriceFeed(IOptionsMonitor&lt;ShopOptions&gt; options, ILogger&lt;PriceFeed&gt; logger) // зависимости — конструктором
+    {
+        _endpoint = options.CurrentValue.Endpoint;                 // значение на старте приложения
+        _subscription = options.OnChange(settings =&gt;              // подписка: вызывается при изменении настроек
+        {
+            _endpoint = settings.Endpoint;                         // новое значение — для пересборки
+            logger.LogInformation("Настройки изменились: {Endpoint}", settings.Endpoint); // что изменилось — в лог
+        });
+    }
+
+    public string Endpoint =&gt; _endpoint;                           // читает то, что пересобрано после изменения
+
+    public void Dispose() =&gt; _subscription.Dispose();              // закрытие приложения освобождает подписку
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Эти примеры — не из прогона стенда</span>
+      <p>Боевой код уровней (<code>PriceClient</code> с <code>IOptions&lt;ShopOptions&gt;</code>, связка
+        <code>.Validate(…)</code> с <code>ShopOptionsValidator</code> в <code>Program.cs</code>,
+        <code>PriceFeed</code> с <code>OnChange</code>) в <code>OptionsProbe</code> не прогонялся: стенд
+        проверяет поведение опций (снимок, монитор, <code>OnChange</code>, <code>ValidateOnStart</code>, текст
+        <code>OptionsValidationException</code>). Версии — FluentValidation 12.2.0 (стенд главы) и
+        Microsoft.Extensions.Options.DataAnnotations 8.0.0. Код примеров проверен компиляцией и прогоном вне
+        репозитория: <code>PriceClient</code> получил <code>Endpoint=https://api.example</code> из секции
+        <code>Shop</code>; с <code>RetryCount=5</code> при <code>TimeoutSeconds=10</code>
+        <code>ValidateOnStart</code> дал <code>ShopOptions не прошёл правила FluentValidation</code> — текст из
+        <code>.Validate(predicate, message)</code>; после <code>config.Reload()</code>
+        <code>PriceFeed.Endpoint</code> сменился с <code>https://api.example</code> на
+        <code>https://new.example</code>, то есть <code>OnChange</code> сработал.</p>
     </div>
 
     <h3>Чем за это платишь</h3>
