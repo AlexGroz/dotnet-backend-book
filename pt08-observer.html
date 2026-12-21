@@ -414,8 +414,9 @@ public sealed class PriceView : IDisposable
     <p>В главе подписчиков вызывает сам сервис — <code>foreach</code> по
       <code>IEnumerable&lt;IOrderPaidHandler&gt;</code>. В проекте к этому добавляются две вещи: <code>event</code>,
       на который подписываются из любого места, и библиотека, которая находит обработчики по соглашению (MediatR).
-      Всё ниже прогнано стендом <code>dotnet run --project scripts/probe/ObserverProbe</code> (13 проверок,
-      расхождений нет) на .NET 8, MediatR 12.4.1 и EF Core 9 + SQLite.</p>
+      Числа и поведение ниже — из прогона стендом <code>dotnet run --project scripts/probe/ObserverProbe</code>
+      (13 проверок, расхождений нет) на .NET 8, MediatR 12.4.1 и EF Core 9 + SQLite; боевой код приложения
+      добавлен в каждый уровень и проверен отдельно (сказано в конце раздела).</p>
 
     <h3>Уровень 1: подписка на событие — это сильная ссылка</h3>
     <div class="codewrap">
@@ -443,6 +444,42 @@ public sealed class PriceView                                   // подпис�
         <li><strong>Снимается ровно добавленный делегат:</strong> после пары <code>+=</code>/<code>-=</code> журнал
           даёт <code>email:1500, stock, analytics</code> — трёх исходных подписчиков, четвёртого в нём нет.</li>
       </ul>
+    </div>
+
+    <p>В проекте издатель — сервис, а не <code>static</code>-класс, а подписка возвращает объект отписки: тогда
+      ссылку отпускает не аккуратность разработчика, а <code>Dispose</code> того, кто подписался.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs + издатель-сервис: событие у экземпляра, подписка возвращает IDisposable
+builder.Services.AddSingleton&lt;PriceCache&gt;();                       // издатель — один на приложение
+builder.Services.AddScoped&lt;PriceView&gt;();                           // подписчик — на время запроса
+
+public sealed class PriceCache                                     // издатель-сервис, а не static-класс
+{
+    public event EventHandler? Invalidated;                        // то же событие, теперь у экземпляра
+    public int SubscriberCount =&gt; Invalidated?.GetInvocationList().Length ?? 0; // сколько подписчиков держит событие
+    public IDisposable Subscribe(Action onInvalidated)             // подписка через IDisposable — отписка в Dispose
+    {
+        EventHandler handler = (_, _) =&gt; onInvalidated();          // лямбда становится делегатом события
+        Invalidated += handler;                                    // подписались
+        return new Unsubscriber(() =&gt; Invalidated -= handler);     // отписка снимет ровно этот делегат
+    }
+    private sealed class Unsubscriber(Action unsubscribe) : IDisposable // объект отписки
+    {
+        public void Dispose() =&gt; unsubscribe();                    // закрыли scope — ссылка больше не держит
+    }
+}
+
+public sealed class PriceView : IDisposable                        // подписчик, который сам снимает подписку
+{
+    private readonly ILogger&lt;PriceView&gt; _logger;                    // лог — зависимость конструктора
+    private readonly IDisposable _subscription;                    // подписку нужно освобождать
+    public PriceView(PriceCache cache, ILogger&lt;PriceView&gt; logger)  // зависимости приходят конструктором
+    {
+        _logger = logger;                                          // запоминаем логгер
+        _subscription = cache.Subscribe(() =&gt; _logger.LogInformation("Цены сброшены")); // подписались один раз
+    }
+    public void Dispose() =&gt; _subscription.Dispose();              // scope закрылся — подписка снята
+}</code></pre>
     </div>
 
     <h3>Уровень 2: обработчики приходят из контейнера списком</h3>
@@ -510,6 +547,44 @@ await publisher.Publish(new OrderShipped(orderId));              // одно у�
           задержки по 100 мс заняли больше 200 мс. Медленный обработчик держит и остальных, и ответ клиенту.</li>
       </ul>
     </div>
+    <p>В проекте обработчики пишут в <code>ILogger</code> (в стенде — в журнал <code>EventLog</code>, чтобы
+      реакции было видно в прогоне), а публикует событие команда — её же находит посредник:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: обработчики событий находит скан сборки, в проекте они пишут в ILogger
+builder.Services.AddMediatR(cfg =&gt; cfg.RegisterServicesFromAssembly(typeof(Program).Assembly)); // все INotificationHandler
+
+public sealed record OrderShipped(Guid OrderId) : INotification;   // событие «заказ отправлен»: конверт с данными
+
+public sealed class EmailOnShipped(ILogger&lt;EmailOnShipped&gt; logger) : INotificationHandler&lt;OrderShipped&gt; // обработчик 1: письмо
+{
+    public Task Handle(OrderShipped notification, CancellationToken ct) // вызывается на Publish
+    {
+        logger.LogInformation("Письмо по заказу {Id}", notification.OrderId); // реакция — в лог
+        return Task.CompletedTask;                                 // асинхронной работы нет
+    }
+}
+
+public sealed class AuditOnShipped(ILogger&lt;AuditOnShipped&gt; logger) : INotificationHandler&lt;OrderShipped&gt; // обработчик 2: аудит
+{
+    public Task Handle(OrderShipped notification, CancellationToken ct) // вызывается на Publish
+    {
+        logger.LogInformation("Аудит: заказ {Id} отправлен", notification.OrderId); // реакция — в лог
+        return Task.CompletedTask;                                 // асинхронной работы нет
+    }
+}
+
+public sealed record ShipOrderCommand(Guid OrderId) : IRequest&lt;bool&gt;; // команда: отправить заказ
+
+public sealed class ShipOrderHandler(IPublisher publisher) : IRequestHandler&lt;ShipOrderCommand, bool&gt; // команда публикует событие
+{
+    public async Task&lt;bool&gt; Handle(ShipOrderCommand request, CancellationToken ct) // вызывается посредником
+    {
+        await publisher.Publish(new OrderShipped(request.OrderId), ct); // одно уведомление — всем обработчикам
+        return true;                                               // команда выполнена
+    }
+}</code></pre>
+    </div>
+
     <h3>Уровень 4: публиковать после <code>SaveChanges</code> — или до?</h3>
     <p>Та самая ловушка из таблицы выше, и у порядка есть цена в обе стороны. Сервис оплаты и обработчик, читающий
       базу, в стенде выглядят так:</p>
@@ -560,6 +635,40 @@ public sealed class StatusReader(IServiceScopeFactory scopes, EventLog log) // �
           <code>handled, status:New</code>. Событие улетело о том, чего не случилось; откат транзакции его не
           отменяет.</li>
       </ul>
+    </div>
+
+    <p>В проекте верный порядок закреплён в одном методе сервиса: фиксация → событие, потому что обработчики
+      читают базу, а не память сервиса; критичный разрыв «COMMIT прошёл — событие не ушло» закрывает Outbox
+      (глава 37 основной части):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// сервис оплаты: сначала COMMIT, потом событие — обработчики читают базу
+public sealed class PaymentService(ShopDb db, IPublisher publisher, ILogger&lt;PaymentService&gt; logger) // зависимости — конструктором
+{
+    public async Task PayAsync(Guid orderId, CancellationToken ct)      // один порядок: фиксация → событие
+    {
+        var order = await db.Orders.SingleAsync(o =&gt; o.Id == orderId, ct); // загружаем заказ
+        order.MarkAsPaid();                                             // правило живёт в сущности
+        await db.SaveChangesAsync(ct);                                  // 1) COMMIT: строка Paid уже видна другим
+        logger.LogInformation("Заказ {Id} оплачен", orderId);            // что сделали — в лог
+        await publisher.Publish(new OrderPaidEvent(orderId), ct);        // 2) событие: обработчики видят Paid
+    }
+}</code></pre>
+    </div>
+    <p>Обработчики при этом не меняются: тот же <code>StatusReader</code> со своим scope. Если событие обязано
+      уйти даже при падении процесса после <code>SaveChanges</code> — это уже Outbox-таблица в той же транзакции,
+      а не «публикация после».</p>
+    <div class="box note">
+      <span class="t">Эти примеры — не из прогона стенда</span>
+      <p>Боевой код уровней (издатель с <code>Subscribe</code>/<code>IDisposable</code> и <code>PriceView</code>,
+        обработчики с <code>ILogger</code> и <code>ShipOrderHandler</code>, <code>PaymentService</code> с
+        <code>ILogger</code>) в <code>ObserverProbe</code> не прогонялся: стенд проверяет механику
+        (<code>WeakReference</code> и <code>-=</code>, список из DI, <code>Publish</code>, порядок
+        <code>SaveChanges</code>/<code>Publish</code>). Версии те же — MediatR 12.4.1 и EF Core 9 на SQLite.
+        Код примеров проверен компиляцией и прогоном вне репозитория: подписка через <code>Subscribe</code>
+        снимается <code>Dispose</code> (<code>SubscriberCount</code> 1 → 0); <code>Publish</code> из
+        <code>ShipOrderHandler</code> дошёл до обоих обработчиков с <code>ILogger</code>;
+        <code>PaymentService.PayAsync</code> с публикацией после <code>SaveChanges</code> дал обработчику
+        <code>status:Paid</code>.</p>
     </div>
 
     <h3>Чем за это платишь</h3>
