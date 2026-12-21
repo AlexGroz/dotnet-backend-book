@@ -165,6 +165,20 @@ public sealed class CreateOrderValidator : AbstractValidator&lt;CreateOrderReque
       </ul>
     </div>
 
+    <p><strong>Что за API у <code>GreaterThan(0)</code>.</strong> Это не метод модели и не атрибут, а
+      метод-расширение библиотеки —
+      <code>DefaultValidatorExtensions.GreaterThan&lt;T, TProperty&gt;(this IRuleBuilder&lt;T, TProperty&gt;,
+      TProperty)</code> из пространства имён <code>FluentValidation</code> (поэтому без
+      <code>using FluentValidation;</code> он не виден). Возвращает он
+      <code>IRuleBuilderOptions&lt;T, TProperty&gt;</code> — объект, на котором и продолжается цепочка
+      (<code>.WithMessage(…)</code>). Второй аргумент — порог; у <code>TProperty</code> ограничение
+      <code>IComparable&lt;TProperty&gt;, IComparable</code>, поэтому так сравниваются и числа, и даты.
+      Проверено запуском (FluentValidation 12.2.0): <code>CustomerId = 0</code> — ошибка, <code>1</code> —
+      валидно, <code>-5</code> — ошибка; <code>Total = 0m</code> — ошибка, <code>0.01m</code> — валидно;
+      <code>GreaterThanOrEqualTo(0)</code> на <code>0</code> — валидно; без <code>WithMessage</code> тексты по
+      умолчанию — <code>'Customer Id' must be greater than '0'.</code> и <code>'Total' must be greater than
+      '0'.</code> (имя свойства в первом разбито по словам: <code>Customer Id</code>).</p>
+
     <p>Правило, которое зависит от <strong>другого поля</strong> той же модели, задаётся не константой, а
       выражением: порог берётся из самой модели. Пример для заказа с датами (это уже другой DTO —
       <code>CreateBookingRequest</code>):</p>
