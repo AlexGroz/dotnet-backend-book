@@ -584,6 +584,40 @@ public sealed class IdempotencyStore                                     // гд
 public sealed record CancelOrderCommand(Guid OrderId, string Owner, string IdempotencyKey) // команда отмены заказа
     : ICommand&lt;bool&gt;, IOrderCommand, IIdempotentCommand&lt;bool&gt;;       // маркеры: команда, чья и с ключом повтора</code></pre>
     </div>
+    <p>В живом проекте эти классы не лежат в одном <code>Program.cs</code>: каждый тип — отдельный файл, а
+      <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля с методом <code>AddApplication()</code>)
+      хранит только список регистрации:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">src/Shop.Api/
+├─ Program.cs                              ← только регистрации: AddMediatR(…) + AddOpenBehavior ×7
+├─ Application/
+│  ├─ Common/
+│  │  ├─ Interfaces/
+│  │  │  ├─ ICommand.cs                    ← маркер команды (ICommand&lt;TResponse&gt;)
+│  │  │  ├─ ICachedQuery.cs                ← маркер кэшируемого запроса
+│  │  │  ├─ IOrderCommand.cs               ← команда над заказом: Owner
+│  │  │  ├─ IIdempotentCommand.cs          ← ключ идемпотентности
+│  │  │  └─ IUserContext.cs                ← кто сейчас работает
+│  │  └─ Behaviors/
+│  │     ├─ LoggingBehavior.cs             ← 1) снаружи
+│  │     ├─ PerformanceBehavior.cs         ← 2) замер
+│  │     ├─ ValidationBehavior.cs          ← 3) правила команды
+│  │     ├─ AuthorizationBehavior.cs       ← 4) права на ресурс
+│  │     ├─ IdempotencyBehavior.cs         ← 5) ключ повтора
+│  │     ├─ CachingBehavior.cs             ← 6) кэш чтения
+│  │     └─ TransactionBehavior.cs         ← 7) транзакция у обработчика
+│  └─ Orders/
+│     ├─ Commands/CreateOrder/
+│     │  ├─ CreateOrder.cs                 ← команда (record)
+│     │  ├─ CreateOrderValidator.cs        ← правила FluentValidation
+│     │  └─ CreateOrderHandler.cs          ← обработчик команды
+│     └─ Commands/CancelOrder/
+│        ├─ CancelOrderCommand.cs          ← команда с маркерами ICommand/IOrderCommand/IIdempotentCommand
+│        └─ CancelOrderHandler.cs          ← обработчик отмены
+└─ Infrastructure/
+   └─ Idempotency/
+      └─ IdempotencyStore.cs               ← ключи повторов (в проекте — таблица БД или Redis)</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Этот пример — не из прогона стенда</span>
       <p>Связка «поведение MediatR + FluentValidation» в стенде главы не прогонялась: в

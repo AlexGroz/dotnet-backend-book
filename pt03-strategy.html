@@ -335,6 +335,22 @@ builder.Host.ConfigureContainer&lt;ContainerBuilder&gt;(cb =&gt;                
     <p>Потребитель не меняется: <code>PricingStrategyCatalogue(IEnumerable&lt;IPricingStrategy&gt;)</code>
       получает от Autofac те же три стратегии — контейнер отдаёт <code>IEnumerable&lt;T&gt;</code> так же, как
       стандартный.</p>
+    <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
+      <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">src/Shop.Api/
+├─ Program.cs                              ← только регистрации: Scan(…), AddScoped&lt;PricingStrategyCatalogue&gt;(), AddKeyedScoped(…)
+├─ Application/
+│  ├─ Pricing/
+│  │  ├─ IPricingStrategy.cs               ← контракт: string Kind { get; }
+│  │  ├─ CardStrategy.cs                   ← реализация «card»
+│  │  ├─ CashStrategy.cs                   ← реализация «cash»
+│  │  ├─ BonusStrategy.cs                  ← реализация «bonus»
+│  │  └─ PricingStrategyCatalogue.cs       ← IEnumerable&lt;IPricingStrategy&gt; → словарь по ключу
+│  └─ Checkout/
+│     ├─ Checkout.cs                       ← потребитель: получает IPricingStrategy
+│     └─ KeyedCheckout.cs                  ← потребитель с [FromKeyedServices("card")]</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
       <p>Боевой код (<code>PricingStrategyCatalogue</code> и подключение Autofac в <code>Program.cs</code>)

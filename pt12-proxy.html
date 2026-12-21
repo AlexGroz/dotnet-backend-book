@@ -530,6 +530,27 @@ public sealed class AuthorHandler(LibraryDb db, ILogger&lt;AuthorHandler&gt; log
     }
 }</code></pre>
     </div>
+    <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
+      <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">src/Shop.Api/
+├─ Program.cs                              ← только регистрации: AddScoped&lt;IPriceCatalog&gt;(sp =&gt; …Wrap(…)), AddSingleton&lt;ProxyGenerator&gt;(), AddDbContext&lt;LibraryDb&gt;(…UseLazyLoadingProxies())
+├─ Application/
+│  ├─ Pricing/
+│  │  ├─ IPriceCatalog.cs                  ← контракт: цена по артикулу
+│  │  ├─ RealPriceCatalog.cs               ← реальный сервис
+│  │  ├─ CachingDispatchProxy.cs           ← перехватчик DispatchProxy (уровень 1)
+│  │  ├─ CachingInterceptor.cs             ← перехватчик Castle (уровень 2)
+│  │  ├─ VirtualCatalog.cs                 ← класс для CreateClassProxy
+│  │  └─ PriceEndpoint.cs                  ← потребитель: IPriceCatalog + ILogger
+│  └─ Library/
+│     ├─ Author.cs                         ← сущность EF: virtual-навигация Books
+│     ├─ Book.cs                           ← сущность EF: virtual-обратная навигация
+│     └─ AuthorHandler.cs                  ← сценарий: Find → Books.Count (прокси догружает)
+└─ Infrastructure/
+   └─ Data/
+      └─ LibraryDb.cs                      ← контекст; UseLazyLoadingProxies — в Program.cs</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
       <p>Боевой код уровней (регистрация прокси в <code>builder.Services</code>, потребитель

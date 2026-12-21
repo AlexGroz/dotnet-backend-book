@@ -657,6 +657,30 @@ public sealed class PaymentService(ShopDb db, IPublisher publisher, ILogger&lt;P
     <p>Обработчики при этом не меняются: тот же <code>StatusReader</code> со своим scope. Если событие обязано
       уйти даже при падении процесса после <code>SaveChanges</code> — это уже Outbox-таблица в той же транзакции,
       а не «публикация после».</p>
+    <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
+      <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">src/Shop.Api/
+├─ Program.cs                              ← только регистрации: AddSingleton&lt;PriceCache&gt;(), AddScoped&lt;PriceView&gt;(), AddMediatR(…)
+├─ Application/
+│  ├─ Pricing/
+│  │  ├─ PriceCache.cs                     ← издатель: event + Subscribe() → IDisposable
+│  │  └─ PriceView.cs                      ← подписчик: IDisposable снимает подписку
+│  └─ Orders/
+│     ├─ Payments/
+│     │  ├─ IOrderPaidHandler.cs           ← контракт подписчика (уровень 2)
+│     │  ├─ PaidOrderService.cs            ← foreach по IEnumerable&lt;IOrderPaidHandler&gt;
+│     │  ├─ EmailOnPaid.cs / StockOnPaid.cs / AnalyticsOnPaid.cs ← три подписчика, по файлу на класс
+│     │  ├─ PaymentService.cs              ← SaveChangesAsync, затем Publish(OrderPaidEvent)
+│     │  ├─ OrderPaidEvent.cs              ← доменное событие (INotification)
+│     │  └─ StatusReader.cs                ← обработчик: свой scope + чтение статуса
+│     └─ Shipping/
+│        ├─ ShipOrderCommand.cs            ← команда «отправить заказ»
+│        ├─ ShipOrderHandler.cs            ← публикует OrderShipped
+│        ├─ OrderShipped.cs                ← событие (INotification)
+│        ├─ EmailOnShipped.cs              ← обработчик события №1
+│        └─ AuditOnShipped.cs              ← обработчик события №2</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
       <p>Боевой код уровней (издатель с <code>Subscribe</code>/<code>IDisposable</code> и <code>PriceView</code>,

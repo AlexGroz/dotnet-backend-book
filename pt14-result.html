@@ -451,6 +451,22 @@ app.MapPost("/reserve", IResult (ReserveRequest request, ReserveService service)
             extensions: new Dictionary&lt;string, object?&gt; { ["errors"] = result.Errors }); // ошибки — в тело ответа
 });</code></pre>
     </div>
+    <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
+      <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации;
+      эндпоинты и <code>ToHttp</code> в примере — прямо в <code>Program.cs</code> (их выносят в отдельный
+      файл, когда эндпоинтов много):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">src/Shop.Api/
+├─ Program.cs                              ← регистрации, эндпоинты MapGet/MapPost, ToHttp/StatusOf, Results.Problem
+├─ Application/
+│  ├─ Results/
+│  │  ├─ Result.cs                         ← свой readonly struct Result&lt;T&gt;
+│  │  ├─ ResultError.cs                    ← код для машины + текст (record)
+│  │  └─ StockService.cs                   ← сценарий: возвращает Result&lt;int&gt;, а не бросает
+│  └─ Reserve/
+│     ├─ ReserveRequest.cs                 ← DTO запроса (record)
+│     └─ ReserveService.cs                 ← FluentResults: пачка ошибок + Result.Try</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
       <p>Боевой код уровней (эндпоинты с <code>Results.Problem</code>/<code>TypedResults.ValidationProblem</code>,

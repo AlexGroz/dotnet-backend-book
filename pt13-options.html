@@ -490,6 +490,19 @@ public sealed class PriceFeed : IDisposable                        // сингл
     public void Dispose() =&gt; _subscription.Dispose();              // закрытие приложения освобождает подписку
 }</code></pre>
     </div>
+    <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
+      <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">src/Shop.Api/
+├─ Program.cs                              ← только регистрации: AddOptions&lt;ShopOptions&gt;().Bind(…).Validate(…).ValidateOnStart(), AddScoped&lt;PriceClient&gt;(), AddSingleton&lt;PriceFeed&gt;()
+├─ appsettings.json                        ← секция "Shop"
+├─ Application/
+│  └─ Shop/
+│     ├─ ShopOptions.cs                    ← класс опций (атрибуты DataAnnotations)
+│     ├─ ShopOptionsValidator.cs           ← правила FluentValidation (отдельный класс)
+│     ├─ PriceClient.cs                    ← IOptions&lt;ShopOptions&gt; в конструкторе
+│     └─ PriceFeed.cs                      ← IOptionsMonitor&lt;ShopOptions&gt; + OnChange (синглтон)</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
       <p>Боевой код уровней (<code>PriceClient</code> с <code>IOptions&lt;ShopOptions&gt;</code>, связка

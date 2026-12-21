@@ -456,6 +456,25 @@ public sealed class CreateOrderHandler(IValidator&lt;Order&gt; validator, ILogge
     </div>
     <p>Та же строка <code>ValidateAsync</code>, что в главе, но правила приехали из контейнера: новый класс
       правил не требует правки обработчика — достаточно положить валидатор в сборку.</p>
+    <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
+      <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">src/Shop.Api/
+├─ Program.cs                              ← только регистрации: Configure&lt;ShopOptions&gt;(), AddDbContext&lt;ShopDb&gt;(), AddValidatorsFromAssemblyContaining&lt;OrderValidator&gt;(), AddSingleton&lt;ReportBuilder&gt;()
+├─ appsettings.json                        ← секция "Shop": источник для Configure&lt;ShopOptions&gt;
+├─ Application/
+│  ├─ Shop/ShopOptions.cs                  ← класс опций
+│  ├─ Reports/ReportBuilder.cs             ← сервис, зарегистрированный до Build()
+│  └─ Orders/
+│     ├─ Order.cs                          ← модель заказа (record)
+│     ├─ OrderValidator.cs                 ← AbstractValidator&lt;Order&gt; (скан сборки)
+│     └─ CreateOrderHandler.cs             ← принимает IValidator&lt;Order&gt; + ILogger
+└─ Infrastructure/
+   └─ Data/
+      ├─ DbOrder.cs                        ← сущность EF
+      ├─ DbOrderConfiguration.cs           ← IEntityTypeConfiguration&lt;DbOrder&gt;: HasMaxLength/HasPrecision
+      └─ ShopDb.cs                         ← контекст; OnModelCreating → ApplyConfigurationsFromAssembly</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
       <p>Боевой код уровней (<code>ConfigurationBuilder</code> с <code>AddJsonFile</code>/<code>AddCommandLine</code>,

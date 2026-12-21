@@ -665,6 +665,21 @@ public sealed class ReportServiceAutofac(Func&lt;ReportBuilder&gt; newBuilder, L
       <code>InstancePerLifetimeScope</code> в одном scope это один и тот же <code>ReportBuilder</code>, а не
       «новый каждый раз». Нужен именно новый объект — тип регистрируют с другой жизнью (как
       <code>AddTransient</code> в уровне 1), а не надеются на слово «фабрика».</p>
+    <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
+      <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">src/Shop.Api/
+├─ Program.cs                              ← только регистрации: AddTransient&lt;ReportBuilder&gt;(), AddScoped&lt;Func&lt;ReportBuilder&gt;&gt;(…), AddHostedService&lt;OrderCleanupWorker&gt;(), Autofac-контейнер
+├─ Application/
+│  └─ Reports/
+│     ├─ ReportBuilder.cs                  ← что создаёт фабрика
+│     ├─ ReportService.cs                  ← принимает Func&lt;ReportBuilder&gt; + ILogger
+│     └─ ReportServiceAutofac.cs           ← принимает Func&lt;&gt; и Lazy&lt;&gt; (вариант Autofac)
+└─ Infrastructure/
+   └─ Orders/
+      ├─ OrderCleanupProcessor.cs          ← scoped-зависимость (держит ShopDb)
+      └─ OrderCleanupWorker.cs             ← BackgroundService: scope на каждую итерацию</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
       <p>Прод-код уровней (<code>ReportService</code>, <code>OrderCleanupWorker</code>, настройка Autofac

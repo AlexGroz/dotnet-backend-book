@@ -727,6 +727,26 @@ public sealed class CsvHeadReader(ILogger&lt;CsvHeadReader&gt; logger)     // с
     }
 }</code></pre>
     </div>
+    <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
+      <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">src/Shop.Api/
+├─ Program.cs                              ← только регистрации: AddSingleton&lt;LegacyPaymentSdk&gt;(), AddSingleton&lt;IPaymentGateway, LegacyPaymentAdapter&gt;(), Decorate&lt;IPaymentGateway, LoggingPaymentGateway&gt;(), AddSingleton&lt;CsvHeadReader&gt;()
+├─ Application/
+│  ├─ Payments/
+│  │  ├─ IPaymentGateway.cs                ← наш порт: типов SDK в подписи нет
+│  │  ├─ PaymentRequest.cs                 ← запрос в наших терминах (record)
+│  │  ├─ PaymentResult.cs                  ← результат: Success, TransactionId, PaymentFailure
+│  │  ├─ PaymentFailure.cs                 ← enum наших кодов ошибок
+│  │  └─ LoggingPaymentGateway.cs          ← декоратор: ILogger до и после вызова
+│  └─ Reports/
+│     ├─ LegacyLines.cs                    ← старый синхронный источник строк
+│     └─ CsvHeadReader.cs                  ← StreamReader: байты → строки
+└─ Infrastructure/
+   └─ Payments/
+      ├─ LegacyPaymentAdapter.cs           ← адаптер: SDK → порт, Map(error) → PaymentFailure
+      └─ LegacyPaymentSdk.cs               ← чужой SDK (пакет; в проекте это не ваш файл)</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
       <p>Боевой код уровней (регистрация у <code>builder.Services</code>, декоратор с <code>ILogger</code>,

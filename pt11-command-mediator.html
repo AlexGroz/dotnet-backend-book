@@ -462,6 +462,36 @@ public sealed class OrderTotalHandler(ShopDb db) : IRequestHandler&lt;OrderTotal
     <p>Когда чтений становится больше, чем помещается в одну модель, проекцию уносят в отдельный слой
       (Dapper или отдельная read-база) — это уже архитектурный CQRS из раздела «Микросервисы», глава 7.</p>
 
+    <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
+      <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">src/Shop.Api/
+├─ Program.cs                              ← только регистрации: AddMediatR(RegisterServicesFromAssembly), AddDbContext&lt;ShopDb&gt;(), AddSingleton&lt;OrderStore&gt;(), AddScoped&lt;OrderService&gt;()
+├─ Application/
+│  └─ Orders/
+│     ├─ OrderService.cs                   ← «толстый» сервис (уровень 1)
+│     ├─ Mini/
+│     │  ├─ CreateMiniOrder.cs             ← команда-объект (уровень 2)
+│     │  ├─ CreateMiniOrderHandler.cs      ← её обработчик
+│     │  ├─ MiniTotal.cs                   ← запрос-объект
+│     │  └─ MiniTotalHandler.cs            ← его обработчик
+│     └─ Cqrs/
+│        ├─ CreateOrderCommand.cs          ← команда MediatR (уровень 3)
+│        ├─ CreateOrderHandler.cs          ← пишет в OrderStore, публикует OrderCreated
+│        ├─ GetTotalQuery.cs               ← запрос MediatR
+│        ├─ GetTotalHandler.cs             ← только читает
+│        ├─ OrderCreated.cs                ← событие (INotification)
+│        ├─ EmailOnOrderCreated.cs         ← подписчик события
+│        ├─ PlaceOrderCommand.cs           ← команда записи (уровень 4, EF Core)
+│        ├─ PlaceOrderHandler.cs           ← Add + SaveChangesAsync + ILogger
+│        ├─ OrderTotalQuery.cs             ← запрос чтения (EF Core)
+│        └─ OrderTotalHandler.cs           ← AsNoTracking + Select + FirstAsync
+└─ Infrastructure/
+   └─ Data/
+      ├─ ShopDb.cs                         ← EF-контекст
+      ├─ Order.cs                          ← сущность
+      └─ OrderStore.cs                     ← хранилище в памяти (уровень 3)</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
       <p>Боевой код уровней (<code>OrderService</code> с логом, обработчики-классы вместо словаря, эндпоинты

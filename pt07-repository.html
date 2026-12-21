@@ -501,6 +501,23 @@ public sealed class CreateOrderHandler(IRepositoryBase&lt;Order&gt; orders)     
       scoped-контекст, живущий дольше одного запроса, — ровно то, о чём предупреждает раздел «Как это
       выглядит в DI»: изменения перестают быть атомарными.</p>
 
+    <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
+      <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">src/Shop.Api/
+├─ Program.cs                              ← только регистрации: AddDbContext&lt;ShopDb&gt;(), AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;(), сценарии
+├─ Application/
+│  └─ Orders/
+│     ├─ Specifications/
+│     │  └─ OverdueOrdersSpec.cs           ← именованный запрос (Ardalis.Specification)
+│     ├─ OverdueOrdersQuery.cs             ← чтение: ListAsync(spec) + ILogger
+│     ├─ CreateOrderHandler.cs             ← запись: AddAsync + SaveChangesAsync
+│     └─ PayOrderHandler.cs                ← оплата: GetByIdAsync + SaveChangesAsync + ILogger
+└─ Infrastructure/
+   └─ Orders/
+      ├─ OrderRepository.cs                ← RepositoryBase&lt;Order&gt; (наследник библиотечного)
+      └─ ShopDb.cs                         ← контекст EF (scoped)</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
       <p>Боевой код уровней (<code>OverdueOrdersQuery</code>, <code>PayOrderHandler</code>,

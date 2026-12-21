@@ -419,6 +419,22 @@ builder.Host.ConfigureContainer&lt;ContainerBuilder&gt;(cb =&gt;                
     <p>Потребитель — тот же <code>Checkout(IPriceCalculator calculator, ILogger&lt;Checkout&gt; logger)</code>: код
       сервиса от смены контейнера не меняется. В стенде для Autofac проверен один декоратор; порядок слоёв и
       здесь задают регистрации, поэтому тест на порядок вызовов из «чем за это платишь» остаётся обязательным.</p>
+    <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
+      <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">src/Shop.Api/
+├─ Program.cs                              ← только регистрации: AddScoped&lt;IPriceCalculator, EfPriceCalculator&gt;(), два Decorate (или ConfigureContainer в Autofac)
+├─ Application/
+│  ├─ Pricing/
+│  │  ├─ IPriceCalculator.cs               ← контракт: decimal Price(string sku)
+│  │  ├─ CachedPriceCalculator.cs          ← декоратор: кэш (inner — интерфейс)
+│  │  └─ LoggingPriceCalculator.cs         ← декоратор: лог, самый внешний
+│  └─ Checkout/
+│     └─ Checkout.cs                       ← потребитель: IPriceCalculator + ILogger
+└─ Infrastructure/
+   └─ Pricing/
+      └─ EfPriceCalculator.cs              ← база: цена по данным</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
       <p>Боевой код уровней (потребитель <code>Checkout</code> с <code>ILogger</code> и эндпоинт
