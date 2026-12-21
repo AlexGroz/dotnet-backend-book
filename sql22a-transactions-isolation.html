@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 22a · Транзакции, ACID и уровни изоляции</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/sql.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="sql.html">← Оглавление</a>
+  <span class="booktitle">SQL и PostgreSQL</span>
+  <a href="sql22b-transactions-practice.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">SQL · Часть VI · Транзакции и конкурентность</div>
+    <h1>Глава 22a. Транзакции, ACID и уровни изоляции</h1>
+    <p class="sublead">ACID, READ COMMITTED, REPEATABLE READ, SERIALIZABLE</p>
+    <p><span class="tag lead">подводящая глава</span></p>
+    <h2>Что такое транзакция</h2>
+    <p><strong>Транзакция</strong> — это набор операторов, который база выполняет как <strong>одно целое</strong>:
+      либо все изменения применяются, либо ни одно. Границы задаются явно:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">BEGIN;                                  -- начали транзакцию
+
+UPDATE accounts SET balance = balance - 100 WHERE id = 1;
+UPDATE accounts SET balance = balance + 100 WHERE id = 2;
+
+COMMIT;                                 -- зафиксировали: оба изменения видны навсегда
+
+-- или
+ROLLBACK;                               -- отменили: как будто ничего не было</code></pre>
+    </div>
+    <p>Без <code>BEGIN</code> каждый оператор — сам себе транзакция (авто-коммит): выполнился и зафиксировался.</p>
+    <div class="box tip">
+      <span class="t">Главная мысль</span>
+      <p>Транзакция нужна там, где <strong>несколько изменений должны примениться вместе</strong>. Один
+        <code>UPDATE</code> атомарен и без неё.</p>
+    </div>
+
+    <h2>ACID — без магии</h2>
+    <table>
+      <thead><tr><th>Буква</th><th>Что означает</th><th>Как это видно на практике</th></tr></thead>
+      <tbody>
+        <tr><td><strong>A</strong>tomicity<br>(атомарность)</td><td>Всё или ничего</td><td>Сбой посередине →
+          <code>ROLLBACK</code>: либо применены <em>оба</em> изменения, либо ни одного. Не бывает, чтобы
+          деньги у одного клиента списались, а другому не пришли</td></tr>
+        <tr><td><strong>C</strong>onsistency<br>(согласованность)</td><td>Ограничения не нарушены</td><td><code>NOT NULL</code>, <code>UNIQUE</code>, <code>CHECK</code>, внешние ключи — база не даст сохранить мусор</td></tr>
+        <tr><td><strong>I</strong>solation<br>(изоляция)</td><td>Параллельные транзакции не видят «полуготовых» данных друг друга</td><td>Уровни изоляции — ниже и в главе 23</td></tr>
+        <tr><td><strong>D</strong>urability<br>(надёжность)</td><td>После <code>COMMIT</code> данные не потеряются</td><td>Запись в журнал (WAL) сбрасывается на диск до ответа клиенту</td></tr>
+      </tbody>
+    </table>
+    <div class="box note">
+      <span class="t">Зачем это помнить на собеседовании</span>
+      <p>ACID — не «свойство базы вообще», а <strong>набор гарантий</strong>, каждая из которых имеет цену. Изоляцию
+        можно ослабить (и получить больше параллельности), надёжность — ускорить (<code>synchronous_commit = off</code>,
+        теряя последние коммиты при сбое). Выбор всегда компромисс.</p>
+    </div>
+
+    <h2>Уровни изоляции</h2>
+    <p>Уровень изоляции отвечает на вопрос: <strong>что транзакция видит из изменений других транзакций</strong>.
+      По умолчанию в PostgreSQL — <code>read committed</code>. Задаётся он <em>до начала работы</em>, и от места
+      зависит, на что распространяется — на одну транзакцию или на все следующие:</p>
+    <table>
+      <thead><tr><th>Где задать</th><th>На что действует</th><th>Проверено</th></tr></thead>
+      <tbody>
+        <tr><td><code>BEGIN ISOLATION LEVEL REPEATABLE READ;</code></td><td>только на <em>эту</em>
+          транзакцию</td><td>внутри <code>SHOW transaction_isolation</code> → <code>repeatable read</code>;
+          после <code>COMMIT</code> → снова <code>read committed</code></td></tr>
+        <tr><td><code>BEGIN; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;</code></td><td>на эту транзакцию,
+          но только <em>до первого запроса</em></td><td>после любого <code>SELECT</code>:
+          <code>ERROR: SET TRANSACTION ISOLATION LEVEL must be called before any query</code></td></tr>
+        <tr><td><code>SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ;</code></td>
+          <td>на все <em>последующие</em> транзакции этого соединения</td>
+          <td><code>SHOW default_transaction_isolation</code> → <code>repeatable read</code>, и каждая новая
+          <code>BEGIN</code> начинается с него</td></tr>
+        <tr><td><code>ALTER DATABASE shop SET default_transaction_isolation = 'repeatable read';</code>
+          (или <code>ALTER ROLE …</code>)</td><td>на все <em>новые соединения</em> к базе (роли)</td>
+          <td>действует постоянно и переживает перезапуск; <code>RESET</code> в сессии его не отменяет</td></tr>
+        <tr><td>В коде приложения: уровень передают при открытии транзакции
+          (<code>BeginTransactionAsync(IsolationLevel.RepeatableRead, …)</code>)</td><td>на транзакцию,
+          которую открыл код</td><td>пример на C# — глава 23</td></tr>
+      </tbody>
+    </table>
+    <div class="codewrap">
+      <pre><code class="language-sql">SHOW default_transaction_isolation;      -- read committed
+
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SHOW transaction_isolation;              -- repeatable read   ← действует
+COMMIT;
+SHOW transaction_isolation;              -- read committed    ← и уже не действует
+
+BEGIN;
+SELECT 1;                                -- любой запрос уже начал транзакцию
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+-- ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+
+BEGIN;
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+SHOW transaction_isolation;              -- serializable      ← успели до первого запроса
+COMMIT;
+
+-- «на всю сессию», а не на одну транзакцию:
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+SHOW default_transaction_isolation;      -- repeatable read
+BEGIN;
+SHOW transaction_isolation;              -- repeatable read   ← каждая следующая тоже
+COMMIT;
+RESET default_transaction_isolation;     -- вернули как было</code></pre>
+    </div>
+    <table>
+      <thead><tr><th>Уровень</th><th>Что видит транзакция</th><th>Аномалии</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Read Uncommitted</strong></td><td>В PostgreSQL работает как Read Committed</td><td>Грязного чтения нет никогда</td></tr>
+        <tr><td><strong>Read Committed</strong><br><small>по умолчанию</small></td><td>Только зафиксированные данные; снимок берётся на <strong>каждый оператор</strong></td><td>Неповторяющееся чтение, фантомы</td></tr>
+        <tr><td><strong>Repeatable Read</strong></td><td>Снимок на <strong>всю транзакцию</strong>: данные не «меняются» под ногами</td><td>Возможны аномалии сериализации; потерянное обновление даёт ошибку <code>40001</code></td></tr>
+        <tr><td><strong>Serializable</strong></td><td>Как RR + отслеживание конфликтов (SSI)</td><td>Только откат с <code>40001</code> — это нормально, транзакцию повторяют</td></tr>
+      </tbody>
+    </table>
+    <p><strong>Зачем всё это на практике.</strong> Две сессии, одна и та же последовательность: A открывает
+      транзакцию и читает баланс, B в этот момент его меняет, A читает ещё раз.</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- сессия A: READ COMMITTED (по умолчанию)
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT balance FROM accounts WHERE id = 1;   -- 1000.00
+SELECT pg_sleep(4);                          -- пауза, в это время работает сессия B
+SELECT balance FROM accounts WHERE id = 1;   -- 1500.00  ← значение изменилось «под ногами»
+COMMIT;
+
+-- сессия B в паузе: UPDATE accounts SET balance = balance + 500 WHERE id = 1;</code></pre>
+    </div>
+    <p>Те же действия с <code>REPEATABLE READ</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT balance FROM accounts WHERE id = 1;   -- 1000.00
+SELECT pg_sleep(4);
+SELECT balance FROM accounts WHERE id = 1;   -- 1000.00  ← тот же снимок, данные «не поехали»
+COMMIT;</code></pre>
+    </div>
+    <p>Это и есть разница «снимок на каждый оператор» против «снимок на всю транзакцию»: в RC один и тот же
+      запрос внутри одной транзакции может вернуть разные значения, в RR — нет.</p>
+    <p><strong>Цена RR.</strong> Другая последовательность: A (в <code>REPEATABLE READ</code>) прочитала строку,
+      B эту строку изменила и зафиксировала, а затем A пытается изменить её сама:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- сессия A, та же транзакция из примера выше:
+UPDATE accounts SET balance = balance - 10 WHERE id = 1;
+-- ERROR:  40001: could not serialize access due to concurrent update
+ROLLBACK;</code></pre>
+    </div>
+    <p>PostgreSQL не может «применить изменение поверх того, чего транзакция не видела», и откатывает её. Это не
+      сбой, а сигнал «повтори транзакцию целиком»: при повторе она увидит новое состояние, и конфликта не
+      будет. Отсюда и правило выбора — уровни не «лучше/хуже», а под задачу (см. врезку ниже).</p>
+    <div class="box note">
+      <span class="t">«Сериализация» в «конфликте сериализации» — это не про JSON</span>
+      <p><strong>Сериализация транзакций</strong> (от <em>series</em> — «ряд, последовательность») — это режим, в
+        котором база гарантирует: результат параллельных транзакций такой же, как если бы они выполнялись
+        <strong>строго по очереди, одна за другой</strong>. Транзакции при этом идут одновременно — «очередь»
+        существует только в смысле результата.</p>
+      <p>Чтобы так вышло, PostgreSQL (механизм SSI) запоминает, кто что прочитал и кто что записал, и ищет
+        <strong>циклы зависимостей</strong>: «A прочитала данные, которые изменила B, а B — данные, которые
+        изменила A». При таком цикле <em>никакой</em> последовательный порядок не даёт правильного результата.
+        Это и есть <strong>сериализационный конфликт</strong> (аномалия сериализации).</p>
+      <p>Разрешить его «на лету» нельзя, поэтому одна из транзакций откатывается с кодом
+        <code>40001</code> (<code>serialization_failure</code>). Это не сбой: база <em>защитила</em> данные, а
+        приложение должно <strong>повторить транзакцию целиком</strong> — при повторе она увидит уже новое
+        состояние, и цикла не будет.</p>
+      <p>И не путайте с <strong>сериализацией данных</strong> (объект → JSON/XML/байты): слово то же, смысл
+        совсем другой.</p>
+    </div>
+    <div class="box tip">
+      <span class="t">Что выбирать</span>
+      <ul>
+        <li><strong>Read Committed</strong> — для обычных CRUD-операций: дёшево и достаточно.</li>
+        <li><strong>Repeatable Read</strong> — для отчёта из нескольких запросов: все чтения из одного снимка.</li>
+        <li><strong>Serializable</strong> — для правил «проверить и записать» (лимиты, остатки), обязательно с retry.</li>
+      </ul>
+      <p>Подробно про снимки и аномалии — глава 23.</p>
+    </div>
+
+    <h2>Ошибки, которые надо повторять</h2>
+    <p>Что такое <code>40001</code> и <code>40P01</code>: это <strong><code>SQLSTATE</code></strong> —
+      пятисимвольный код ошибки по стандарту SQL, который сервер возвращает вместе с сообщением. Первые
+      два символа — класс ошибки: <code>40</code> = «откат транзакции из-за конкуренции». Дальше идёт
+      конкретный код: <code>40001</code> — <code>serialization_failure</code> (конфликт при
+      <code>Repeatable Read</code>/<code>Serializable</code>), <code>40P01</code> —
+      <code>deadlock_detected</code> (две транзакции ждали друг друга), <code>55P03</code> —
+      <code>lock_not_available</code> (истёк <code>lock_timeout</code>; о таймаутах — глава 22b).</p>
+    <p>Где их видно: в <code>psql</code> — <code>\errverbose</code> после ошибки; в .NET —
+      <code>PostgresException.SqlState</code>; в PL/pgSQL — <code>EXCEPTION WHEN SQLSTATE '40001'</code>.
+      Именно по коду, а не по тексту сообщения, строят логику повтора: текст зависит от локали и версии.</p>
+    <table>
+      <thead><tr><th>Код</th><th>Имя</th><th>Когда возникает</th><th>Что делать</th></tr></thead>
+      <tbody>
+        <tr><td><code>40001</code></td><td><code>serialization_failure</code></td><td>Конфликт при <code>Repeatable Read</code>/<code>Serializable</code></td><td>Повторить транзакцию целиком</td></tr>
+        <tr><td><code>40P01</code></td><td><code>deadlock_detected</code></td><td>Две транзакции ждут друг друга (глава 24)</td><td>Повторить, порядок захвата — исправить</td></tr>
+        <tr><td><code>55P03</code></td><td><code>lock_not_available</code></td><td><code>lock_timeout</code> истёк</td><td>Повторить позже</td></tr>
+      </tbody>
+    </table>
+    <p>Поэтому <strong>retry — часть контракта</strong> транзакции, а не «костыль». Пример на C# — C#-книга, глава 21 и
+      глава 23 .NET-раздела.</p>
+
+    <p>Эксплуатационная сторона — долгие транзакции и как их найти, защитные таймауты и откат части
+      транзакции — в следующей главе: <a href="sql22b-transactions-practice.html">22b «Управление
+      транзакциями: SAVEPOINT, таймауты и долгие сессии»</a>.</p>
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
+      <ul>
+        <li><strong>Транзакция</strong> — «всё или ничего»: <code>BEGIN</code>, изменения, <code>COMMIT</code> или
+          <code>ROLLBACK</code>.</li>
+        <li><strong>ACID</strong> — четыре гарантии: атомарность, согласованность, изоляция, надёжность; у каждой есть
+          цена.</li>
+        <li><strong>Уровень изоляции</strong> определяет, что видно из чужих изменений: RC (по умолчанию), RR
+          (снимок на транзакцию), Serializable (конфликты → <code>40001</code>).</li>
+        <li><strong>Retry</strong> — часть контракта, а не костыль: <code>40001</code>, <code>40P01</code> и
+          <code>55P03</code> повторяют.</li>
+        <li>Долгие транзакции, таймауты и <code>SAVEPOINT</code> — в главе
+          <a href="sql22b-transactions-practice.html">22b</a>.</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="sql21-case-endpoint.html">← <span class="sp">Глава 21. Кейс: тормозит критический REST-эндпоинт</span></a>
+      <a href="sql22b-transactions-practice.html"><span class="sp">Глава 22b. Управление транзакциями: SAVEPOINT, таймауты и долгие сессии</span> →</a>
+    </div>
+
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
