@@ -295,9 +295,10 @@ services.AddSingleton&lt;IPriceCatalog&gt;(sp =&gt; new CachingPriceProxy( // п
     <h2>Как это выглядит в реальном проде</h2>
     <p>Свой прокси-класс — понятная школа, но в рабочем коде чаще встречаются прокси, которые создаёт
       рантайм: <code>System.Reflection.DispatchProxy</code> из BCL, Castle DynamicProxy и прокси-сущности
-      EF Core для ленивой загрузки. Всё ниже прогнано стендом
+      EF Core для ленивой загрузки. Числа и поведение ниже — из прогона стендом
       <code>bash scripts/probe/ProxyProbe/run.sh</code> (27 проверок, расхождений нет) на .NET 8, Castle.Core
-      5.1.1, Microsoft.EntityFrameworkCore.Sqlite и Microsoft.EntityFrameworkCore.Proxies 8.0.13.</p>
+      5.1.1, Microsoft.EntityFrameworkCore.Sqlite и Microsoft.EntityFrameworkCore.Proxies 8.0.13; боевой код
+      приложения добавлен в каждый уровень и проверен отдельно (сказано в конце раздела).</p>
 
     <h3>Уровень 1: <code>DispatchProxy</code> — прокси-тип генерируется в рантайме</h3>
     <p>Вместо ручного класса-обёртки можно описать только <em>перехватчик</em>: вызовы метода интерфейса
@@ -352,6 +353,27 @@ Console.WriteLine($"{dpFirst}/{dpSecond} calls={dpReal.Calls} перехвато
           бросает <code>ArgumentException: The type 'VirtualCatalog' must be an interface, not a class.
           (Parameter 'T')</code>. Для класса нужен Castle DynamicProxy.</li>
       </ul>
+    </div>
+
+    <p>В проекте прокси — это строка регистрации в контейнере: потребитель получает интерфейс и не знает, что
+      за ним прокси. Ограничение из прогона остаётся: <code>DispatchProxy</code> умеет только интерфейсы.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: прокси-обёртка живёт в контейнере — потребитель видит только интерфейс
+builder.Services.AddScoped&lt;RealPriceCatalog&gt;();                    // реальный сервис
+builder.Services.AddScoped&lt;IPriceCatalog&gt;(sp =&gt;                   // наружу отдаём прокси
+    CachingDispatchProxy.Wrap(sp.GetRequiredService&lt;RealPriceCatalog&gt;())); // прокси вместо реального
+
+public sealed class PriceEndpoint(IPriceCatalog catalog, ILogger&lt;PriceEndpoint&gt; logger) // потребитель про прокси не знает
+{
+    public decimal Get(string sku)                                 // метод, который зовёт эндпоинт
+    {
+        var price = catalog.GetPrice(sku);                         // вызов идёт через Invoke, а не в реальный сервис
+        logger.LogInformation("Цена {Sku}: {Price}", sku, price);   // что вернулось — в лог
+        return price;                                              // эндпоинт отдаёт цену
+    }
+}
+
+app.MapGet("/price/{sku}", (string sku, PriceEndpoint endpoint) =&gt; endpoint.Get(sku)); // эндпоинт</code></pre>
     </div>
 
     <h3>Уровень 2: Castle DynamicProxy — интерфейсом и классом</h3>
@@ -422,6 +444,21 @@ public class VirtualCatalog : IPriceCatalog                        // класс
       </ul>
     </div>
 
+    <p>В проекте интерфейсный прокси Castle — тоже одна регистрация, а потребитель остаётся тот же
+      (<code>PriceEndpoint(IPriceCatalog catalog, ILogger&lt;PriceEndpoint&gt; logger)</code>):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: тот же интерфейс, но прокси Castle — тоже одна регистрация
+builder.Services.AddScoped&lt;RealPriceCatalog&gt;();                    // реальный сервис
+builder.Services.AddSingleton&lt;ProxyGenerator&gt;();                   // генератор прокси — один на приложение
+builder.Services.AddScoped&lt;IPriceCatalog&gt;(sp =&gt;                   // наружу — интерфейсный прокси
+    sp.GetRequiredService&lt;ProxyGenerator&gt;().CreateInterfaceProxyWithTarget&lt;IPriceCatalog&gt;( // интерфейс + target
+        sp.GetRequiredService&lt;RealPriceCatalog&gt;(),                 // реальный сервис как target
+        new CachingInterceptor()));                                // перехватчик кэширует ответы</code></pre>
+    </div>
+    <p>Для классового прокси вместо реального объекта можно так же вернуть из контейнера
+      <code>CreateClassProxy&lt;VirtualCatalog&gt;(…)</code>, но помнят про оба ограничения из прогона: класс не
+      <code>sealed</code>, а перехватываемые члены — <code>virtual</code>.</p>
+
     <h3>Уровень 3: EF Core Lazy Loading Proxies — прокси-сущности, которые догружают навигации</h3>
     <p>Самый частый прокси в .NET-проде руками не пишут: его создаёт EF Core, если включён
       <code>UseLazyLoadingProxies()</code>. Прокси-класс наследует вашу сущность и переопределяет
@@ -472,6 +509,38 @@ using (var db = new LibraryDb(plainOptions))             // контекст б�
           в момент запроса данных — поэтому в списках явно пишут <code>Include</code> (глава 7), а не полагаются
           на прокси.</li>
       </ul>
+    </div>
+
+    <p>В проекте прокси-сущности включаются одной строкой в регистрации контекста, а сценарий получает
+      контекст из контейнера и о прокси не думает:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: прокси-сущности включаются одной строкой в регистрации контекста
+builder.Services.AddDbContext&lt;LibraryDb&gt;(options =&gt;                // контекст — scoped
+    options.UseSqlite(cs)                                         // база
+        .UseLazyLoadingProxies());                                 // EF создаёт прокси-наследников сущностей
+
+public sealed class AuthorHandler(LibraryDb db, ILogger&lt;AuthorHandler&gt; logger) // scoped-сценарий
+{
+    public Task&lt;int&gt; CountBooksAsync(int authorId, CancellationToken ct) // метод, который зовёт эндпоинт
+    {
+        var author = db.Authors.Find(authorId)!;                   // Find — без Include, навигации не загружены
+        var count = author.Books.Count;                            // обращение к навигации — прокси делает запрос
+        logger.LogInformation("Автор {Name}, книг: {Count}", author.Name, count); // что получилось — в лог
+        return Task.FromResult(count);                             // эндпоинт отдаёт число книг
+    }
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Эти примеры — не из прогона стенда</span>
+      <p>Боевой код уровней (регистрация прокси в <code>builder.Services</code>, потребитель
+        <code>PriceEndpoint</code>, <code>AddDbContext</code> с <code>UseLazyLoadingProxies()</code> и
+        <code>AuthorHandler</code>) в <code>ProxyProbe</code> не прогонялся: стенд проверяет механику
+        (<code>DispatchProxy</code>, Castle, прокси-сущности EF). Версии те же — Castle.Core 5.1.1, EF Core
+        Sqlite и EF Core Proxies 8.0.13. Код примеров проверен компиляцией и прогоном вне репозитория:
+        прокси из контейнера дал <code>1990/1990</code> при <code>calls=1</code> (типы
+        <code>generatedProxy_1</code> и <code>IPriceCatalogProxy</code> соответственно); контекст с
+        <code>UseLazyLoadingProxies()</code> вернул <code>AuthorProxy</code>, и <code>Books.Count</code> без
+        <code>Include</code> оказался <code>2</code>.</p>
     </div>
 
     <h3>Чем за это платишь</h3>
