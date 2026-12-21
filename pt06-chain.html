@@ -321,6 +321,100 @@ audit:in &gt; validate                            ← сумма 0: валида
       (<code>boom</code>) — MediatR его не глотает и не ретраит; обработчики регистрируются transient, а
       <code>ISender</code> и <code>IPublisher</code> — разные контракты, внедряют только нужный.</p>
 
+    <h3>Уровень 4. Прод: одно поведение на все команды</h3>
+    <p>В стенде поведения «знают» конкретную команду — <code>if (request is CreateOrder { Total: &lt;= 0m })</code> —
+      и пишут в <code>MediatRTrace</code>: так виден журнал вызовов, но в проекте так не пишут. Боевое
+      поведение <strong>универсально</strong>: оно ничего не знает о конкретных командах и применяется ко
+      всем сразу, потому что регистрируется открытым — <code>AddOpenBehavior(typeof(…&lt;,&gt;))</code>.
+      Логирование берёт <code>ILogger&lt;T&gt;</code>, валидация — валидаторы FluentValidation, подходящие
+      этой команде:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// одно поведение логирования на все запросы; логгер приходит из DI по типу поведения
+public sealed class LoggingBehavior&lt;TRequest, TResponse&gt;(ILogger&lt;LoggingBehavior&lt;TRequest, TResponse&gt;&gt; logger) // параметр — логгер
+    : IPipelineBehavior&lt;TRequest, TResponse&gt; where TRequest : notnull                                             // тот же контракт MediatR
+{
+    public async Task&lt;TResponse&gt; Handle(TRequest request, RequestHandlerDelegate&lt;TResponse&gt; next, CancellationToken cancellationToken) // стандартная сигнатура
+    {
+        logger.LogInformation("Обработка {Request}", typeof(TRequest).Name);   // зашли в звено — пишем в лог
+        try
+        {
+            return await next();                                              // вызвали следующее звено (или обработчик)
+        }
+        catch (Exception ex)                                                  // исключение из следующих звеньев
+        {
+            logger.LogError(ex, "Ошибка в {Request}", typeof(TRequest).Name); // упало ниже — пишем ошибку
+            throw;                                                            // и пробрасываем дальше, не глотая
+        }
+    }
+}
+
+// одно поведение валидации на все запросы: валидаторы FluentValidation этой команды приходят из DI
+public sealed class ValidationBehavior&lt;TRequest, TResponse&gt;(IEnumerable&lt;IValidator&lt;TRequest&gt;&gt; validators) // все валидаторы команды
+    : IPipelineBehavior&lt;TRequest, TResponse&gt; where TRequest : notnull                                            // тот же контракт MediatR
+{
+    public async Task&lt;TResponse&gt; Handle(TRequest request, RequestHandlerDelegate&lt;TResponse&gt; next, CancellationToken cancellationToken) // стандартная сигнатура
+    {
+        if (!validators.Any())                                                // у команды нет валидатора
+            return await next();                                              // — проверять нечего, идём дальше
+        var context = new ValidationContext&lt;TRequest&gt;(request);               // контекст FluentValidation
+        var results = await Task.WhenAll(validators.Select(v =&gt; v.ValidateAsync(context, cancellationToken))); // все валидаторы за раз
+        var failures = results.SelectMany(r =&gt; r.Errors).Where(f =&gt; f is not null).ToList(); // собранные ошибки
+        if (failures.Count != 0)                                              // есть ошибки
+            throw new ValidationException(failures);                          // next() не вызван — цепочка прервана
+        return await next();                                                  // правила прошли — идём к обработчику
+    }
+}</code></pre>
+    </div>
+    <p>Команда при этом не обрастает проверками: правила живут в отдельном классе-валидаторе, поведение
+      находит его по типу запроса, а в <code>Program.cs</code> всё вместе — три строки регистрации:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddValidatorsFromAssemblyContaining&lt;CreateOrderValidator&gt;(); // все валидаторы сборки — в DI
+builder.Services.AddMediatR(cfg =&gt;                                       // регистрация MediatR
+{
+    cfg.RegisterServicesFromAssembly(typeof(Program).Assembly);              // все обработчики сборки
+    cfg.AddOpenBehavior(typeof(LoggingBehavior&lt;,&gt;));                         // логирование — самое внешнее
+    cfg.AddOpenBehavior(typeof(ValidationBehavior&lt;,&gt;));                      // валидация — внутри логирования
+});
+
+public sealed record CreateOrder(string Customer, decimal Total) : IRequest&lt;Guid&gt;; // команда — без проверок внутри
+
+public sealed class CreateOrderValidator : AbstractValidator&lt;CreateOrder&gt;   // правила — отдельным классом
+{
+    public CreateOrderValidator()                                            // правила команды CreateOrder
+    {
+        RuleFor(x =&gt; x.Customer).NotEmpty();                                 // заказчик обязателен
+        RuleFor(x =&gt; x.Total).GreaterThan(0m);                               // сумма должна быть положительной
+    }
+}
+
+public sealed class CreateOrderHandler(ShopDb db) : IRequestHandler&lt;CreateOrder, Guid&gt; // обработчик про проверки не знает
+{
+    public async Task&lt;Guid&gt; Handle(CreateOrder request, CancellationToken cancellationToken) // вызывается только после проверки
+    {
+        var order = new Order { Id = Guid.NewGuid(), Customer = request.Customer, Total = request.Total }; // ShopDb и Order — из стенда
+        db.Orders.Add(order);                                                // ставим в очередь на вставку
+        await db.SaveChangesAsync(cancellationToken);                        // запись в базу
+        return order.Id;                                                     // возвращаем идентификатор
+    }
+}</code></pre>
+    </div>
+    <p>Почему в проде поведения пишут один раз на всё приложение: звено регистрируется открытым и
+      срабатывает для любого запроса и любого ответа, поэтому новая команда не требует нового кода в
+      звеньях — только свой валидатор, если ей нужны правила. Проверку суммы не приходится дописывать
+      под каждую команду: <code>if (request is CreateOrder…)</code> в поведении — это и есть дублирование,
+      которого универсальное звено избегает. Цена — поведение выполняется на каждый запрос: команда без
+      валидатора даже не запускает проверку (<code>validators.Any()</code>), а порядок строк регистрации
+      по-прежнему решает, кто снаружи — здесь логирование видит и отказ валидации.</p>
+    <div class="box note">
+      <span class="t">Этот пример — не из прогона стенда</span>
+      <p>Связка «поведение MediatR + FluentValidation» в стенде главы не прогонялась: в
+        <code>MediatorProbe</code> FluentValidation не подключён. Версии — MediatR 12.4.1 (стенд
+        <code>MediatorProbe</code>) и FluentValidation 12.2.0 (стенд главы pt10), сигнатуры взяты из
+        XML-доков этих пакетов. Код примера проверен компиляцией и отдельным прогоном вне репозитория:
+        с суммой <code>0m</code> правило <code>GreaterThan(0)</code> не пустило к обработчику, с
+        <code>250m</code> — запрос дошёл до обработчика.</p>
+    </div>
+
     <h3>Чем за это платишь</h3>
     <ul>
       <li><strong>Порядок — это порядок строк.</strong> Поменять местами два <code>AddOpenBehavior</code>
@@ -346,7 +440,6 @@ audit:in &gt; validate                            ← сумма 0: валида
         <code>ISender</code>/<code>IPublisher</code>. Порядок <code>GetServices&lt;T&gt;()</code> — прогоном
         <code>DiProbe</code>. Живой Kestrel — прогоном <code>RequestIdProbe</code> (глава 21).</p>
     </div>
-
     <h2>Когда цепочка не нужна</h2>
     <ul>
       <li><strong>Шагов два-три и они не меняются:</strong> обычный последовательный код читается лучше.</li>
