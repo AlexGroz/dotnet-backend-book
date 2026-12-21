@@ -270,9 +270,46 @@ var checks = provider.GetServices&lt;IOrderCheck&gt;();             // все т
     config.AddOpenBehavior(typeof(ValidateBehavior&lt;,&gt;));               // второе поведение — внутри аудита
 });</code></pre>
     </div>
+    <p>Из библиотеки здесь — <code>AddMediatR</code> и контракты (<code>IRequest&lt;T&gt;</code>,
+      <code>IPipelineBehavior&lt;,&gt;</code>, делегат <code>RequestHandlerDelegate&lt;TResponse&gt;</code>);
+      а <code>AuditBehavior</code>, <code>ValidateBehavior</code>, <code>Pipeline</code>, команда
+      <code>CreateOrder</code> и исключение <code>MediatRValidationException</code>, которым валидация
+      прерывает цепочку, — обычные классы, написанные в стенде. <code>Pipeline</code> — та самая
+      ручная цепочка из первой части стенда (<code>Use</code> / <code>Send</code>), в строке
+      <code>typeof(Pipeline).Assembly</code> она нужна только как «возьми сборку, в которой она лежит».
+      Команда и поведения объявляются так:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed record CreateOrder(string Customer, decimal Total) : IRequest&lt;Guid&gt;;   // команда: запрос с ответом Guid
+
+// поведение — класс с методом Handle: получает next и сам решает, звать ли следующее звено
+public sealed class AuditBehavior&lt;TRequest, TResponse&gt;                               // поведение «аудит»
+    : IPipelineBehavior&lt;TRequest, TResponse&gt; where TRequest : notnull               // контракт MediatR: обёртка вокруг обработчика
+{
+    public async Task&lt;TResponse&gt; Handle(TRequest request, RequestHandlerDelegate&lt;TResponse&gt; next, CancellationToken cancellationToken) // стандартная сигнатура
+    {
+        MediatRTrace.Items.Add("audit:in");                                          // вход в поведение
+        var response = await next();                                                 // вызвали следующее звено (или сам обработчик)
+        MediatRTrace.Items.Add("audit:out");                                         // выход из поведения
+        return response;                                                             // ответ не меняем
+    }
+}
+
+public sealed class ValidateBehavior&lt;TRequest, TResponse&gt;                            // поведение «валидация»
+    : IPipelineBehavior&lt;TRequest, TResponse&gt; where TRequest : notnull               // тот же контракт
+{
+    public async Task&lt;TResponse&gt; Handle(TRequest request, RequestHandlerDelegate&lt;TResponse&gt; next, CancellationToken cancellationToken) // стандартная сигнатура
+    {
+        MediatRTrace.Items.Add("validate");                                          // отметили проверку
+        if (request is CreateOrder { Total: &lt;= 0m } invalid)                         // правило касается только команды CreateOrder
+            throw new MediatRValidationException($"Total must be positive, got {invalid.Total}"); // next() не вызван — цепочка прервана
+        return await next();                                                         // правило прошло — идём дальше
+    }
+}</code></pre>
+    </div>
     <div class="box note">
       <span class="t">Прогон: порядок поведений и короткое замыкание</span>
-      <p>Стенд отправил команду <code>CreateOrder("alice", 250m)</code> и записал журнал вызовов:</p>
+      <p>Стенд отправил команду через посредника — <code>await mediator.Send(new CreateOrder("alice", 250m))</code>
+        — и записал журнал вызовов:</p>
       <pre><code class="language-text">audit:in &gt; validate &gt; handler &gt; audit:out      ← обычный путь: первое зарегистрированное снаружи
 audit:in &gt; validate                            ← сумма 0: валидация не пустила, handler не вызван</code></pre>
       <p>Аудит вошёл в обоих случаях, а <code>audit:out</code> во втором нет — поведение-валидация
