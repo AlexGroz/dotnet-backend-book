@@ -559,6 +559,27 @@ public sealed class NotificationFactory(IEnumerable&lt;INotificationSender&gt; s
 builder.Services.AddScoped&lt;Func&lt;Leaf&gt;&gt;(sp =&gt;                          // регистрируем сам делегат
     () =&gt; sp.GetRequiredService&lt;Leaf&gt;());                           // каждый вызов — новый Leaf</code></pre>
     </div>
+    <p>В проекте к этой строке регистрации примыкает боевой потребитель — сервис, который получает
+      фабрику-делегат конструктором и создаёт объект только тогда, когда он действительно нужен:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: фабрика-делегат и её «что создавать»
+builder.Services.AddTransient&lt;ReportBuilder&gt;();                       // что будет создавать фабрика
+builder.Services.AddScoped&lt;Func&lt;ReportBuilder&gt;&gt;(sp =&gt;                 // фабричный делегат в контейнере
+    () =&gt; sp.GetRequiredService&lt;ReportBuilder&gt;());                    // каждый вызов — новый ReportBuilder
+
+public sealed class ReportService(ILogger&lt;ReportService&gt; logger, Func&lt;ReportBuilder&gt; newBuilder) // делегат — обычная зависимость
+{
+    public async Task&lt;Report&gt; BuildAsync(DateOnly day, CancellationToken ct) // метод, который зовёт эндпоинт
+    {
+        var builder = newBuilder();                                   // новый объект только на этот вызов
+        logger.LogInformation("Сборка отчёта за {Day}", day);          // что делаем — в лог
+        return await builder.BuildAsync(day, ct);                     // работа с объектом
+    }
+}</code></pre>
+    </div>
+    <p>Потребитель видит в конструкторе <code>Func&lt;ReportBuilder&gt;</code> и сам решает, когда создавать
+      объект; плата — та же, что в «чем за это платишь»: <code>sp.GetRequiredService</code> внутри делегата —
+      это Service Locator, спрятанный в регистрации.</p>
 
     <h3>Уровень 2. Фабрика времени жизни: <code>IServiceScopeFactory</code></h3>
     <p>Второй случай — singleton, которому нужен scoped-объект. Универсальная фабрика для этого встроена в
@@ -576,6 +597,33 @@ var leaf = scope.ServiceProvider.GetRequiredService&lt;Leaf&gt;();             /
         зависимости именно закрытие scope, а не сборщик мусора.</p>
     </div>
 
+    <p>Боевой случай этого уровня — фоновая служба: <code>BackgroundService</code> живёт singleton’ом и
+      сама открывает scope на каждую итерацию, поэтому scoped-зависимости из конструктора ей не нужны:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: scoped-сервис (держит EF-контекст) и фоновая служба, которой он нужен внутри итерации
+builder.Services.AddScoped&lt;OrderCleanupProcessor&gt;();                    // scoped: живёт один scope
+builder.Services.AddHostedService&lt;OrderCleanupWorker&gt;();               // хост создаёт службу один раз (singleton)
+
+public sealed class OrderCleanupWorker(IServiceScopeFactory scopeFactory, ILogger&lt;OrderCleanupWorker&gt; logger) // singleton
+    : BackgroundService                                                // фоновая служба хоста
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken) // цикл, пока приложение работает
+    {
+        while (!stoppingToken.IsCancellationRequested)                 // пока не просят остановиться
+        {
+            using var scope = scopeFactory.CreateScope();              // своя граница владения на итерацию
+            var processor = scope.ServiceProvider.GetRequiredService&lt;OrderCleanupProcessor&gt;(); // scoped-зависимость этого scope
+            await processor.CleanupAsync(stoppingToken);               // работа внутри scope
+            logger.LogInformation("Очистка завершена");                // что сделали — в лог
+            await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);  // пауза до следующей итерации
+        }
+    }
+}</code></pre>
+    </div>
+    <p>Поэтому <code>IServiceScopeFactory</code> и лежит в контейнере без регистрации: она нужна каждому
+      singleton’у, который трогает scoped-зависимости. <code>using</code> в конце итерации закрывает scope —
+      и <code>OrderCleanupProcessor</code> освобождается так же, как <code>Leaf</code> в прогоне выше.</p>
+
     <h3>Уровень 3. Autofac: фабрика и ленивость без регистрации</h3>
     <p>Autofac выводит <code>Func&lt;T&gt;</code> и <code>Lazy&lt;T&gt;</code> сам — это его «неявные
       связи» (implicit relationship types), отдельная регистрация не нужна.</p>
@@ -592,6 +640,42 @@ var created = lazy.IsValueCreated;               // до обращения об
         <code>leafFactory()</code> вернули <strong>тот же</strong> экземпляр (<code>0cb7e7 = 0cb7e7</code>):
         фабрика уважает время жизни регистрации. <code>Lazy&lt;T&gt;</code> ведёт себя как обещано:
         <code>IsValueCreated</code> до обращения — <strong>False</strong>, после — <strong>True</strong>.</p>
+    </div>
+
+    <p>В приложении Autofac подключается как контейнер целиком, а <code>Func&lt;T&gt;</code> и
+      <code>Lazy&lt;T&gt;</code> остаются просто параметрами конструктора — регистрировать их не нужно:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: хост ASP.NET Core собирает контейнер Autofac
+builder.Host.UseServiceProviderFactory(new AutofacServiceProviderFactory()); // контейнер приложения — Autofac
+builder.Host.ConfigureContainer&lt;ContainerBuilder&gt;(container =&gt;           // регистрации Autofac — здесь
+{
+    container.RegisterType&lt;ReportBuilder&gt;().InstancePerLifetimeScope();     // время жизни = scoped, как в прогоне
+});
+
+public sealed class ReportServiceAutofac(Func&lt;ReportBuilder&gt; newBuilder, Lazy&lt;ShopDb&gt; db) // оба типа Autofac выводит сам
+{
+    public async Task&lt;Report&gt; BuildAsync(DateOnly day, CancellationToken ct) // метод, который зовёт эндпоинт
+    {
+        var store = db.Value;                                          // объект создаётся при первом обращении
+        return await newBuilder().BuildAsync(store, day, ct);           // фабрика: объект по времени жизни регистрации
+    }
+}</code></pre>
+    </div>
+    <p>Плата та же, что показал прогон: <code>newBuilder()</code> уважает время жизни регистрации — с
+      <code>InstancePerLifetimeScope</code> в одном scope это один и тот же <code>ReportBuilder</code>, а не
+      «новый каждый раз». Нужен именно новый объект — тип регистрируют с другой жизнью (как
+      <code>AddTransient</code> в уровне 1), а не надеются на слово «фабрика».</p>
+    <div class="box note">
+      <span class="t">Эти примеры — не из прогона стенда</span>
+      <p>Прод-код уровней (<code>ReportService</code>, <code>OrderCleanupWorker</code>, настройка Autofac
+        в <code>Program.cs</code>) в <code>DiProbe</code> не прогонялся: стенд проверяет сам контейнер
+        (<code>Func&lt;T&gt;</code>, scope, вывод типов Autofac), а не хостовую обвязку. Код примеров
+        проверен компиляцией и коротким прогоном вне репозитория: два вызова
+        <code>Func&lt;ReportBuilder&gt;</code> с <code>AddTransient</code> дали разные объекты; фоновая
+        служба получила <code>OrderCleanupProcessor</code> в своём scope; в Autofac с
+        <code>InstancePerLifetimeScope</code> оба вызова <code>Func&lt;ReportBuilder&gt;</code> вернули один
+        объект, а <code>Lazy&lt;ShopDb&gt;</code> создал его при первом обращении
+        (<code>IsValueCreated</code>: до — <code>False</code>, после — <code>True</code>).</p>
     </div>
 
     <h3>Чем за это платишь</h3>
