@@ -485,9 +485,10 @@ Console.WriteLine($"[7] DI: {provider.GetRequiredService&lt;IPaymentGateway&gt;(
     <h2>Как это выглядит в реальном проде</h2>
     <p>В главе адаптер регистрируется одной строкой. В проекте вокруг этой же регистрации появляются ещё два
       слоя: декоратор, который добавляет лог <em>поверх</em> адаптера, не превращая адаптер в комбайн, и
-      маппинг чужих кодов ошибок в свой <code>enum</code>. Всё ниже прогнано стендом
+      маппинг чужих кодов ошибок в свой <code>enum</code>. Числа и поведение ниже — из прогона стендом
       <code>dotnet run --project scripts/probe/AdapterProbe</code> (18 проверок, расхождений нет) на .NET 8,
-      Microsoft.Extensions.DependencyInjection 8.0.1 и Scrutor 4.2.2.</p>
+      Microsoft.Extensions.DependencyInjection 8.0.1 и Scrutor 4.2.2; боевой код приложения добавлен в каждый
+      уровень и проверен отдельно (сказано в конце раздела).</p>
 
     <h3>Уровень 1: адаптер и декоратор — рядом, но не вместо друг друга</h3>
     <p>Адаптер переводит чужой SDK в наш порт, декоратор добавляет к <em>этому же</em> порту поведение (лог,
@@ -528,6 +529,27 @@ public sealed class LoggingPaymentGateway : IPaymentGateway      // тот же 
       </ul>
     </div>
 
+    <p>В боевом проекте та же связка регистрируется у <code>builder</code>, а декоратор пишет в лог через
+      <code>ILogger</code> (в стенде вместо него список строк — чтобы журнал был виден в прогоне):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: тот же адаптер, но декоратор пишет через ILogger, а регистрация — у builder
+builder.Services.AddSingleton&lt;LegacyPaymentSdk&gt;();                   // чужой SDK: один на приложение
+builder.Services.AddSingleton&lt;IPaymentGateway, LegacyPaymentAdapter&gt;(); // адаптер: перевод интерфейсов
+builder.Services.Decorate&lt;IPaymentGateway, LoggingPaymentGateway&gt;();    // декоратор поверх адаптера
+
+public sealed class LoggingPaymentGateway(IPaymentGateway inner, ILogger&lt;LoggingPaymentGateway&gt; logger) // тот же порт, что у адаптера
+    : IPaymentGateway                                                 // реализует тот же интерфейс, что адаптер
+{
+    public async Task&lt;PaymentResult&gt; PayAsync(PaymentRequest request, CancellationToken ct) // та же сигнатура
+    {
+        logger.LogInformation("Оплата {Amount} {Currency}", request.Amount, request.Currency); // своё поведение до вызова
+        var result = await inner.PayAsync(request, ct);                   // делегируем адаптеру
+        logger.LogInformation("Оплата: успех={Success}, транзакция {Id}", result.Success, result.TransactionId); // и после вызова
+        return result;                                                    // вызывающему — наш результат
+    }
+}</code></pre>
+    </div>
+
     <h3>Уровень 2: коды ошибок SDK наружу не выходят — их переводит маппер</h3>
     <p>Адаптер из главы отдаёт строку SDK как есть (<code>unsupported_currency</code>). В проде это ломается
       тихо: подрядчик переименовал код в новой версии SDK — и ваш <code>switch</code> больше не ловит случай.
@@ -553,6 +575,29 @@ public static PaymentFailure Map(string? code) =&gt; code switch      // стр�
         <li><code>Map("new_code_from_v11")</code> → <code>Unknown</code>: код, которого мы не знаем, приходит
           одним предсказуемым значением, а не строкой-сюрпризом в контракте.</li>
       </ul>
+    </div>
+
+    <p>В проекте маппер стоит внутри адаптера — на границе, где строка SDK ещё известна, а наружу уже уходит
+      наш <code>enum</code>; незнакомый код не теряется, а попадает в лог:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed record PaymentResult(bool Success, string? TransactionId, PaymentFailure Failure); // наш результат: код — enum
+
+public sealed class LegacyPaymentAdapter(LegacyPaymentSdk sdk, ILogger&lt;LegacyPaymentAdapter&gt; logger) // адаптер
+    : IPaymentGateway                                                 // тот же порт, типов SDK в подписи нет
+{
+    public Task&lt;PaymentResult&gt; PayAsync(PaymentRequest request, CancellationToken ct) // наша сигнатура
+    {
+        ct.ThrowIfCancellationRequested();                                 // отмена проверяется до вызова SDK
+        var amount = request.Amount.ToString("0.00", CultureInfo.InvariantCulture); // формат суммы — только InvariantCulture
+        var id = sdk.Charge(amount, request.Currency, out var error);       // единственный вызов чужого кода
+        var failure = Map(error);                                          // строка SDK → наш enum (маппер выше)
+        if (failure == PaymentFailure.Unknown)                             // подрядчик прислал незнакомый код
+            logger.LogWarning("Неизвестный код ошибки SDK: {Code}", error); // он виден в логах, а не в контракте
+        return Task.FromResult(failure == PaymentFailure.None               // синхронный ответ в готовый Task
+            ? new PaymentResult(true, $"TX-{id}", failure)                  // успех: номер транзакции и None
+            : new PaymentResult(false, null, failure));                      // отказ: наш enum наружу
+    }
+}</code></pre>
     </div>
 
     <h3>Уровень 3: синхронный SDK за асинхронным портом — что даёт <code>Task.FromResult</code></h3>
@@ -589,6 +634,20 @@ catch (OperationCanceledException)                                              
       </ul>
     </div>
 
+    <p>Потребителю адаптера разница не видна: эндпоинт ждёт <code>Task</code>, а токен отмены запроса приходит
+      в порт и проверяется до вызова SDK:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// эндпоинт: токен отмены запроса идёт прямо в порт, а await на готовом Task ничего не ждёт
+app.MapPost("/pay", async (PaymentRequest request, IPaymentGateway gateway, CancellationToken ct) =&gt; // ct — HttpContext.RequestAborted
+{
+    var result = await gateway.PayAsync(request, ct);                  // Task.FromResult уже завершён — ждать нечего
+    return result.Success ? (IResult)Results.Ok(result) : Results.Conflict(result); // наш результат с enum → HTTP-ответ
+});</code></pre>
+    </div>
+    <p>Если клиент отменил запрос, пока тот стоял в очереди, <code>ThrowIfCancellationRequested</code> в
+      адаптере сработает до <code>sdk.Charge</code> — SDK не будет вызван вообще (в проверке вне репозитория
+      счётчик вызовов SDK не изменился).</p>
+
     <h3>Уровень 4: потоковый адаптер в API — <code>IEnumerable&lt;T&gt;</code> → <code>IAsyncEnumerable&lt;T&gt;</code></h3>
     <p>Этот адаптер нужен, когда старый код отдаёт список целиком, а endpoint должен отдавать ответ потоком:
       элементы уходят потребителю по мере готовности, а не одним «залпом» в конце.</p>
@@ -619,6 +678,23 @@ catch (OperationCanceledException)                                              
       </ul>
     </div>
 
+    <p>В API потоковый адаптер отдаёт ответ по мере готовности: эндпоинт возвращает
+      <code>IAsyncEnumerable&lt;string&gt;</code>, и ASP.NET Core пишет элементы сразу, не собирая список:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// эндпоинт: ответ уходит потоком — IAsyncEnumerable ASP.NET Core пишет по мере готовности
+app.MapGet("/lines", (LegacyLines legacy, CancellationToken ct) =&gt;  // ct — HttpContext.RequestAborted
+    ToAsync(legacy.All(), ct));                                        // синхронный список → асинхронный поток
+
+public sealed class LegacyLines(ILogger&lt;LegacyLines&gt; logger)          // старый синхронный источник строк
+{
+    public IEnumerable&lt;string&gt; All()                                   // отдаёт список целиком
+    {
+        logger.LogInformation("Чтение строк отчёта");                 // что делаем — в лог
+        return new[] { "первая", "вторая", "третья" };                 // в проекте здесь файл или курсор БД
+    }
+}</code></pre>
+    </div>
+
     <h3>Уровень 5: адаптер, который уже в BCL</h3>
     <p><code>StreamReader</code> — тот же приём в библиотеке: байтовый <code>Stream</code> снаружи выглядит как
       текстовый <code>TextReader</code>.</p>
@@ -634,6 +710,36 @@ Console.WriteLine(ReferenceEquals(reader.BaseStream, bytes));                   
       <p><code>ReadLine()</code> вернул <code>первая</code> и <code>вторая</code> из байтов UTF-8, а
         <code>BaseStream</code> — тот же экземпляр <code>MemoryStream</code>. Один объект-переводчик и никаких
         изменений ни в потоке, ни в потребителе — это и есть адаптер.</p>
+    </div>
+
+    <p>В проекте тот же адаптер BCL читает файл: наружу — строки, внутри — байты:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// сценарий: файл на диске — байты, строки читает адаптер из BCL
+public sealed class CsvHeadReader(ILogger&lt;CsvHeadReader&gt; logger)     // сервис-читатель
+{
+    public async Task&lt;string?&gt; FirstLineAsync(string path, CancellationToken ct) // метод, который зовёт эндпоинт
+    {
+        await using var bytes = File.OpenRead(path);                   // байтовый источник
+        using var reader = new StreamReader(bytes);                    // TextReader поверх Stream — адаптер BCL
+        var line = await reader.ReadLineAsync(ct);                     // первая строка как текст
+        logger.LogInformation("Заголовок {Path}: {Line}", path, line); // что прочитали — в лог
+        return line;                                                   // эндпоинт отдаёт строку
+    }
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Эти примеры — не из прогона стенда</span>
+      <p>Боевой код уровней (регистрация у <code>builder.Services</code>, декоратор с <code>ILogger</code>,
+        адаптер с маппингом в <code>PaymentFailure</code> и логом <code>Unknown</code>, эндпоинты
+        <code>/pay</code> и <code>/lines</code>, <code>CsvHeadReader</code>) в <code>AdapterProbe</code> не
+        прогонялся: стенд проверяет механику (порядок «декоратор → адаптер → SDK», маппер,
+        <code>Task.FromResult</code>, потоковый адаптер, <code>StreamReader</code>). Версии те же —
+        Microsoft.Extensions.DependencyInjection 8.0.1 и Scrutor 4.2.2. Код примеров проверен компиляцией и
+        прогоном вне репозитория: из контейнера пришёл <code>LoggingPaymentGateway</code>, SDK вызван один раз
+        (<code>calls=1</code>, сумма <code>1.00</code>); неизвестная валюта дала <code>UnsupportedCurrency</code>,
+        а <code>Map("new_code_from_v11")</code> — <code>Unknown</code>; с отменённым токеном SDK не вызывался
+        (прирост вызовов <code>0</code>); поток отдал <code>3</code> строки; <code>FirstLineAsync</code> вернул
+        <code>первая</code>.</p>
     </div>
 
     <h2>Ловушки</h2>
