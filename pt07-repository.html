@@ -368,18 +368,27 @@ builder.Services.AddScoped&lt;OrderService&gt;();</code></pre>
       сценариев проверен отдельно (об этом сказано в конце раздела).</p>
 
     <h3>Уровень 1: запрос как класс</h3>
+    <p><strong>Паттерн Specification (спецификация).</strong> Критерий отбора — часть бизнес-правила:
+      «просроченные заказы клиента», «заказы дороже суммы», «активные скидки». Если записывать его методом
+      репозитория (<code>GetOverdueAsync</code>, <code>GetByCustomerAsync</code>, …), репозиторий растёт с каждым
+      новым вопросом домена, а критерий размазывается по его телу. Спецификация выносит критерий в
+      <strong>отдельный объект</strong>: класс отвечает на один вопрос домена, умеет превратить себя в условие
+      (<code>WHERE</code>, <code>ORDER BY</code>) и передаётся репозиторию аргументом — сам репозиторий при этом
+      остаётся типовым и не знает ни одного конкретного запроса. Запросы остаются названными
+      (<code>new OverdueOrdersSpec(customer, today)</code>), но живут в своих файлах, а не в теле репозитория.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class OverdueOrdersSpec : Specification&lt;Order&gt;         // именованный запрос «просроченные заказы клиента»
+      <pre><code class="language-csharp">// спецификация — отдельный объект-критерий: один вопрос домена = один класс
+public sealed class OverdueOrdersSpec : Specification&lt;Order&gt;         // «просроченные заказы клиента»
 {
-    public OverdueOrdersSpec(string customer, DateTime today)        // правила приходят параметрами
+    public OverdueOrdersSpec(string customer, DateTime today)        // параметры критерия приходят из сценария
     {
-        Query.Where(o =&gt; o.Customer == customer &amp;&amp; o.DueDate &lt; today // фильтр — обычный LINQ
+        Query.Where(o =&gt; o.Customer == customer &amp;&amp; o.DueDate &lt; today // критерий — обычный LINQ, живёт в одном месте
                         &amp;&amp; o.Status == OrderStatus.Open);          // и статус «открыт»
-        Query.OrderBy(o =&gt; o.Total);                               // сортировка тоже в запросе
+        Query.OrderBy(o =&gt; o.Total);                               // сортировка — тоже часть критерия
     }
 }
 
-// применение: тот же LINQ, но в SQL и с параметрами
+// применение: спецификация передаётся аргументом, и тот же LINQ превращается в SQL с параметрами
 var sql = db.Orders.WithSpecification(new OverdueOrdersSpec("иван", today)).ToQueryString(); // текст запроса</code></pre>
     </div>
     <div class="box note">
@@ -421,15 +430,18 @@ public sealed class OverdueOrdersQuery(IRepositoryBase&lt;Order&gt; orders, ILog
 {
     public async Task&lt;IReadOnlyList&lt;Order&gt;&gt; ListAsync(string customer, DateTime today, CancellationToken ct) // метод, который зовёт эндпоинт
     {
-        var spec = new OverdueOrdersSpec(customer, today);                    // запрос — именованный класс
-        var result = await orders.ListAsync(spec, ct);                         // в SQL уходят WHERE и ORDER BY из спецификации
+        var spec = new OverdueOrdersSpec(customer, today);                    // критерий — отдельный объект-спецификация
+        var result = await orders.ListAsync(spec, ct);                         // репозиторий применяет spec: WHERE и ORDER BY из неё → SQL
         logger.LogInformation("Просроченных заказов у {Customer}: {Count}", customer, result.Count); // что вернулось — в лог
         return result;                                                        // эндпоинт отдаёт список
     }
 }</code></pre>
     </div>
     <p>Тот же SQL, что в прогоне выше, только <code>IQueryable</code> наружу не выходит: сценарий видит
-      <code>ListAsync(spec)</code>, а не <code>db.Orders</code>.</p>
+      <code>ListAsync(spec)</code>, а не <code>db.Orders</code>. Репозиторий при этом один на все вопросы:
+      новая спецификация — это новый класс, а не новый метод репозитория (в уровне 2 библиотечный
+      <code>RepositoryBase&lt;Order&gt;</code> применяет её через <code>ISpecificationEvaluator</code>, поэтому
+      <code>OrderRepository</code> остаётся пустым наследником).</p>
 
     <h3>Уровень 2: библиотечный репозиторий без IQueryable</h3>
     <div class="codewrap">
