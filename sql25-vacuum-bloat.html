@@ -54,11 +54,23 @@
     <p>Второе условие решает <strong><code>fillfactor</code></strong> — доля заполнения страниц. Для таблиц,
       которые часто обновляются, ставят 80–90 %: часть страницы заранее оставляют пустой, «под будущие версии».</p>
     <div class="codewrap">
-      <pre><code class="language-sql">ALTER TABLE orders SET (fillfactor = 85);                 -- место под новые версии строк
+      <pre><code class="language-sql">ALTER TABLE orders SET (fillfactor = 85);                      -- таблица: место под новые версии строк (для HOT)
 
-CREATE INDEX idx_orders_status ON orders (status)         -- индекс тоже можно «разреждить»
-    WITH (fillfactor = 90);</code></pre>
+CREATE INDEX CONCURRENTLY idx_orders_status ON orders (status) -- индекс: запас под новые записи в листьях
+    WITH (fillfactor = 90);                                    -- CONCURRENTLY — запись в таблицу не блокируется</code></pre>
     </div>
+    <p><strong>Две настройки — две разные задачи.</strong> <code>fillfactor</code> таблицы и индекса задают
+      независимо: у таблицы он резервирует место на странице под новые версии строк (то самое условие HOT №2), у
+      индекса — под новые записи в листовых страницах, чтобы при обновлении индексируемой колонки страницу не
+      пришлось расщеплять сразу (документация: значения 50–90 «сглаживают» частоту расщеплений). Поэтому их обычно
+      и пишут в паре: таблице — запас под версии строк, индексу — запас под записи. Нюанс:
+      <code>ALTER TABLE … SET (fillfactor)</code> уже существующие страницы не перепаковывает — «Note that the table
+      contents will not be modified immediately by this command… you might need to rewrite the table to get the
+      desired effects»: новую плотность получат новые страницы, а старые — после перепаковки
+      (<code>VACUUM FULL</code>, <code>CLUSTER</code> или <code>pg_repack</code> без длительной блокировки). И
+      индекс в продакшене создают через <code>CREATE INDEX CONCURRENTLY</code>: обычный <code>CREATE INDEX</code>
+      «locks out writes (but not reads) on the table until it's done», а <code>CONCURRENTLY</code> строит индекс
+      без блокировки записи.</p>
     <div class="box warn">
       <span class="t">Главная ловушка</span>
       <p>Индекс на часто обновляемой колонке — например, <code>updated_at</code>, который приложение пишет при
