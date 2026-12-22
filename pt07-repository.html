@@ -368,16 +368,14 @@ builder.Services.AddScoped&lt;OrderService&gt;();</code></pre>
       сценариев проверен отдельно (об этом сказано в конце раздела).</p>
 
     <h3>Уровень 1: запрос как класс</h3>
-    <p><strong>Паттерн Specification (спецификация).</strong> Критерий отбора — часть бизнес-правила:
-      «просроченные заказы клиента», «заказы дороже суммы», «активные скидки». Если записывать его методом
-      репозитория (<code>GetOverdueAsync</code>, <code>GetByCustomerAsync</code>, …), репозиторий растёт с каждым
-      новым вопросом домена, а критерий размазывается по его телу. Спецификация выносит критерий в
-      <strong>отдельный объект</strong>: класс отвечает на один вопрос домена, умеет превратить себя в условие
-      (<code>WHERE</code>, <code>ORDER BY</code>) и передаётся репозиторию аргументом — сам репозиторий при этом
-      остаётся типовым и не знает ни одного конкретного запроса. Запросы остаются названными
-      (<code>new OverdueOrdersSpec(customer, today)</code>), но живут в своих файлах, а не в теле репозитория.</p>
+    <p>Здесь в игру вступает третий самостоятельный паттерн — <strong>Specification (Спецификация)</strong>: он
+      дополняет связку Repository + Unit of Work и по сути является аналогом <strong>Strategy (Стратегия)</strong>
+      для правил выборки данных. Без него на каждый новый фильтр (просроченные, оплаченные, по клиенту) приходится
+      дописывать новый метод в репозиторий — и тот быстро раздувается. Решение: условия выборки выносятся в
+      отдельный класс-правило (<code>OverdueOrdersSpec</code>), а репозиторий получает один универсальный метод
+      <code>ListAsync(spec)</code>.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// спецификация — отдельный объект-критерий: один вопрос домена = один класс
+      <pre><code class="language-csharp">// спецификация — класс-правило: один вопрос домена = один класс
 public sealed class OverdueOrdersSpec : Specification&lt;Order&gt;         // «просроченные заказы клиента»
 {
     public OverdueOrdersSpec(string customer, DateTime today)        // параметры критерия приходят из сценария
@@ -388,7 +386,7 @@ public sealed class OverdueOrdersSpec : Specification&lt;Order&gt;         // «
     }
 }
 
-// применение: спецификация передаётся аргументом, и тот же LINQ превращается в SQL с параметрами
+// применение: спецификация передаётся аргументом; LINQ → SQL с параметрами
 var sql = db.Orders.WithSpecification(new OverdueOrdersSpec("иван", today)).ToQueryString(); // текст запроса</code></pre>
     </div>
     <div class="box note">
@@ -444,16 +442,23 @@ public sealed class OverdueOrdersQuery(IRepositoryBase&lt;Order&gt; orders, ILog
       <code>OrderRepository</code> остаётся пустым наследником).</p>
 
     <h3>Уровень 2: библиотечный репозиторий без IQueryable</h3>
+    <p>Подход этого уровня — <strong>Generic Repository (Обобщённый репозиторий)</strong> поверх Specification: он
+      не выпускает <code>IQueryable</code> наружу (в отличие от разобранного выше антипаттерна
+      <code>IRepository&lt;T&gt;</code>). Роли классов такие: базовый <code>RepositoryBase&lt;Order&gt;</code> берёт
+      на себя всю рутину — CRUD и приём спецификаций, — а <code>ISpecificationEvaluator</code> работает как
+      <strong>Strategy (Стратегия)</strong>: переводит правила из объекта-спецификации в SQL-запрос EF Core. Сам
+      <code>OrderRepository</code> остаётся пустым — это обёртка под конкретную сущность (агрегат), нужная только
+      чтобы зарегистрировать её в DI-контейнере.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class OrderRepository(ShopDb db, ISpecificationEvaluator evaluator) // репозиторий одного агрегата
-    : RepositoryBase&lt;Order&gt;(db, evaluator)                                       // ListAsync(spec), AddAsync, DeleteAsync…
+      <pre><code class="language-csharp">public sealed class OrderRepository(ShopDb db, ISpecificationEvaluator evaluator) // зависимости: контекст и оценщик спецификаций
+    : RepositoryBase&lt;Order&gt;(db, evaluator)                                       // база Generic Repository: CRUD и приём спецификаций
 {
     // своего кода нет: базовый класс выполняет спецификации
 }
 
 // регистрация: контекст и репозиторий — scoped
 services.AddDbContext&lt;ShopDb&gt;(o =&gt; o.UseSqlite(cs));                           // единица работы на запрос
-services.AddSingleton&lt;ISpecificationEvaluator&gt;(SpecificationEvaluator.Default); // оценщик спецификаций
+services.AddSingleton&lt;ISpecificationEvaluator&gt;(SpecificationEvaluator.Default); // оценщик (Strategy): спецификация → SQL
 services.AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;();                  // репозиторий агрегата</code></pre>
     </div>
     <div class="box note">
