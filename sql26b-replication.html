@@ -212,6 +212,32 @@ INSERT INTO after_promote VALUES (7);                  -- и пишем стро
       <code>f</code>), после чего запись проходит. Что делать со <em>старым</em> мастером (двух мастеров
       одновременно быть не должно) и как выстраивать остальные реплики за новым — это уже процедура
       переключения, она стендом не проверялась.</p>
+    <ol>
+      <li><strong>Зачем промоушен.</strong> Реплика становится мастером в двух случаях: старый мастер упал
+        (авария, failover) или его планово выводят на обслуживание (switchover). Без промоушена запись идти
+        некуда — реплика read-only и отвечает <code>25006</code>, — и простой растягивается на всё время ремонта.</li>
+      <li><strong>Почему старый мастер изолируют.</strong> Двух мастеров одновременно быть не должно: если
+        упавший сервер вернётся в сеть с прежней ролью, получится два «главных» сервера и две расходящиеся
+        истории WAL — <strong>split-brain</strong>, расхождение данных. Поэтому старый мастер до перенастройки
+        отключают от сети (не дают принимать подключения и писать) и только потом возвращают в кластер.</li>
+      <li><strong>Возврат — только репликой нового мастера.</strong> Старый мастер возвращают в строй не
+        мастером, а standby, который следует за новым: либо <code>pg_rewind</code> — он синхронизирует данные,
+        разошедшиеся после failover (формулировка документации — ниже), либо полная переинициализация с нуля
+        через <code>pg_basebackup</code> (им же поднята реплика в стенде — <code>pg_basebackup -R</code>).
+        Оба инструмента в книге стендом не запускались.</li>
+    </ol>
+    <div class="box note">
+      <span class="t">Формулировка из документации PostgreSQL 16</span>
+      <p>«pg_rewind is a tool for synchronizing a PostgreSQL cluster with another copy of the same cluster, after
+        the clusters' timelines have diverged. A typical scenario is to bring an old primary server back online
+        after failover as a standby that follows the new primary» (<code>pg_rewind</code>).</p>
+      <p><em>Перевод:</em> «pg_rewind — инструмент, который синхронизирует кластер PostgreSQL с другой копией того
+        же кластера после того, как временные линии (timeline) кластеров разошлись. Типичный сценарий — вернуть
+        старый сервер-мастер в строй после failover в роли standby, следующей за новым мастером».</p>
+      <p>Там же об условии: <code>pg_rewind</code> требует у целевого сервера либо <code>wal_log_hints</code>,
+        либо контрольных сумм данных (<code>data checksums</code>), включённых при <code>initdb</code>:
+        «Neither of these are currently on by default».</p>
+    </div>
 
     <div class="box note">
       <span class="t">Что проверено, а что нет</span>
