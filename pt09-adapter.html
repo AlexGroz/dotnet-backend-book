@@ -494,6 +494,9 @@ Console.WriteLine($"[7] DI: {provider.GetRequiredService&lt;IPaymentGateway&gt;(
     <p>Адаптер переводит чужой SDK в наш порт, декоратор добавляет к <em>этому же</em> порту поведение (лог,
       метрики, повтор — глава 5). В контейнере они не спорят: адаптер регистрируется как реализация порта,
       декоратор навешивается поверх через <code>Scrutor</code>.</p>
+    <p><strong>Код стенда.</strong> Журнал здесь — <code>List&lt;string&gt;</code>: так вызовы декоратора видны в
+      прогоне. Это не «неправильный» вариант и не антипаттерн, а тот же приём в упрощённом виде — боевой код с
+      <code>ILogger</code> идёт вторым блоком ниже.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">services.AddSingleton(log);                                      // журнал вызовов — singleton
 services.AddSingleton&lt;LegacyPaymentSdk&gt;();                      // чужой SDK: один на приложение
@@ -529,8 +532,9 @@ public sealed class LoggingPaymentGateway : IPaymentGateway      // тот же 
       </ul>
     </div>
 
-    <p>В боевом проекте та же связка регистрируется у <code>builder</code>, а декоратор пишет в лог через
-      <code>ILogger</code> (в стенде вместо него список строк — чтобы журнал был виден в прогоне):</p>
+    <p><strong>Боевой код проекта:</strong> тот же паттерн — адаптер и декоратор поверх него, — но связка
+      регистрируется у <code>builder</code>, а декоратор пишет в лог через <code>ILogger</code>, а не через список
+      строк стенда:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// Program.cs: тот же адаптер, но декоратор пишет через ILogger, а регистрация — у builder
 builder.Services.AddSingleton&lt;LegacyPaymentSdk&gt;();                   // чужой SDK: один на приложение
