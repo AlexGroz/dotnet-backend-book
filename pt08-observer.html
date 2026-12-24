@@ -589,8 +589,9 @@ public sealed class ShipOrderHandler(IPublisher publisher) : IRequestHandler&lt;
     <p>Это не четвёртый способ реализации подписки, а обязательное правило поверх уровней 2 и 3: как только
       публикация работает с базой, порядок «коммит и событие» становится критичной деталью продакшена — от неё
       зависит, увидит ли обработчик зафиксированные данные.</p>
-    <p>Та самая ловушка из таблицы выше, и у порядка есть цена в обе стороны. Сервис оплаты и обработчик, читающий
-      базу, в стенде выглядят так:</p>
+    <p>Та самая ловушка из таблицы выше, и у порядка есть цена в обе стороны. Публикует событие тот же
+      <code>IPublisher</code> из MediatR, что в уровне 3; сервис оплаты и обработчик, читающий базу, в стенде
+      выглядят так:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">public sealed class PaymentService(ShopDb db, IPublisher publisher) // сервис оплаты: транзакция + событие
 {
@@ -644,7 +645,7 @@ public sealed class StatusReader(IServiceScopeFactory scopes, EventLog log) // �
       читают базу, а не память сервиса; критичный разрыв «COMMIT прошёл — событие не ушло» закрывает Outbox
       (глава 37 основной части):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// сервис оплаты: сначала COMMIT, потом событие — обработчики читают базу
+      <pre><code class="language-csharp">// сервис оплаты (IPublisher — из MediatR): сначала COMMIT, потом событие — обработчики читают базу
 public sealed class PaymentService(ShopDb db, IPublisher publisher, ILogger&lt;PaymentService&gt; logger) // зависимости — конструктором
 {
     public async Task PayAsync(Guid orderId, CancellationToken ct)      // один порядок: фиксация → событие

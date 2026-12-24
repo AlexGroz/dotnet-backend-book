@@ -144,7 +144,7 @@ builder.Services.AddHttpClient("payments", c =&gt;
     c.BaseAddress = new Uri("https://payments.example.com");   // 1) куда ходим
     c.Timeout = TimeSpan.FromSeconds(5);                       // 2) сколько ждём
 })
-.AddStandardResilienceHandler();                               // 3) ретраи + circuit breaker
+.AddStandardResilienceHandler();                               // 3) ретраи + circuit breaker (Microsoft.Extensions.Http.Resilience)
 
 // именованный клиент №2: тот же реестр, другой ключ — "orders"
 builder.Services.AddHttpClient("orders", c =&gt;
@@ -642,7 +642,9 @@ var created = lazy.IsValueCreated;               // до обращения об
         <code>IsValueCreated</code> до обращения — <strong>False</strong>, после — <strong>True</strong>.</p>
     </div>
 
-    <p>В приложении Autofac подключается как контейнер целиком, а <code>Func&lt;T&gt;</code> и
+    <p>В приложении Autofac подключается как контейнер целиком (<code>ContainerBuilder</code> и
+      <code>RegisterType</code> — пакет <code>Autofac</code>, <code>AutofacServiceProviderFactory</code> — пакет
+      <code>Autofac.Extensions.DependencyInjection</code>), а <code>Func&lt;T&gt;</code> и
       <code>Lazy&lt;T&gt;</code> остаются просто параметрами конструктора — регистрировать их не нужно:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// Program.cs: хост ASP.NET Core собирает контейнер Autofac

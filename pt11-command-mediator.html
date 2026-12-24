@@ -113,9 +113,13 @@ var id = await sender.Send(new CreateOrderCommand(1000m));   // медиатор
 
     <h2>Решение: команда, запрос и обработчик</h2>
     <p>Разделим тот же сценарий на два обработчика. Команда меняет состояние и возвращает <code>id</code>;
-      запрос только читает сумму:</p>
+      запрос только читает сумму. Контракты <code>IRequest&lt;T&gt;</code>, <code>IRequestHandler&lt;,&gt;</code>
+      и <code>IPublisher</code> — из библиотеки <strong>MediatR</strong> (пакет <code>MediatR</code> 12.4.1, в
+      проекте — <code>using MediatR;</code>):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed record CreateOrderCommand(decimal Total) : IRequest&lt;int&gt;;  // команда: меняет состояние, возвращает id
+      <pre><code class="language-csharp">using MediatR; // IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPublisher — из пакета MediatR
+
+public sealed record CreateOrderCommand(decimal Total) : IRequest&lt;int&gt;;  // команда: меняет состояние, возвращает id
 public sealed record GetTotalQuery(int OrderId) : IRequest&lt;decimal&gt;;     // запрос: читает и ничего не меняет
 
 public sealed class CreateOrderHandler : IRequestHandler&lt;CreateOrderCommand, int&gt; // обработчик команды

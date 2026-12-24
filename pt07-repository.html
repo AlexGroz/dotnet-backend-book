@@ -427,8 +427,9 @@ ORDER BY "o"."Total"</code></pre>
     </div>
 
     <p>В проекте спецификацию вызывает не <code>db.Orders</code>, а репозиторий: потребитель — обработчик
-      сценария, который получает <code>IRepositoryBase&lt;Order&gt;</code> конструктором
-      (<code>OrderRepository</code> — наследник <code>RepositoryBase&lt;Order&gt;</code> из уровня 2):</p>
+      сценария, который получает <code>IRepositoryBase&lt;Order&gt;</code> конструктором (интерфейс — из
+      <code>Ardalis.Specification</code>; <code>OrderRepository</code> — наследник
+      <code>RepositoryBase&lt;Order&gt;</code> из уровня 2):</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// Program.cs: контекст и репозиторий агрегата — scoped, сценарий чтения — тоже scoped
 builder.Services.AddDbContext&lt;ShopDb&gt;(o =&gt; o.UseSqlite(cs));                 // единица работы на запрос
@@ -499,7 +500,7 @@ services.AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;();      
     <p>В приложении этот же узел регистрируется в <code>Program.cs</code> и используется сценарием, который
       знает только интерфейс библиотеки:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: контекст, оценщик спецификаций и репозиторий агрегата
+      <pre><code class="language-csharp">// Program.cs: контекст, оценщик и репозиторий (Ardalis.Specification / Ardalis.Specification.EntityFrameworkCore)
 builder.Services.AddDbContext&lt;ShopDb&gt;(o =&gt; o.UseSqlite(cs));                 // контекст scoped — единица работы на запрос
 builder.Services.AddSingleton&lt;ISpecificationEvaluator&gt;(SpecificationEvaluator.Default); // оценщик — один на приложение
 builder.Services.AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;();       // репозиторий агрегата — scoped
@@ -540,8 +541,9 @@ public sealed class PayOrderHandler(IRepositoryBase&lt;Order&gt; orders, ILogger
     </div>
 
     <p>В ASP.NET Core отдельная регистрация «единицы работы» не нужна: scope контейнера создаётся на
-      каждый HTTP-запрос, поэтому scoped-репозиторий и его <code>ShopDb</code> внутри одного запроса — один
-      и тот же объект (это и проверено в прогоне выше: <code>ReferenceEquals</code> — <code>True</code> в
+      каждый HTTP-запрос, поэтому scoped-репозиторий (<code>IRepositoryBase&lt;Order&gt;</code> — из
+      <code>Ardalis.Specification</code>, как в уровнях 1–2) и его <code>ShopDb</code> внутри одного запроса —
+      один и тот же объект (это и проверено в прогоне выше: <code>ReferenceEquals</code> — <code>True</code> в
       одном scope и <code>False</code> в разных):</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// Program.cs: scope на запрос создаёт сам ASP.NET Core — руками ничего открывать не нужно
