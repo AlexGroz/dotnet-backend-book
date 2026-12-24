@@ -306,46 +306,15 @@ ok   | стек: через медиатор кадров больше | Send 5 
         обычного сервиса.</p>
     </div>
     <h2>Как это выглядит в реальном проде</h2>
-    <p>Один сценарий «создать заказ со скидкой и прочитать сумму» здесь проходит четыре уровня — от класса
-      с тремя методами до команды и запроса на MediatR. Числа и поведение ниже — из прогона стендом
-      <code>dotnet run --project scripts/probe/CqrsProbe</code> (17 проверок, расхождений нет) на .NET 8,
-      Microsoft.Extensions.DependencyInjection 8.0.1 и MediatR 12.4.1; боевой код приложения добавлен в
-      каждый уровень и проверен отдельно (сказано в конце раздела).</p>
+    <p>Один сценарий «создать заказ со скидкой и прочитать сумму» здесь проходит путь от класса с тремя методами
+      до команды и запроса на MediatR. Ниже два уровня (реальные способы: команда и запрос руками и MediatR) и
+      отдельный блок «Правила и детали продакшена» — базовая линия «толстый сервис» и CQRS поверх MediatR.
+      Числа и поведение — из прогона стендом <code>dotnet run --project scripts/probe/CqrsProbe</code> (17
+      проверок, расхождений нет) на .NET 8, Microsoft.Extensions.DependencyInjection 8.0.1 и MediatR 12.4.1;
+      боевой код приложения добавлен в каждый уровень и в блок правил и проверен отдельно (сказано в конце
+      раздела).</p>
 
-    <h3>Уровень 1: толстый сервис — работает, пока методов три</h3>
-    <p><code>OrderService</code> с методами <code>CreateOrder</code>, <code>ApplyDiscount</code>,
-      <code>GetTotal</code> — базовая линия. Прогон: <code>CreateOrder(1000m, withDiscount: true)</code> →
-      <code>id=1, total=900.0</code>. Тот же ответ обязан дать и любой следующий уровень — иначе «рефакторинг»
-        поменял поведение.</p>
-
-    <p>В проекте толстый сервис выглядит так же, только живёт в контейнере и пишет в лог: одна регистрация
-      на все операции, эндпоинты зовут его методы напрямую:</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: «толстый» сервис и хранилище — scoped, эндпоинты зовут методы сервиса напрямую
-builder.Services.AddScoped&lt;OrderStore&gt;();                              // хранилище (в проекте — scoped DbContext)
-builder.Services.AddScoped&lt;OrderService&gt;();                            // один класс — все операции заказа
-
-public sealed class OrderService(OrderStore store, ILogger&lt;OrderService&gt; logger) // зависимости общие для всех методов
-{
-    public int CreateOrder(decimal total, bool withDiscount)           // операция №1: создать заказ
-    {
-        if (total &lt;= 0) throw new ArgumentOutOfRangeException(nameof(total)); // проверка входа
-        var id = store.Create(total);                                  // сохранили
-        if (withDiscount) store.Apply(id, 0.9m);                       // скидка ×0.9, если просили
-        logger.LogInformation("Создан заказ {Id} на {Total}", id, total); // что сделали — в лог
-        return id;                                                     // вызывающему — id
-    }
-
-    public decimal GetTotal(int id) =&gt; store.Get(id);                  // операция №2: прочитать сумму
-}
-
-app.MapPost("/orders", (decimal total, OrderService service) =&gt; service.CreateOrder(total, true)); // эндпоинт №1
-app.MapGet("/orders/{id:int}/total", (int id, OrderService service) =&gt; service.GetTotal(id));      // эндпоинт №2</code></pre>
-    </div>
-    <p>Пока операций две-три, это читается: всё про заказ — в одном месте, лог и зависимости тоже. Цена видна,
-      когда методов становится десять: у них разные зависимости, и каждая новая операция правит тот же класс.</p>
-
-    <h3>Уровень 2: команда и запрос руками — мини-диспетчер</h3>
+    <h3>Уровень 1: команда и запрос руками — мини-диспетчер</h3>
     <p>Паттерн «Команда» — это <code>CreateMiniOrder</code> и <code>MiniTotal</code>: операции стали объектами.
       Паттерн «Медиатор» — это <code>MiniDispatcher</code> на <code>Dictionary&lt;Type, Func&lt;object,
       object?&gt;&gt;</code>. Прогон: <code>id=1, total=900.0, заказов=1</code>; запрос число заказов не меняет;
@@ -355,7 +324,7 @@ app.MapGet("/orders/{id:int}/total", (int id, OrderService service) =&gt; servic
     <p>В проекте этот уровень выглядит скромнее, чем в стенде: команда и запрос остаются объектами, а
       обработчики — обычными классами, которые контейнер отдаёт эндпоинту. Свой диспетчер на словаре пишут,
       только когда вызывающий не может знать конкретный класс (плагины, внешние модули); если такой развязки
-      нет, словарь — лишний код, а если нужна — берут MediatR (уровень 3):</p>
+      нет, словарь — лишний код, а если нужна — берут MediatR (уровень 2):</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// Program.cs: команда, запрос и их обработчики — обычные сервисы в контейнере
 builder.Services.AddScoped&lt;OrderStore&gt;();                              // хранилище
@@ -382,7 +351,7 @@ app.MapGet("/mini-orders/{id:int}/total", (int id, MiniTotalHandler handler) =&g
     handler.Handle(new MiniTotal(id)));                                // вызов одного обработчика</code></pre>
     </div>
 
-    <h3>Уровень 3: MediatR — то же самое плюс инфраструктура</h3>
+    <h3>Уровень 2: MediatR — то же самое плюс инфраструктура</h3>
     <p>MediatR 12.4.1 добавляет типизированные контракты (<code>IRequest&lt;T&gt;</code>,
       <code>IRequestHandler&lt;,&gt;</code>, <code>INotification</code>), регистрацию сканированием сборки и
       отдельные интерфейсы <code>ISender</code> / <code>IPublisher</code>. Прогон: <code>Send</code> команды →
@@ -399,7 +368,7 @@ app.MapGet("/mini-orders/{id:int}/total", (int id, MiniTotalHandler handler) =&g
 using Microsoft.Extensions.DependencyInjection; // пакет MediatR: AddMediatR/AddOpenBehavior — расширения для IServiceCollection
 
 // Program.cs: MediatR и хранилище; обработчики находит скан сборки
-builder.Services.AddSingleton&lt;OrderStore&gt;();                          // хранилище (в проекте — scoped DbContext, см. уровень 4)
+builder.Services.AddSingleton&lt;OrderStore&gt;();                          // хранилище (в проекте — scoped DbContext, см. «CQRS в одном процессе» ниже)
 builder.Services.AddMediatR(cfg =&gt; cfg.RegisterServicesFromAssembly(typeof(Program).Assembly)); // все IRequestHandler и INotificationHandler
 
 app.MapPost("/shop-orders", async (decimal total, ISender sender, CancellationToken ct) =&gt; // эндпоинт команды
@@ -432,8 +401,46 @@ public sealed class EmailOnOrderCreated(ILogger&lt;EmailOnOrderCreated&gt; logge
       сборки найдёт его без правки регистрации. Обработчики transient (это из прогона), поэтому состояние
       живёт в <code>OrderStore</code>, а не в полях хендлера.</p>
 
-    <h3>Уровень 4: CQRS в одном процессе — команда пишет, запрос читает</h3>
-    <p>CQRS здесь — не про две базы и не про микросервисы, а про <strong>границу в коде</strong>: запись идёт
+    <h3>Правила и детали продакшена</h3>
+    <p>Это уже не способы реализации паттерна, а то, что нужно знать вокруг них: от какой базовой линии
+      отсчитывается выигрыш и куда тот же MediatR доводят, когда разделяют запись и чтение.</p>
+
+    <h4>Толстый сервис — базовая линия: работает, пока методов три</h4>
+    <p><code>OrderService</code> с методами <code>CreateOrder</code>, <code>ApplyDiscount</code>,
+      <code>GetTotal</code> — базовая линия. Прогон: <code>CreateOrder(1000m, withDiscount: true)</code> →
+      <code>id=1, total=900.0</code>. Тот же ответ обязан дать и каждый следующий шаг — иначе «рефакторинг»
+        поменял поведение.</p>
+
+    <p>В проекте толстый сервис выглядит так же, только живёт в контейнере и пишет в лог: одна регистрация
+      на все операции, эндпоинты зовут его методы напрямую:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: «толстый» сервис и хранилище — scoped, эндпоинты зовут методы сервиса напрямую
+builder.Services.AddScoped&lt;OrderStore&gt;();                              // хранилище (в проекте — scoped DbContext)
+builder.Services.AddScoped&lt;OrderService&gt;();                            // один класс — все операции заказа
+
+public sealed class OrderService(OrderStore store, ILogger&lt;OrderService&gt; logger) // зависимости общие для всех методов
+{
+    public int CreateOrder(decimal total, bool withDiscount)           // операция №1: создать заказ
+    {
+        if (total &lt;= 0) throw new ArgumentOutOfRangeException(nameof(total)); // проверка входа
+        var id = store.Create(total);                                  // сохранили
+        if (withDiscount) store.Apply(id, 0.9m);                       // скидка ×0.9, если просили
+        logger.LogInformation("Создан заказ {Id} на {Total}", id, total); // что сделали — в лог
+        return id;                                                     // вызывающему — id
+    }
+
+    public decimal GetTotal(int id) =&gt; store.Get(id);                  // операция №2: прочитать сумму
+}
+
+app.MapPost("/orders", (decimal total, OrderService service) =&gt; service.CreateOrder(total, true)); // эндпоинт №1
+app.MapGet("/orders/{id:int}/total", (int id, OrderService service) =&gt; service.GetTotal(id));      // эндпоинт №2</code></pre>
+    </div>
+    <p>Пока операций две-три, это читается: всё про заказ — в одном месте, лог и зависимости тоже. Цена видна,
+      когда методов становится десять: у них разные зависимости, и каждая новая операция правит тот же класс.</p>
+
+    <h4>CQRS в одном процессе — команда пишет, запрос читает</h4>
+    <p>Расширяет уровень 2: тот же сценарий, но на EF Core и с явной границей «пишет / читает». CQRS здесь — не
+      про две базы и не про микросервисы, а про <strong>границу в коде</strong>: запись идёт
       командой (<code>CreateOrderCommand</code> → <code>CreateOrderHandler</code> меняет хранилище), чтение —
       запросом (<code>GetTotalQuery</code> → <code>GetTotalHandler</code> только читает, и прогон это
       проверяет: <code>заказов до=1, после=1</code>). Когда чтение перестаёт помещаться в одну модель, его
@@ -484,20 +491,20 @@ public sealed class OrderTotalHandler(ShopDb db) : IRequestHandler&lt;OrderTotal
 ├─ Program.cs                              ← только регистрации: AddMediatR(RegisterServicesFromAssembly), AddDbContext&lt;ShopDb&gt;(), AddSingleton&lt;OrderStore&gt;(), AddScoped&lt;OrderService&gt;()
 ├─ Application/
 │  └─ Orders/
-│     ├─ OrderService.cs                   ← «толстый» сервис (уровень 1)
+│     ├─ OrderService.cs                   ← «толстый» сервис (базовая линия)
 │     ├─ Mini/
-│     │  ├─ CreateMiniOrder.cs             ← команда-объект (уровень 2)
+│     │  ├─ CreateMiniOrder.cs             ← команда-объект (уровень 1)
 │     │  ├─ CreateMiniOrderHandler.cs      ← её обработчик
 │     │  ├─ MiniTotal.cs                   ← запрос-объект
 │     │  └─ MiniTotalHandler.cs            ← его обработчик
 │     └─ Cqrs/
-│        ├─ CreateOrderCommand.cs          ← команда MediatR (уровень 3)
+│        ├─ CreateOrderCommand.cs          ← команда MediatR (уровень 2)
 │        ├─ CreateOrderHandler.cs          ← пишет в OrderStore, публикует OrderCreated
 │        ├─ GetTotalQuery.cs               ← запрос MediatR
 │        ├─ GetTotalHandler.cs             ← только читает
 │        ├─ OrderCreated.cs                ← событие (INotification)
 │        ├─ EmailOnOrderCreated.cs         ← подписчик события
-│        ├─ PlaceOrderCommand.cs           ← команда записи (уровень 4, EF Core)
+│        ├─ PlaceOrderCommand.cs           ← команда записи (CQRS, EF Core)
 │        ├─ PlaceOrderHandler.cs           ← Add + SaveChangesAsync + ILogger
 │        ├─ OrderTotalQuery.cs             ← запрос чтения (EF Core)
 │        └─ OrderTotalHandler.cs           ← AsNoTracking + Select + FirstAsync
@@ -505,17 +512,17 @@ public sealed class OrderTotalHandler(ShopDb db) : IRequestHandler&lt;OrderTotal
    └─ Data/
       ├─ ShopDb.cs                         ← EF-контекст
       ├─ Order.cs                          ← сущность
-      └─ OrderStore.cs                     ← хранилище в памяти (уровень 3)</code></pre>
+      └─ OrderStore.cs                     ← хранилище в памяти (уровень 2)</code></pre>
     </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
-      <p>Боевой код уровней (<code>OrderService</code> с логом, обработчики-классы вместо словаря, эндпоинты
+      <p>Боевой код уровней и правил (<code>OrderService</code> с логом, обработчики-классы вместо словаря, эндпоинты
         с <code>ISender</code>, EF-версия команд и запросов) в <code>CqrsProbe</code> не прогонялся: стенд
         проверяет механику (толстый сервис, словарь, MediatR, <code>Send</code>/<code>Publish</code>). Версии
         те же — MediatR 12.4.1 и Microsoft.Extensions.DependencyInjection 8.0.1, плюс EF Core Sqlite 8.0.13
-        для уровня 4. Код примеров проверен компиляцией и прогоном вне репозитория: уровень 1 —
-        <code>id=1, total=900.0</code>; уровень 2 — тот же <code>900.0</code> через обработчик из контейнера;
-        уровень 3 — <code>id=1, total=900.0, заказов=1</code>; уровень 4 — <code>total=900.0</code>, число
+        для CQRS. Код примеров проверен компиляцией и прогоном вне репозитория: толстый сервис —
+        <code>id=1, total=900.0</code>; уровень 1 — тот же <code>900.0</code> через обработчик из контейнера;
+        уровень 2 — <code>id=1, total=900.0, заказов=1</code>; CQRS — <code>total=900.0</code>, число
         заказов до и после запроса одинаково.</p>
     </div>
 
