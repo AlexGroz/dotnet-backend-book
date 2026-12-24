@@ -374,20 +374,31 @@ builder.Services.AddScoped&lt;OrderService&gt;();</code></pre>
       дописывать новый метод в репозиторий — и тот быстро раздувается. Решение: условия выборки выносятся в
       отдельный класс-правило (<code>OverdueOrdersSpec</code>), а репозиторий получает один универсальный метод
       <code>ListAsync(spec)</code>.</p>
+    <p><strong>Чьи здесь типы.</strong> <code>Specification&lt;T&gt;</code> и свойство <code>Query</code> (билдер
+      <code>ISpecificationBuilder&lt;T&gt;</code> с методами <code>Where</code>, <code>OrderBy</code>,
+      <code>Include</code>, <code>Take</code>, <code>AsNoTracking</code>) — из пакета
+      <strong>Ardalis.Specification</strong> (пространство имён <code>Ardalis.Specification</code>, в проекте —
+      <code>using Ardalis.Specification;</code>). Метод-расширение <code>WithSpecification(...)</code> для
+      <code>DbSet</code>/<code>IQueryable</code> — из второго пакета,
+      <strong>Ardalis.Specification.EntityFrameworkCore</strong> (<code>using Ardalis.Specification.EntityFrameworkCore;</code>).
+      Своих классов в примере только два: сама спецификация <code>OverdueOrdersSpec</code> и (ниже) репозиторий.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// спецификация — класс-правило: один вопрос домена = один класс
-public sealed class OverdueOrdersSpec : Specification&lt;Order&gt;         // «просроченные заказы клиента»
+      <pre><code class="language-csharp">using Ardalis.Specification;                     // Specification&lt;T&gt; и билдер Query
+using Ardalis.Specification.EntityFrameworkCore; // WithSpecification(...) для DbSet
+
+// спецификация — класс-правило: один вопрос домена = один класс
+public sealed class OverdueOrdersSpec : Specification&lt;Order&gt;         // Specification&lt;T&gt; — из Ardalis.Specification
 {
     public OverdueOrdersSpec(string customer, DateTime today)        // параметры критерия приходят из сценария
     {
-        Query.Where(o =&gt; o.Customer == customer &amp;&amp; o.DueDate &lt; today // критерий — обычный LINQ, живёт в одном месте
+        Query.Where(o =&gt; o.Customer == customer &amp;&amp; o.DueDate &lt; today // Query — билдер библиотеки: Where/OrderBy/Take
                         &amp;&amp; o.Status == OrderStatus.Open);          // и статус «открыт»
         Query.OrderBy(o =&gt; o.Total);                               // сортировка — тоже часть критерия
     }
 }
 
 // применение: спецификация передаётся аргументом; LINQ → SQL с параметрами
-var sql = db.Orders.WithSpecification(new OverdueOrdersSpec("иван", today)).ToQueryString(); // текст запроса</code></pre>
+var sql = db.Orders.WithSpecification(new OverdueOrdersSpec("иван", today)).ToQueryString(); // WithSpecification — расширение из EFCore-пакета</code></pre>
     </div>
     <div class="box note">
       <span class="t">Прогон: что спецификация отдаёт в SQL</span>
@@ -449,9 +460,18 @@ public sealed class OverdueOrdersQuery(IRepositoryBase&lt;Order&gt; orders, ILog
       <strong>Strategy (Стратегия)</strong>: переводит правила из объекта-спецификации в SQL-запрос EF Core. Сам
       <code>OrderRepository</code> остаётся пустым — это обёртка под конкретную сущность (агрегат), нужная только
       чтобы зарегистрировать её в DI-контейнере.</p>
+    <p><strong>Чьи здесь типы.</strong> Всё, кроме <code>OrderRepository</code> и <code>ShopDb</code>, — из тех же
+      двух пакетов Ardalis.Specification 9.1.0: <code>IRepositoryBase&lt;Order&gt;</code> и
+      <code>ISpecificationEvaluator</code> — из <strong>Ardalis.Specification</strong>, а базовый класс
+      <code>RepositoryBase&lt;Order&gt;</code> и готовый оценщик <code>SpecificationEvaluator.Default</code> — из
+      <strong>Ardalis.Specification.EntityFrameworkCore</strong> (он знает про EF Core и превращает спецификацию в
+      запрос для <code>DbSet</code>). Своих классов — только пустой <code>OrderRepository</code>.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class OrderRepository(ShopDb db, ISpecificationEvaluator evaluator) // зависимости: контекст и оценщик спецификаций
-    : RepositoryBase&lt;Order&gt;(db, evaluator)                                       // база Generic Repository: CRUD и приём спецификаций
+      <pre><code class="language-csharp">using Ardalis.Specification;                     // IRepositoryBase&lt;T&gt;, ISpecificationEvaluator
+using Ardalis.Specification.EntityFrameworkCore; // RepositoryBase&lt;T&gt;, SpecificationEvaluator
+
+public sealed class OrderRepository(ShopDb db, ISpecificationEvaluator evaluator) // зависимости: контекст и оценщик спецификаций
+    : RepositoryBase&lt;Order&gt;(db, evaluator)                                       // RepositoryBase&lt;T&gt; — из EFCore-пакета: CRUD и приём спецификаций
 {
     // своего кода нет: базовый класс выполняет спецификации
 }
