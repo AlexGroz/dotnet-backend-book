@@ -323,12 +323,15 @@ audit:in &gt; validate                            ← сумма 0: валида
       <code>ISender</code> и <code>IPublisher</code> — разные контракты, внедряют только нужный.</p>
 
     <h3>Уровень 4. Прод: одно поведение на все команды</h3>
-    <p>В стенде поведения «знают» конкретную команду — <code>if (request is CreateOrder { Total: &lt;= 0m })</code> —
-      и пишут в <code>MediatRTrace</code>: так виден журнал вызовов, но в проекте так не пишут. Боевое
-      поведение <strong>универсально</strong>: оно ничего не знает о конкретных командах и применяется ко
-      всем сразу, потому что регистрируется открытым — <code>AddOpenBehavior(typeof(…&lt;,&gt;))</code>.
-      Логирование берёт <code>ILogger&lt;T&gt;</code>, валидация — валидаторы FluentValidation, подходящие
-      этой команде:</p>
+    <p>Это тот же MediatR и тот же контракт <code>IPipelineBehavior&lt;TRequest, TResponse&gt;</code>, что в
+      уровне 3, — переведённый из учебного варианта в боевой. В стенде поведение «знает» конкретную команду
+      (<code>if (request is CreateOrder { Total: &lt;= 0m })</code>) и пишет в <code>MediatRTrace</code>: так виден
+      журнал вызовов, но в проекте так не пишут. Боевое поведение <strong>универсально</strong>: оно ничего не
+      знает о конкретных командах, регистрируется открытым дженериком
+      (<code>AddOpenBehavior(typeof(…&lt;,&gt;))</code>) и применяется ко всем запросам сразу, а к каким именно —
+      решают <strong>маркерные интерфейсы</strong> запроса (<code>ICommand&lt;TResponse&gt;</code>,
+      <code>ICachedQuery</code>, <code>IIdempotentCommand&lt;TResponse&gt;</code> — они ниже). Логирование берёт
+      <code>ILogger&lt;T&gt;</code>, валидация — валидаторы FluentValidation, подходящие этой команде:</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// одно поведение логирования на все запросы; логгер приходит из DI по типу поведения
 public sealed class LoggingBehavior&lt;TRequest, TResponse&gt;(ILogger&lt;LoggingBehavior&lt;TRequest, TResponse&gt;&gt; logger) // параметр — логгер
