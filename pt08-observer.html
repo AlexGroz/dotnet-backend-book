@@ -510,7 +510,10 @@ public sealed class PaidOrderService(IEnumerable&lt;IOrderPaidHandler&gt; handle
     </div>
     <h3>Уровень 3: MediatR — <code>INotification</code> вместо ручного списка</h3>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddMediatR(cfg =&gt;                                   // MediatR сам находит обработчики,
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+using Microsoft.Extensions.DependencyInjection; // пакет MediatR: AddMediatR/AddOpenBehavior — расширения для IServiceCollection
+
+builder.Services.AddMediatR(cfg =&gt;                                   // MediatR сам находит обработчики,
     cfg.RegisterServicesFromAssembly(typeof(OrderShipped).Assembly)); // просканировав сборку приложения
 
 public sealed record OrderShipped(Guid OrderId) : INotification; // событие «заказ отправлен»: конверт с данными
@@ -550,7 +553,10 @@ await publisher.Publish(new OrderShipped(orderId));              // одно у�
     <p>В проекте обработчики пишут в <code>ILogger</code> (в стенде — в журнал <code>EventLog</code>, чтобы
       реакции было видно в прогоне), а публикует событие команда — её же находит посредник:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: обработчики событий находит скан сборки, в проекте они пишут в ILogger
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+using Microsoft.Extensions.DependencyInjection; // пакет MediatR: AddMediatR/AddOpenBehavior — расширения для IServiceCollection
+
+// Program.cs: обработчики событий находит скан сборки, в проекте они пишут в ILogger
 builder.Services.AddMediatR(cfg =&gt; cfg.RegisterServicesFromAssembly(typeof(Program).Assembly)); // все INotificationHandler
 
 public sealed record OrderShipped(Guid OrderId) : INotification;   // событие «заказ отправлен»: конверт с данными
@@ -593,7 +599,9 @@ public sealed class ShipOrderHandler(IPublisher publisher) : IRequestHandler&lt;
       <code>IPublisher</code> из MediatR, что в уровне 3; сервис оплаты и обработчик, читающий базу, в стенде
       выглядят так:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class PaymentService(ShopDb db, IPublisher publisher) // сервис оплаты: транзакция + событие
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+
+public sealed class PaymentService(ShopDb db, IPublisher publisher) // сервис оплаты: транзакция + событие
 {
     public async Task PayAfterCommitAsync(Guid orderId)                  // ✔ сначала фиксация
     {
@@ -645,7 +653,9 @@ public sealed class StatusReader(IServiceScopeFactory scopes, EventLog log) // �
       читают базу, а не память сервиса; критичный разрыв «COMMIT прошёл — событие не ушло» закрывает Outbox
       (глава 37 основной части):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// сервис оплаты (IPublisher — из MediatR): сначала COMMIT, потом событие — обработчики читают базу
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+
+// сервис оплаты (IPublisher — из MediatR): сначала COMMIT, потом событие — обработчики читают базу
 public sealed class PaymentService(ShopDb db, IPublisher publisher, ILogger&lt;PaymentService&gt; logger) // зависимости — конструктором
 {
     public async Task PayAsync(Guid orderId, CancellationToken ct)      // один порядок: фиксация → событие

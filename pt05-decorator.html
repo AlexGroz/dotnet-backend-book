@@ -298,7 +298,9 @@ builder.Services.AddScoped&lt;IProductRepository&gt;(sp =&gt; new CachedProductR
     <p>Конвейер <code>HttpClient</code> — это цепочка декораторов: каждый обработчик получает следующий и может
       добавить поведение. Логирование, заголовки, ретраи — типовые декораторы.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class RequestLoggingHandler(ILogger&lt;RequestLoggingHandler&gt; logger)   // декоратор HTTP-клиента
+      <pre><code class="language-csharp">using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Http: AddHttpClient(…)
+
+public sealed class RequestLoggingHandler(ILogger&lt;RequestLoggingHandler&gt; logger)   // декоратор HTTP-клиента
     : DelegatingHandler                                                                  // базовый класс обработчиков HttpClient
 {
     // обёртка над отправкой запроса
@@ -371,7 +373,9 @@ builder.Services.AddHttpClient("payments")                                      
     <p>Scrutor 4.2.2 даёт расширение <code>Decorate</code>: декоратор описывается отдельной строкой и не
       требует переписывать фабрику базовой регистрации.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddScoped&lt;IPriceCalculator, EfPriceCalculator&gt;();        // базовая регистрация
+      <pre><code class="language-csharp">using Scrutor; // пакет Scrutor: Decorate&lt;TService, TImpl&gt;(…) — расширение для IServiceCollection
+
+builder.Services.AddScoped&lt;IPriceCalculator, EfPriceCalculator&gt;();        // базовая регистрация
 builder.Services.Decorate&lt;IPriceCalculator, CachedPriceCalculator&gt;();    // первый Decorate — ближе к базе
 builder.Services.Decorate&lt;IPriceCalculator, LoggingPriceCalculator&gt;();   // второй Decorate — снаружи</code></pre>
     </div>
@@ -408,7 +412,9 @@ app.MapGet("/price/{sku}", (string sku, Checkout checkout) =&gt; checkout.Price(
     <h3>Способ 2. Autofac: <code>RegisterDecorator</code></h3>
     <p>В Autofac декоратор — тоже отдельная регистрация:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">cb.RegisterType&lt;EfPriceCalculator&gt;().As&lt;IPriceCalculator&gt;().InstancePerLifetimeScope();  // база
+      <pre><code class="language-csharp">using Autofac; // пакет Autofac: ContainerBuilder, RegisterType&lt;&gt;/RegisterAssemblyTypes/RegisterDecorator
+
+cb.RegisterType&lt;EfPriceCalculator&gt;().As&lt;IPriceCalculator&gt;().InstancePerLifetimeScope();  // база
 cb.RegisterDecorator&lt;LoggingPriceCalculator, IPriceCalculator&gt;();                       // декоратор поверх IPriceCalculator</code></pre>
     </div>
     <p>Прогон: <code>scope.Resolve&lt;IPriceCalculator&gt;()</code> вернул
@@ -419,7 +425,10 @@ cb.RegisterDecorator&lt;LoggingPriceCalculator, IPriceCalculator&gt;();         
       <code>ContainerBuilder</code> — пакет <code>Autofac</code>, <code>AutofacServiceProviderFactory</code> —
       пакет <code>Autofac.Extensions.DependencyInjection</code>) — и декоратор регистрируется там же, где база:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: Autofac как контейнер приложения + декоратор отдельной строкой
+      <pre><code class="language-csharp">using Autofac; // пакет Autofac: ContainerBuilder, RegisterType&lt;&gt;/RegisterAssemblyTypes/RegisterDecorator
+using Autofac.Extensions.DependencyInjection; // пакет Autofac.Extensions.DependencyInjection: AutofacServiceProviderFactory
+
+// Program.cs: Autofac как контейнер приложения + декоратор отдельной строкой
 builder.Host.UseServiceProviderFactory(new AutofacServiceProviderFactory()); // контейнер приложения — Autofac
 builder.Host.ConfigureContainer&lt;ContainerBuilder&gt;(cb =&gt;                  // регистрации Autofac — здесь
 {

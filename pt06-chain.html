@@ -263,7 +263,10 @@ var checks = provider.GetServices&lt;IOrderCheck&gt;();             // все т
     <p>Внутри обработки запроса (не HTTP, а команды) ту же роль играют поведения MediatR 12.4.1 — это
       звенья цепочки, которые оборачивают обработчик и могут не пустить к нему:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">services.AddMediatR(config =&gt;                                             // регистрация MediatR
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+using Microsoft.Extensions.DependencyInjection; // пакет MediatR: AddMediatR/AddOpenBehavior — расширения для IServiceCollection
+
+services.AddMediatR(config =&gt;                                             // регистрация MediatR
 {
     config.RegisterServicesFromAssembly(typeof(Pipeline).Assembly);     // скан обработчиков в сборке
     config.AddOpenBehavior(typeof(AuditBehavior&lt;,&gt;));                  // первое поведение — самое внешнее
@@ -279,7 +282,9 @@ var checks = provider.GetServices&lt;IOrderCheck&gt;();             // все т
       <code>typeof(Pipeline).Assembly</code> она нужна только как «возьми сборку, в которой она лежит».
       Команда и поведения объявляются так:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed record CreateOrder(string Customer, decimal Total) : IRequest&lt;Guid&gt;;   // команда: запрос с ответом Guid
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+
+public sealed record CreateOrder(string Customer, decimal Total) : IRequest&lt;Guid&gt;;   // команда: запрос с ответом Guid
 public sealed class MediatRValidationException(string message) : Exception(message); // своё исключение — его бросает валидация ниже
 
 // поведение — класс с методом Handle: получает next и сам решает, звать ли следующее звено
@@ -333,7 +338,10 @@ audit:in &gt; validate                            ← сумма 0: валида
       <code>ICachedQuery</code>, <code>IIdempotentCommand&lt;TResponse&gt;</code> — они ниже). Логирование берёт
       <code>ILogger&lt;T&gt;</code>, валидация — валидаторы FluentValidation, подходящие этой команде:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// одно поведение логирования на все запросы; логгер приходит из DI по типу поведения
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+using FluentValidation; // пакет FluentValidation: AbstractValidator&lt;T&gt;, IValidator&lt;T&gt;, RuleFor(…), ValidationException
+
+// одно поведение логирования на все запросы; логгер приходит из DI по типу поведения
 public sealed class LoggingBehavior&lt;TRequest, TResponse&gt;(ILogger&lt;LoggingBehavior&lt;TRequest, TResponse&gt;&gt; logger) // параметр — логгер
     : IPipelineBehavior&lt;TRequest, TResponse&gt; where TRequest : notnull                                             // тот же контракт MediatR
 {
@@ -373,7 +381,11 @@ public sealed class ValidationBehavior&lt;TRequest, TResponse&gt;(IEnumerable&lt
       находит его по типу запроса, а в <code>Program.cs</code> всё вместе — регистрация сервисов и семь
       звеньев цепочки (пять дополнительных — ниже):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddDbContext&lt;ShopDb&gt;(options =&gt; options.UseSqlite(cs));     // контекст: транзакции и обработчики
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+using Microsoft.Extensions.DependencyInjection; // пакет MediatR: AddMediatR/AddOpenBehavior — расширения для IServiceCollection
+using FluentValidation; // пакет FluentValidation: AbstractValidator&lt;T&gt;, IValidator&lt;T&gt;, RuleFor(…), ValidationException; AddValidatorsFromAssemblyContaining — пакет FluentValidation.DependencyInjectionExtensions
+
+builder.Services.AddDbContext&lt;ShopDb&gt;(options =&gt; options.UseSqlite(cs));     // контекст: транзакции и обработчики
 builder.Services.AddMemoryCache();                                          // кэш для CachingBehavior
 builder.Services.AddSingleton&lt;IdempotencyStore&gt;();                          // ключи повторов (в проекте — БД или Redis)
 builder.Services.AddScoped&lt;IUserContext, HttpUserContext&gt;();                // кто работает — из claims токена (глава 41)
@@ -463,7 +475,9 @@ public sealed class CreateOrderHandler(ShopDb db) : IRequestHandler&lt;CreateOrd
       Каждое из пяти дополнительных устроено так же: смотрит на маркер запроса, что-то делает до
       <code>next()</code> и (если нужно) после:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// маркеры: по ним поведение понимает, к каким запросам оно применимо
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+
+// маркеры: по ним поведение понимает, к каким запросам оно применимо
 public interface ICommand&lt;TResponse&gt; : IRequest&lt;TResponse&gt; { }             // команда: меняет состояние
 public interface IOrderCommand { string Owner { get; } }                   // команда над заказом: знает владельца
 public interface IIdempotentCommand&lt;TResponse&gt; : IRequest&lt;TResponse&gt; { string IdempotencyKey { get; } } // с ключом повтора
@@ -509,7 +523,9 @@ public sealed class CachingBehavior&lt;TRequest, TResponse&gt;(IMemoryCache cach
 }</code></pre>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">// 3) Замер — вокруг всей остальной работы
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+
+// 3) Замер — вокруг всей остальной работы
 public sealed class PerformanceBehavior&lt;TRequest, TResponse&gt;(ILogger&lt;PerformanceBehavior&lt;TRequest, TResponse&gt;&gt; logger) // замер времени
     : IPipelineBehavior&lt;TRequest, TResponse&gt; where TRequest : notnull        // контракт MediatR: обёртка вокруг обработчика
 {
@@ -547,7 +563,9 @@ public sealed class AuthorizationBehavior&lt;TRequest, TResponse&gt;(IUserContex
 }</code></pre>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">// 5) Идемпотентность — повтор с тем же ключом не выполняется второй раз
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+
+// 5) Идемпотентность — повтор с тем же ключом не выполняется второй раз
 public sealed class IdempotencyBehavior&lt;TRequest, TResponse&gt;(IdempotencyStore store) // ключ → готовый ответ
     : IPipelineBehavior&lt;TRequest, TResponse&gt; where TRequest : notnull        // контракт MediatR: обёртка вокруг обработчика
 {

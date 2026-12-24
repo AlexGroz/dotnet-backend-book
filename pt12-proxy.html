@@ -382,7 +382,9 @@ app.MapGet("/price/{sku}", (string sku, PriceEndpoint endpoint) =&gt; endpoint.G
       класса. Перехватчик работает с <code>IInvocation</code>: хочешь вызвать реальный метод — зовёшь
       <code>Proceed()</code>, хочешь ответить сам — пишешь в <code>ReturnValue</code>.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public class CachingInterceptor : IInterceptor                     // перехватчик Castle: решает, вызывать ли Proceed
+      <pre><code class="language-csharp">using Castle.DynamicProxy; // пакет Castle.Core: ProxyGenerator, IInterceptor
+
+public class CachingInterceptor : IInterceptor                     // перехватчик Castle: решает, вызывать ли Proceed
 {
     private readonly Dictionary&lt;string, decimal&gt; _cache = new();     // кэш ответов по артикулу
     public int Intercepted { get; private set; }                   // сколько вызовов перехвачено
@@ -407,7 +409,9 @@ app.MapGet("/price/{sku}", (string sku, PriceEndpoint endpoint) =&gt; endpoint.G
 }</code></pre>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">var castleReal = new RealPriceCatalog();                            // реальный сервис под интерфейсным прокси
+      <pre><code class="language-csharp">using Castle.DynamicProxy; // пакет Castle.Core: ProxyGenerator, IInterceptor
+
+var castleReal = new RealPriceCatalog();                            // реальный сервис под интерфейсным прокси
 var interceptor = new CachingInterceptor();                         // перехватчик с кэшем
 var castleProxy = new ProxyGenerator()                              // ProxyGenerator из Castle.Core
     .CreateInterfaceProxyWithTarget&lt;IPriceCatalog&gt;(castleReal, interceptor); // прокси реализует интерфейс, target — реальный объект
@@ -447,7 +451,9 @@ public class VirtualCatalog : IPriceCatalog                        // класс
     <p>В проекте интерфейсный прокси Castle — тоже одна регистрация, а потребитель остаётся тот же
       (<code>PriceEndpoint(IPriceCatalog catalog, ILogger&lt;PriceEndpoint&gt; logger)</code>):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: тот же интерфейс, но прокси Castle — тоже одна регистрация
+      <pre><code class="language-csharp">using Castle.DynamicProxy; // пакет Castle.Core: ProxyGenerator, IInterceptor
+
+// Program.cs: тот же интерфейс, но прокси Castle — тоже одна регистрация
 builder.Services.AddScoped&lt;RealPriceCatalog&gt;();                    // реальный сервис
 builder.Services.AddSingleton&lt;ProxyGenerator&gt;();                   // генератор прокси — один на приложение
 builder.Services.AddScoped&lt;IPriceCatalog&gt;(sp =&gt;                   // наружу — интерфейсный прокси
@@ -480,7 +486,9 @@ public class Book                                        // вторая сущ�
 }</code></pre>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">var lazyOptions = new DbContextOptionsBuilder&lt;LibraryDb&gt;() // настройки контекста с прокси
+      <pre><code class="language-csharp">using Microsoft.EntityFrameworkCore; // пакет Microsoft.EntityFrameworkCore.Proxies: UseLazyLoadingProxies()
+
+var lazyOptions = new DbContextOptionsBuilder&lt;LibraryDb&gt;() // настройки контекста с прокси
     .UseSqlite("Data Source=data/proxy.db")              // файл SQLite в папке стенда
     .UseLazyLoadingProxies()                             // EF создаёт прокси-наследников сущностей
     .Options;                                            // готовые опции
@@ -514,7 +522,9 @@ using (var db = new LibraryDb(plainOptions))             // контекст б�
     <p>В проекте прокси-сущности включаются одной строкой в регистрации контекста, а сценарий получает
       контекст из контейнера и о прокси не думает:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: прокси-сущности включаются одной строкой в регистрации контекста
+      <pre><code class="language-csharp">using Microsoft.EntityFrameworkCore; // пакет Microsoft.EntityFrameworkCore.Proxies: UseLazyLoadingProxies()
+
+// Program.cs: прокси-сущности включаются одной строкой в регистрации контекста
 builder.Services.AddDbContext&lt;LibraryDb&gt;(options =&gt;                // контекст — scoped
     options.UseSqlite(cs)                                         // база
         .UseLazyLoadingProxies());                                 // EF создаёт прокси-наследников сущностей

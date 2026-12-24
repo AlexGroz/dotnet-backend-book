@@ -254,7 +254,9 @@ public sealed class CardStrategy : IPricingStrategy { public string Kind =&gt; "
       <code>CashStrategy</code> и <code>BonusStrategy</code>), а словарь по ключу потом берёт ключи прямо из
       свойства <code>Kind</code> собранных объектов:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.Scan(scan =&gt; scan                                   // Scan — расширение Scrutor
+      <pre><code class="language-csharp">using Scrutor; // пакет Scrutor: Decorate&lt;TService, TImpl&gt;(…) — расширение для IServiceCollection
+
+builder.Services.Scan(scan =&gt; scan                                   // Scan — расширение Scrutor
     .FromAssemblyOf&lt;IPricingStrategy&gt;()                                // сборка, где живут стратегии
     .AddClasses(c =&gt; c.AssignableTo&lt;IPricingStrategy&gt;())               // все классы-реализации контракта
     .AsImplementedInterfaces()                                        // каждая — под своим интерфейсом
@@ -314,7 +316,9 @@ var strategy = provider.GetRequiredKeyedService&lt;IPricingStrategy&gt;("card");
       Scrutor для этого не нужен. Потребитель тот же — <code>PricingStrategyCatalogue</code>; меняется только API
       регистрации.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var builder = new ContainerBuilder();                                    // сборщик Autofac
+      <pre><code class="language-csharp">using Autofac; // пакет Autofac: ContainerBuilder, RegisterType&lt;&gt;/RegisterAssemblyTypes/RegisterDecorator
+
+var builder = new ContainerBuilder();                                    // сборщик Autofac
 builder.RegisterAssemblyTypes(typeof(IPricingStrategy).Assembly)        // скан сборки стратегий
     .AssignableTo&lt;IPricingStrategy&gt;()                                   // все реализации контракта
     .AsImplementedInterfaces()                                          // регистрируем под интерфейсом
@@ -327,7 +331,10 @@ builder.RegisterAssemblyTypes(typeof(IPricingStrategy).Assembly)        // ск�
       (<code>ContainerBuilder</code> и <code>RegisterAssemblyTypes</code> — пакет <code>Autofac</code>,
       <code>AutofacServiceProviderFactory</code> — пакет <code>Autofac.Extensions.DependencyInjection</code>):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: Autofac как контейнер приложения — скан стратегий регистрируется здесь
+      <pre><code class="language-csharp">using Autofac; // пакет Autofac: ContainerBuilder, RegisterType&lt;&gt;/RegisterAssemblyTypes/RegisterDecorator
+using Autofac.Extensions.DependencyInjection; // пакет Autofac.Extensions.DependencyInjection: AutofacServiceProviderFactory
+
+// Program.cs: Autofac как контейнер приложения — скан стратегий регистрируется здесь
 builder.Host.UseServiceProviderFactory(new AutofacServiceProviderFactory()); // контейнер приложения — Autofac
 builder.Host.ConfigureContainer&lt;ContainerBuilder&gt;(cb =&gt;                  // регистрации Autofac — здесь
 {

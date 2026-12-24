@@ -137,7 +137,9 @@ public async Task&lt;string&gt; GetAsync(string url, CancellationToken ct)
         раз и по имени.</p>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">// ── Шаг 1. Регистрация: один раз при старте приложения ─────────────────────
+      <pre><code class="language-csharp">using Microsoft.Extensions.DependencyInjection; // пакеты Microsoft.Extensions.Http (AddHttpClient) и Microsoft.Extensions.Http.Resilience (AddStandardResilienceHandler)
+
+// ── Шаг 1. Регистрация: один раз при старте приложения ─────────────────────
 // именованный клиент №1: ключ "payments" — адрес и таймаут только для него
 builder.Services.AddHttpClient("payments", c =&gt;
 {
@@ -254,7 +256,9 @@ AddHttpClient&lt;PaymentClient&gt;()             -&gt; PaymentClient Lifetime=Tr
         не важен, важен сам факт вызова до <code>Build()</code>.</li>
     </ol>
     <div class="codewrap">
-      <pre><code class="language-csharp">// шаг 1: имя + настройки. Имя — это ключ, по которому потом выдадут клиента
+      <pre><code class="language-csharp">using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Http: AddHttpClient(…)
+
+// шаг 1: имя + настройки. Имя — это ключ, по которому потом выдадут клиента
 builder.Services.AddHttpClient("payments", c =&gt;
 {
     c.BaseAddress = new Uri("https://payments.example.com");
@@ -628,7 +632,9 @@ public sealed class OrderCleanupWorker(IServiceScopeFactory scopeFactory, ILogge
     <p>Autofac выводит <code>Func&lt;T&gt;</code> и <code>Lazy&lt;T&gt;</code> сам — это его «неявные
       связи» (implicit relationship types), отдельная регистрация не нужна.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var leafFactory = scope.Resolve&lt;Func&lt;Leaf&gt;&gt;();   // Autofac выводит фабрику сам
+      <pre><code class="language-csharp">using Autofac; // пакет Autofac: ContainerBuilder, RegisterType&lt;&gt;/RegisterAssemblyTypes/RegisterDecorator
+
+var leafFactory = scope.Resolve&lt;Func&lt;Leaf&gt;&gt;();   // Autofac выводит фабрику сам
 var a = leafFactory();                           // первый вызов фабрики
 var b = leafFactory();                           // второй вызов фабрики
 var lazy = scope.Resolve&lt;Lazy&lt;Leaf&gt;&gt;();          // ленивая зависимость
@@ -647,7 +653,10 @@ var created = lazy.IsValueCreated;               // до обращения об
       <code>Autofac.Extensions.DependencyInjection</code>), а <code>Func&lt;T&gt;</code> и
       <code>Lazy&lt;T&gt;</code> остаются просто параметрами конструктора — регистрировать их не нужно:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: хост ASP.NET Core собирает контейнер Autofac
+      <pre><code class="language-csharp">using Autofac; // пакет Autofac: ContainerBuilder, RegisterType&lt;&gt;/RegisterAssemblyTypes/RegisterDecorator
+using Autofac.Extensions.DependencyInjection; // пакет Autofac.Extensions.DependencyInjection: AutofacServiceProviderFactory
+
+// Program.cs: хост ASP.NET Core собирает контейнер Autofac
 builder.Host.UseServiceProviderFactory(new AutofacServiceProviderFactory()); // контейнер приложения — Autofac
 builder.Host.ConfigureContainer&lt;ContainerBuilder&gt;(container =&gt;           // регистрации Autofac — здесь
 {

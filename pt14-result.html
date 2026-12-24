@@ -222,7 +222,9 @@ var edi = FirstFrame(StackTraceOf(() =&gt; StackProbe.RethrowEdi()));   // пе�
       <code>Merge</code> (склеить результаты нескольких операций) и цепочки <code>Map</code> /
       <code>Bind</code> поверх классов <code>Result</code> и <code>Error</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var ok = Result.Ok(42);                             // успешный результат со значением
+      <pre><code class="language-csharp">using FluentResults; // пакет FluentResults: Result, Error, WithMetadata(…), Try(…)
+
+var ok = Result.Ok(42);                             // успешный результат со значением
 var failed = Result.Fail&lt;int&gt;("товар не найден");   // провал с одной ошибкой-строкой
 var many = Result.Fail&lt;int&gt;(new[] { "нет на складе", "цена не задана" }); // несколько ошибок сразу
 var coded = Result.Fail&lt;int&gt;(new FluentResults.Error("склад недоступен").WithMetadata("code", "stock_down")); // код ошибки — в метаданных
@@ -256,7 +258,9 @@ Console.WriteLine(merged.IsFailed);                 // True — упавшая �
     <p>Цена — в том, что <code>Result</code> и <code>Error</code> у FluentResults классы: каждый результат
       это объект в куче. Тот же замер, что и для структуры:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var (msFr, bytesFr) = Measure(() =&gt; Result.Ok(42), N); // FluentResults — классы, каждый Result — объект
+      <pre><code class="language-csharp">using FluentResults; // пакет FluentResults: Result, Error, WithMetadata(…), Try(…)
+
+var (msFr, bytesFr) = Measure(() =&gt; Result.Ok(42), N); // FluentResults — классы, каждый Result — объект
 Check("FluentResults: каждый Ok — аллокация",           // за структуру платят временем и памятью
     bytesFr / N &gt;= 24,                                  // минимум заголовок объекта
     $"≈{bytesFr / N} Б на результат, {msFr:F1} мс на {N}"); // среднее и общее время</code></pre>
@@ -422,7 +426,9 @@ static int StatusOf(ResultError error) =&gt; error.Code switch        // код 
       бросающий API оборачивается через <code>Result.Try</code>, а граница отдаёт ошибки в теле
       ProblemDetails:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// слой сервисов: сценарий на FluentResults — ошибки с кодом, пачкой и из чужих исключений
+      <pre><code class="language-csharp">using FluentResults; // пакет FluentResults: Result, Error, WithMetadata(…), Try(…)
+
+// слой сервисов: сценарий на FluentResults — ошибки с кодом, пачкой и из чужих исключений
 public sealed class ReserveService                                     // сценарий, который собирает ошибки
 {
     public Result&lt;int&gt; Reserve(int orderId, IReadOnlyList&lt;string&gt; lines) // результат — с пачкой ошибок

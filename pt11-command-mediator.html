@@ -41,7 +41,9 @@
     <p>Сценарий один на всю главу: <em>создать заказ со скидкой ×0.9 и потом прочитать его сумму</em>. На
       MediatR 12.4.1 он выглядит так:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed record CreateOrderCommand(decimal Total) : IRequest&lt;int&gt;;  // команда: меняет состояние, возвращает id
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+
+public sealed record CreateOrderCommand(decimal Total) : IRequest&lt;int&gt;;  // команда: меняет состояние, возвращает id
 public sealed record GetTotalQuery(int OrderId) : IRequest&lt;decimal&gt;;     // запрос: читает и ничего не меняет
 
 public sealed class CreateOrderHandler : IRequestHandler&lt;CreateOrderCommand, int&gt; // обработчик команды
@@ -208,7 +210,10 @@ var miniTotal = mini.Send&lt;decimal&gt;(new MiniTotal(miniId));  // запро�
 
     <h2>Запускаем: MediatR 12.4.1</h2>
     <div class="codewrap">
-      <pre><code class="language-csharp">var services = new ServiceCollection();                 // контейнер Microsoft
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+using Microsoft.Extensions.DependencyInjection; // пакет MediatR: AddMediatR/AddOpenBehavior — расширения для IServiceCollection
+
+var services = new ServiceCollection();                 // контейнер Microsoft
 services.AddMediatR(cfg =&gt; cfg.RegisterServicesFromAssembly(typeof(MiniDispatcher).Assembly)); // скан хендлеров сборки
 using var provider = services.BuildServiceProvider();   // собираем контейнер
 using var scope = provider.CreateScope();               // хендлеры живут в scope
@@ -390,7 +395,10 @@ app.MapGet("/mini-orders/{id:int}/total", (int id, MiniTotalHandler handler) =&g
     <p>В проекте все обработчики живут в контейнере, а эндпоинт просит <code>ISender</code> — имя класса
       операции он не знает:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: MediatR и хранилище; обработчики находит скан сборки
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+using Microsoft.Extensions.DependencyInjection; // пакет MediatR: AddMediatR/AddOpenBehavior — расширения для IServiceCollection
+
+// Program.cs: MediatR и хранилище; обработчики находит скан сборки
 builder.Services.AddSingleton&lt;OrderStore&gt;();                          // хранилище (в проекте — scoped DbContext, см. уровень 4)
 builder.Services.AddMediatR(cfg =&gt; cfg.RegisterServicesFromAssembly(typeof(Program).Assembly)); // все IRequestHandler и INotificationHandler
 
@@ -434,7 +442,10 @@ public sealed class EmailOnOrderCreated(ILogger&lt;EmailOnOrderCreated&gt; logge
     <p>В проекте граница «пишет / читает» видна по зависимостям обработчиков: команде нужен контекст с
       записью, запросу — только чтение. Тот же сценарий на EF Core:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: контекст scoped — единица работы; обработчики находит скан сборки MediatR
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
+using Microsoft.Extensions.DependencyInjection; // пакет MediatR: AddMediatR/AddOpenBehavior — расширения для IServiceCollection
+
+// Program.cs: контекст scoped — единица работы; обработчики находит скан сборки MediatR
 builder.Services.AddDbContext&lt;ShopDb&gt;(options =&gt; options.UseSqlite(cs)); // запись и чтение — один процесс, одна база
 builder.Services.AddMediatR(cfg =&gt; cfg.RegisterServicesFromAssembly(typeof(Program).Assembly)); // команды и запросы
 

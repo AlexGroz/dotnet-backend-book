@@ -498,7 +498,9 @@ Console.WriteLine($"[7] DI: {provider.GetRequiredService&lt;IPaymentGateway&gt;(
       прогоне. Это не «неправильный» вариант и не антипаттерн, а тот же приём в упрощённом виде — боевой код с
       <code>ILogger</code> идёт вторым блоком ниже.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">services.AddSingleton(log);                                      // журнал вызовов — singleton
+      <pre><code class="language-csharp">using Scrutor; // пакет Scrutor: Decorate&lt;TService, TImpl&gt;(…) — расширение для IServiceCollection
+
+services.AddSingleton(log);                                      // журнал вызовов — singleton
 services.AddSingleton&lt;LegacyPaymentSdk&gt;();                      // чужой SDK: один на приложение
 services.AddSingleton&lt;IPaymentGateway, LegacyPaymentAdapter&gt;(); // адаптер: перевод интерфейсов
 services.Decorate&lt;IPaymentGateway, LoggingPaymentGateway&gt;();    // декоратор поверх адаптера — Decorate из Scrutor
@@ -536,7 +538,9 @@ public sealed class LoggingPaymentGateway : IPaymentGateway      // тот же 
       регистрируется у <code>builder</code>, а декоратор пишет в лог через <code>ILogger</code>, а не через список
       строк стенда:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: тот же адаптер, но декоратор пишет через ILogger, а регистрация — у builder
+      <pre><code class="language-csharp">using Scrutor; // пакет Scrutor: Decorate&lt;TService, TImpl&gt;(…) — расширение для IServiceCollection
+
+// Program.cs: тот же адаптер, но декоратор пишет через ILogger, а регистрация — у builder
 builder.Services.AddSingleton&lt;LegacyPaymentSdk&gt;();                   // чужой SDK: один на приложение
 builder.Services.AddSingleton&lt;IPaymentGateway, LegacyPaymentAdapter&gt;(); // адаптер: перевод интерфейсов
 builder.Services.Decorate&lt;IPaymentGateway, LoggingPaymentGateway&gt;();    // декоратор поверх адаптера — Decorate из Scrutor

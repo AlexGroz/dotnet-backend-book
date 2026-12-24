@@ -48,7 +48,10 @@
       (<code>using Microsoft.Extensions.DependencyInjection;</code> и
       <code>Microsoft.Extensions.Options</code>):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class ShopOptions                        // настройки — обычный класс со свойствами
+      <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
+using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Options: AddOptions&lt;T&gt;()/Configure&lt;T&gt;() — расширения для IServiceCollection
+
+public sealed class ShopOptions                        // настройки — обычный класс со свойствами
 {
     public int TimeoutSeconds { get; set; }            // сколько ждём внешний вызов
     public int RetryCount { get; set; }                // сколько раз повторяем запрос
@@ -93,7 +96,10 @@ Console.WriteLine(options.Value.TimeoutSeconds);       // 30 — значени�
     <h3><code>IOptions&lt;T&gt;</code>: значение собирается один раз</h3>
     <p>Обёртка — синглтон, и <code>Value</code> тоже считается один раз и запоминается навсегда:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var config = new ConfigurationBuilder()                // конфигурация в памяти
+      <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
+using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Options: AddOptions&lt;T&gt;()/Configure&lt;T&gt;() — расширения для IServiceCollection
+
+var config = new ConfigurationBuilder()                // конфигурация в памяти
     .AddInMemoryCollection(new Dictionary&lt;string, string?&gt; // источник значений — словарь
     {
         ["Shop:RetryCount"] = "3"                      // стартовое значение
@@ -128,7 +134,9 @@ Console.WriteLine(first.Value.RetryCount);             // 3 — Value по-пр�
     <p>Снимок читается один раз на scope (условно — на HTTP-запрос) и держится до конца scope. Внутри
       одного scope <code>Reload</code> не виден, новый scope получает свежее значение:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">using var scope1 = provider.CreateScope();             // первый scope — условно первый запрос
+      <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
+
+using var scope1 = provider.CreateScope();             // первый scope — условно первый запрос
 var snapshot1 = scope1.ServiceProvider.GetRequiredService&lt;IOptionsSnapshot&lt;ShopOptions&gt;&gt;(); // снимок scope
 var before = snapshot1.Value.RetryCount;               // 3 — первое чтение фиксирует значение
 config["Shop:RetryCount"] = "5";                       // меняем конфигурацию
@@ -153,7 +161,9 @@ Console.WriteLine(ReferenceEquals(snapshot1, snapshot2)); // False — у каж
       <code>OnChange</code> сообщает, что значение сменилось. Это единственная из трёх обёрток, которую можно
       внедрить в синглтон и при этом получать обновления:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">var monitor = provider.GetRequiredService&lt;IOptionsMonitor&lt;ShopOptions&gt;&gt;(); // живой монитор значений
+      <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
+
+var monitor = provider.GetRequiredService&lt;IOptionsMonitor&lt;ShopOptions&gt;&gt;(); // живой монитор значений
 var seen = new List&lt;int&gt;();                            // сюда попадут уведомления OnChange
 using var subscription = monitor.OnChange(value =&gt; seen.Add(value.RetryCount)); // подписка на изменения
 config["Shop:RetryCount"] = "7";                       // меняем значение в конфигурации
@@ -176,7 +186,10 @@ Console.WriteLine(string.Join(", ", seen));            // 7 — одно уве�
     <p>Раз снимок живёт scope, контейнер отказывается отдать его синглтону. Это не мелочь: именно поэтому
       фоновые службы и другие синглтоны берут <code>IOptionsMonitor</code>, а не снимок.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class SnapshotConsumer(IOptionsSnapshot&lt;ShopOptions&gt; snapshot) // синглтон, которому нужен снимок
+      <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
+using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Options: AddOptions&lt;T&gt;()/Configure&lt;T&gt;() — расширения для IServiceCollection
+
+public sealed class SnapshotConsumer(IOptionsSnapshot&lt;ShopOptions&gt; snapshot) // синглтон, которому нужен снимок
 {
     public ShopOptions Value =&gt; snapshot.Value;        // снимок берётся на scope потребителя
 }
@@ -249,7 +262,9 @@ _ = provider.GetRequiredService&lt;SnapshotConsumer&gt;();   // контейне
       <code>.ValidateOnStart()</code> переносит её на старт: проверку делает <code>IStartupValidator</code>,
       которого хост вызывает при запуске (в стенде вызываем его руками — это то же самое действие):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">using var provider = services.AddOptions&lt;ShopOptions&gt;() // контейнер с опциями
+      <pre><code class="language-csharp">using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Options: AddOptions&lt;T&gt;()/Configure&lt;T&gt;() — расширения для IServiceCollection
+
+using var provider = services.AddOptions&lt;ShopOptions&gt;() // контейнер с опциями
     .Bind(config.GetSection("Shop"))                   // привязка секции
     .ValidateDataAnnotations()                         // проверять атрибуты [Range], [Required], [Url]
     .ValidateOnStart()                                 // проверять при старте, а не при первом запросе
@@ -284,7 +299,9 @@ catch (OptionsValidationException ex)                  // ошибки собр�
     <p>Атрибуты хороши для проверки одного свойства. Когда правило связывает два поля («повторов не больше,
       чем позволяет таймаут»), его пишут классом-валидатором:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">sealed class ShopOptionsValidator : AbstractValidator&lt;ShopOptions&gt; // правила в коде, включая кросс-полевые
+      <pre><code class="language-csharp">using FluentValidation; // пакет FluentValidation: AbstractValidator&lt;T&gt;, IValidator&lt;T&gt;, RuleFor(…), ValidationException
+
+sealed class ShopOptionsValidator : AbstractValidator&lt;ShopOptions&gt; // правила в коде, включая кросс-полевые
 {
     public ShopOptionsValidator()                       // конструктор задаёт правила
     {
@@ -299,7 +316,10 @@ catch (OptionsValidationException ex)                  // ошибки собр�
 }</code></pre>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">var validator = new ShopOptionsValidator();            // валидатор FluentValidation как отдельный класс
+      <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
+using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Options: AddOptions&lt;T&gt;()/Configure&lt;T&gt;() — расширения для IServiceCollection
+
+var validator = new ShopOptionsValidator();            // валидатор FluentValidation как отдельный класс
 using var provider = services.AddOptions&lt;ShopOptions&gt;() // контейнер с опциями
     .Bind(config.GetSection("Shop"))                   // привязка секции
     .Validate(options =&gt; validator.Validate(options).IsValid, // делегат вызывает FluentValidation
@@ -328,7 +348,9 @@ _ = provider.GetRequiredService&lt;IOptions&lt;ShopOptions&gt;&gt;().Value; // �
       пакета <code>Microsoft.Extensions.Options</code>). Он живёт в контейнере, поэтому может брать другие
       зависимости, и участвует в тех же проверках, что и остальные:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">sealed class EndpointSchemeValidator : IValidateOptions&lt;ShopOptions&gt; // свой валидатор: обычный класс в DI
+      <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
+
+sealed class EndpointSchemeValidator : IValidateOptions&lt;ShopOptions&gt; // свой валидатор: обычный класс в DI
 {
     public ValidateOptionsResult Validate(string? name, ShopOptions options) // вызывается при создании опций
     {
@@ -340,7 +362,10 @@ _ = provider.GetRequiredService&lt;IOptions&lt;ShopOptions&gt;&gt;().Value; // �
 }</code></pre>
     </div>
     <div class="codewrap">
-      <pre><code class="language-csharp">var services = new ServiceCollection();                // контейнер
+      <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
+using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Options: AddOptions&lt;T&gt;()/Configure&lt;T&gt;() — расширения для IServiceCollection
+
+var services = new ServiceCollection();                // контейнер
 services.AddOptions&lt;ShopOptions&gt;()                    // те же опции
     .Bind(config.GetSection("Shop"))                   // привязка секции
     .ValidateOnStart();                                // проверка на старте
@@ -369,7 +394,9 @@ validator.Validate();                                  // запускает п�
       привязка, валидация и проверка на старте. Цепочка и порядок шагов разобраны в главе 18 основной
       части («Конфигурация и опции»):</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services                                       // тот же контейнер, что у приложения
+      <pre><code class="language-csharp">using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Options: AddOptions&lt;T&gt;()/Configure&lt;T&gt;() — расширения для IServiceCollection
+
+builder.Services                                       // тот же контейнер, что у приложения
     .AddOptions&lt;ShopOptions&gt;()                        // 1) объявить опции класса
     .Bind(builder.Configuration.GetSection("Shop"))   // 2) секция → свойства
     .ValidateDataAnnotations()                         // 3) проверять атрибуты
@@ -383,7 +410,9 @@ validator.Validate();                                  // запускает п�
     <p>Потребитель настроек в проекте — обычный сервис, который просит <code>IOptions&lt;ShopOptions&gt;</code>
       конструктором и о секции <code>Shop</code> не знает:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class PriceClient(IOptions&lt;ShopOptions&gt; options, ILogger&lt;PriceClient&gt; logger) // настройки — обычная зависимость
+      <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
+
+public sealed class PriceClient(IOptions&lt;ShopOptions&gt; options, ILogger&lt;PriceClient&gt; logger) // настройки — обычная зависимость
 {
     private readonly ShopOptions _settings = options.Value;        // значение собрано один раз при старте
 
@@ -410,7 +439,10 @@ app.MapGet("/price", (PriceClient client) =&gt; client.Endpoint);     // энд�
     <p>В проекте это выглядит так: валидатор — отдельный класс, в цепочку опций он подключён одним делегатом,
       а правила взяты те же, что в главе:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: правила FluentValidation — отдельным классом, в цепочку опций — одним делегатом
+      <pre><code class="language-csharp">using FluentValidation; // пакет FluentValidation: AbstractValidator&lt;T&gt;, IValidator&lt;T&gt;, RuleFor(…), ValidationException
+using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Options: AddOptions&lt;T&gt;()/Configure&lt;T&gt;() — расширения для IServiceCollection
+
+// Program.cs: правила FluentValidation — отдельным классом, в цепочку опций — одним делегатом
 builder.Services.AddOptions&lt;ShopOptions&gt;()
     .Bind(builder.Configuration.GetSection("Shop"))                // секция → свойства
     .Validate(o =&gt; new ShopOptionsValidator().Validate(o).IsValid, // делегат вызывает FluentValidation
@@ -441,7 +473,10 @@ public sealed class ShopOptionsValidator : AbstractValidator&lt;ShopOptions&gt; 
       изменилось. Второй образец — <code>IOptionsMonitor</code> в сервисе, который пересобирает что-то
       тяжёлое (клиент, пул) по изменению настройки.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class PriceFeed(IOptionsMonitor&lt;ShopOptions&gt; options) // синглтон: снимок ему не отдадут
+      <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
+using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Options: AddOptions&lt;T&gt;()/Configure&lt;T&gt;() — расширения для IServiceCollection
+
+public sealed class PriceFeed(IOptionsMonitor&lt;ShopOptions&gt; options) // синглтон: снимок ему не отдадут
 {
     public string Endpoint =&gt; options.CurrentValue.Endpoint; // читаем в момент обращения — значение живое
 }
@@ -465,7 +500,10 @@ Console.WriteLine(feed.Endpoint);                      // значение жи�
     <p>Тот же <code>PriceFeed</code>, но как синглтон выглядит в приложении: подписывается на <code>OnChange</code>
       и держит то, что зависит от настройки, чтобы пересобрать по изменению:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: те же опции, а живой монитор получает синглтон
+      <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
+using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Options: AddOptions&lt;T&gt;()/Configure&lt;T&gt;() — расширения для IServiceCollection
+
+// Program.cs: те же опции, а живой монитор получает синглтон
 builder.Services.AddOptions&lt;ShopOptions&gt;()
     .Bind(builder.Configuration.GetSection("Shop"))                // та же привязка секции
     .ValidateOnStart();                                            // и та же проверка на старте

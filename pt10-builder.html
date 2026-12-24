@@ -340,7 +340,10 @@ var settings = app.Services.GetRequiredService&lt;ShopSettings&gt;();  // сер
       а после него собирается только конвейер; сервисы контейнера получают параметрами эндпоинтов, а не
       достают из <code>app.Services</code>:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: до Build() — конфигурация и регистрации, после Build() — только конвейер
+      <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
+using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Options: AddOptions&lt;T&gt;()/Configure&lt;T&gt;() — расширения для IServiceCollection
+
+// Program.cs: до Build() — конфигурация и регистрации, после Build() — только конвейер
 var builder = WebApplication.CreateBuilder(args);                     // хост уже прочитал конфигурацию
 builder.Services.Configure&lt;ShopOptions&gt;(builder.Configuration.GetSection("Shop")); // настройки — до Build()
 builder.Services.AddSingleton&lt;ReportBuilder&gt;();                        // сервисы — до Build()
@@ -414,7 +417,9 @@ public sealed class ShopDb(DbContextOptions&lt;ShopDb&gt; options) : DbContext(o
       же fluent-интерфейс, что <code>WithTotal(…)</code>, только «шагами» описывается валидация, а
       <code>Validate(…)</code> возвращает результат со списком ошибок.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">public sealed class OrderValidator : AbstractValidator&lt;Order&gt; // построитель правил для Order
+      <pre><code class="language-csharp">using FluentValidation; // пакет FluentValidation: AbstractValidator&lt;T&gt;, IValidator&lt;T&gt;, RuleFor(…), ValidationException
+
+public sealed class OrderValidator : AbstractValidator&lt;Order&gt; // построитель правил для Order
 {
     public OrderValidator()                                  // правила задаются fluent-цепочкой
     {
@@ -439,7 +444,9 @@ public sealed class ShopDb(DbContextOptions&lt;ShopDb&gt; options) : DbContext(o
     <p>В проекте валидаторы регистрируются сканом сборки, а потребитель просит
       <code>IValidator&lt;Order&gt;</code> конструктором и проверяет команду до работы с ней:</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: все валидаторы сборки — в контейнер
+      <pre><code class="language-csharp">using FluentValidation; // пакет FluentValidation: AbstractValidator&lt;T&gt;, IValidator&lt;T&gt;, RuleFor(…), ValidationException; AddValidatorsFromAssemblyContaining — пакет FluentValidation.DependencyInjectionExtensions
+
+// Program.cs: все валидаторы сборки — в контейнер
 builder.Services.AddValidatorsFromAssemblyContaining&lt;OrderValidator&gt;(); // пакет FluentValidation.DependencyInjectionExtensions
 
 public sealed class CreateOrderHandler(IValidator&lt;Order&gt; validator, ILogger&lt;CreateOrderHandler&gt; logger) // валидатор — обычная зависимость
