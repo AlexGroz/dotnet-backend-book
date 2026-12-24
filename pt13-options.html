@@ -389,6 +389,13 @@ validator.Validate();                                  // запускает п�
       им нужны зависимости. Главное — не завести три копии одного правила.</p>
     <h2>Как это выглядит в реальном проде</h2>
 
+    <p>В главе — три платформенные обёртки и валидация правил; в проекте всё это собирается вокруг одной
+      цепочки <code>AddOptions</code>. Ниже один уровень (платформенный способ подключить Options) и отдельный
+      блок «Правила и детали продакшена» — валидатор FluentValidation и живой монитор в синглтоне. Числа и
+      поведение — из прогона стендом <code>dotnet run --project scripts/probe/OptionsProbe</code> (18 проверок,
+      расхождений нет); боевой код приложения добавлен в уровень и в блок правил и проверен отдельно (сказано
+      в конце раздела).</p>
+
     <h3>Уровень 1: платформа — цепочка <code>AddOptions</code> в <code>Program.cs</code></h3>
     <p>Ручной код из разминки в приложении не пишут: опции объявляют в одном месте при старте — и там же
       привязка, валидация и проверка на старте. Цепочка и порядок шагов разобраны в главе 18 основной
@@ -428,7 +435,11 @@ public sealed class PriceClient(IOptions&lt;ShopOptions&gt; options, ILogger&lt;
 app.MapGet("/price", (PriceClient client) =&gt; client.Endpoint);     // эндпоинт получает сервис из контейнера</code></pre>
     </div>
 
-    <h3>Уровень 2: FluentValidation — правила отдельно от класса опций</h3>
+    <h3>Правила и детали продакшена</h3>
+    <p>Это уже не способ подключить Options, а то, что вокруг него обязательно в проде: где живут правила
+      проверки и как читать живые настройки в синглтоне.</p>
+
+    <h4>FluentValidation — правила отдельно от класса опций</h4>
     <p>Когда проверок много и они сложнее одного свойства, правила уносят в валидатор FluentValidation
       (пакет 12.2.0 в стенде) и подключают его делегатом <code>.Validate(...)</code>. Ценность двойная:
       класс настроек остаётся описанием данных, а правила — отдельным классом, который можно тестировать
@@ -466,7 +477,7 @@ public sealed class ShopOptionsValidator : AbstractValidator&lt;ShopOptions&gt; 
     <p>Класс опций при этом остаётся описанием данных, а правила — класс, который тестируется без контейнера и
       без файлов.</p>
 
-    <h3>Уровень 3: <code>IOptionsMonitor</code> в синглтоне — и денежки в байтах</h3>
+    <h4><code>IOptionsMonitor</code> в синглтоне — и денежки в байтах</h4>
     <p>Фоновая служба, обработчик или кэш — синглтоны, и снимок <code>IOptionsSnapshot</code> им не
       отдадут. Живые настройки в такой объект попадают через <code>IOptionsMonitor</code>: значение читается
       из <code>CurrentValue</code> в момент использования, а <code>OnChange</code> сообщает, что что-то
@@ -544,7 +555,7 @@ public sealed class PriceFeed : IDisposable                        // сингл
     </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
-      <p>Боевой код уровней (<code>PriceClient</code> с <code>IOptions&lt;ShopOptions&gt;</code>, связка
+      <p>Боевой код уровней и правил (<code>PriceClient</code> с <code>IOptions&lt;ShopOptions&gt;</code>, связка
         <code>.Validate(…)</code> с <code>ShopOptionsValidator</code> в <code>Program.cs</code>,
         <code>PriceFeed</code> с <code>OnChange</code>) в <code>OptionsProbe</code> не прогонялся: стенд
         проверяет поведение опций (снимок, монитор, <code>OnChange</code>, <code>ValidateOnStart</code>, текст
