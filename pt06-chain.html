@@ -236,30 +236,18 @@ app.MapGet("/orders/{id:int}", …);                                            
 
     <h2>Как это выглядит в реальном проде</h2>
     <p>В главе цепочка собрана руками (<code>SetNext</code>) и показана платформенная — middleware. В проекте
-      звенья приходят <em>из контейнера</em> и часто — из библиотеки. Все числа ниже — из прогона
-      <code>dotnet run --project scripts/probe/MediatorProbe</code> (17 проверок, расхождений нет).</p>
+      звенья приходят <em>из контейнера</em> и часто — из библиотеки. Ниже два уровня (реальные способы собрать
+      цепочку: платформенный middleware и поведения MediatR) и отдельный блок «Правила и детали продакшена».
+      Все числа — из прогона <code>dotnet run --project scripts/probe/MediatorProbe</code> (17 проверок,
+      расхождений нет).</p>
 
-    <h3>Уровень 1. Звенья из контейнера: список — ещё не цепочка</h3>
-    <p>Первое, что делают со звеньями, — регистрируют их в DI и просят у контейнера все сразу:</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">builder.Services.AddScoped&lt;IOrderCheck, LimitCheck&gt;();        // звено 1 — в порядке регистрации
-builder.Services.AddScoped&lt;IOrderCheck, FraudCheck&gt;();        // звено 2
-builder.Services.AddScoped&lt;IOrderCheck, DuplicateCheck&gt;();    // звено 3
-var checks = provider.GetServices&lt;IOrderCheck&gt;();             // все три, в порядке регистрации</code></pre>
-    </div>
-    <p>Порядок контейнер сохраняет — это проверено в <code>DiProbe</code>: <code>GetServices&lt;T&gt;()</code>
-      вернул обе зарегистрированные реализации в порядке регистрации. Но <code>IEnumerable&lt;T&gt;</code> —
-      это <strong>плоский список</strong>: у звеньев нет ссылки «следующий», и отказ первого не остановит
-      обработку остальных. Чтобы получить цепочку, нужно либо собрать её руками (<code>SetNext</code>, как
-      выше), либо взять библиотеку, которая делает это за вас.</p>
-
-    <h3>Уровень 2. Платформа: middleware</h3>
+    <h3>Уровень 1. Платформа: middleware</h3>
     <p>Главный конвейер .NET — это и есть цепочка обязанностей: <code>app.Use(...)</code> принимает
       <code>next</code>, а звено решает, вызывать его или ответить самому. Что middleware из главы работает
       на настоящем Kestrel, проверено стендом <code>scripts/probe/RequestIdProbe</code> (глава 21):
       присланный <code>X-Request-Id</code> возвращается тем же, а без заголовка подставляется свой.</p>
 
-    <h3>Уровень 3. MediatR: цепочка поведений <code>IPipelineBehavior&lt;,&gt;</code></h3>
+    <h3>Уровень 2. MediatR: цепочка поведений <code>IPipelineBehavior&lt;,&gt;</code></h3>
     <p>Внутри обработки запроса (не HTTP, а команды) ту же роль играют поведения MediatR 12.4.1 — это
       звенья цепочки, которые оборачивают обработчик и могут не пустить к нему:</p>
     <div class="codewrap">
@@ -327,9 +315,27 @@ audit:in &gt; validate                            ← сумма 0: валида
       (<code>boom</code>) — MediatR его не глотает и не ретраит; обработчики регистрируются transient, а
       <code>ISender</code> и <code>IPublisher</code> — разные контракты, внедряют только нужный.</p>
 
-    <h3>Уровень 4. Прод: одно поведение на все команды</h3>
+    <h3>Правила и детали продакшена</h3>
+    <p>Это уже не новые способы собрать цепочку, а то, что нужно знать поверх них: почему список звеньев из
+      DI — ещё не цепочка и как то же MediatR выглядит в боевом коде — одно поведение на все команды.</p>
+
+    <h4>Звенья из контейнера — ещё не цепочка</h4>
+    <p>Звенья часто сначала просто регистрируют в DI и просят у контейнера все сразу:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddScoped&lt;IOrderCheck, LimitCheck&gt;();        // звено 1 — в порядке регистрации
+builder.Services.AddScoped&lt;IOrderCheck, FraudCheck&gt;();        // звено 2
+builder.Services.AddScoped&lt;IOrderCheck, DuplicateCheck&gt;();    // звено 3
+var checks = provider.GetServices&lt;IOrderCheck&gt;();             // все три, в порядке регистрации</code></pre>
+    </div>
+    <p>Порядок контейнер сохраняет — это проверено в <code>DiProbe</code>: <code>GetServices&lt;T&gt;()</code>
+      вернул обе зарегистрированные реализации в порядке регистрации. Но <code>IEnumerable&lt;T&gt;</code> —
+      это <strong>плоский список</strong>: у звеньев нет ссылки «следующий», и отказ первого не остановит
+      обработку остальных. Чтобы получить цепочку, нужно либо собрать её руками (<code>SetNext</code>, как
+      выше), либо взять библиотеку, которая делает это за вас.</p>
+
+    <h4>Одно поведение на все команды: открытые дженерики и маркеры</h4>
     <p>Это тот же MediatR и тот же контракт <code>IPipelineBehavior&lt;TRequest, TResponse&gt;</code>, что в
-      уровне 3, — переведённый из учебного варианта в боевой. В стенде поведение «знает» конкретную команду
+      уровне 2, — переведённый из учебного варианта в боевой. В стенде поведение «знает» конкретную команду
       (<code>if (request is CreateOrder { Total: &lt;= 0m })</code>) и пишет в <code>MediatRTrace</code>: так виден
       журнал вызовов, но в проекте так не пишут. Боевое поведение <strong>универсально</strong>: оно ничего не
       знает о конкретных командах, регистрируется открытым дженериком
