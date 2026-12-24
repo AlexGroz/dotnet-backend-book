@@ -363,9 +363,11 @@ builder.Services.AddScoped&lt;OrderService&gt;();</code></pre>
     <h2>Как это выглядит в реальном проде</h2>
     <p>В главе интерфейс репозитория написан руками: <code>IOrderRepository</code> с двумя методами. В проектах
       эту границу часто строят на библиотеке <strong>Ardalis.Specification</strong>: запрос становится классом с
-      именем, а репозиторий — типовым, без <code>IQueryable</code> наружу. Посмотрим, что из этого следует: SQL и
-      числа ниже — из прогона стендом <code>SpecificationProbe</code> на EF Core 8 + SQLite, а боевой код
-      сценариев проверен отдельно (об этом сказано в конце раздела).</p>
+      именем, а репозиторий — типовым, без <code>IQueryable</code> наружу. Ниже два уровня (Specification как класс
+      запроса и библиотечный Generic Repository) и отдельный блок «Правила и детали продакшена» — про время жизни
+      <code>DbContext</code> и границы единицы работы. SQL и числа — из прогона стендом
+      <code>SpecificationProbe</code> на EF Core 8 + SQLite, а боевой код сценариев проверен отдельно (об этом
+      сказано в конце раздела).</p>
 
     <h3>Уровень 1: запрос как класс</h3>
     <p>Здесь в игру вступает третий самостоятельный паттерн — <strong>Specification (Спецификация)</strong>: он
@@ -526,7 +528,11 @@ public sealed class PayOrderHandler(IRepositoryBase&lt;Order&gt; orders, ILogger
     <p>Обратите внимание: репозиторий здесь и хранилище, и единица работы — <code>SaveChangesAsync</code>
       его же метод, отдельный <code>IUnitOfWork</code> из «Как это выглядит в DI» не нужен.</p>
 
-    <h3>Уровень 3: Unit of Work — это scoped DbContext</h3>
+    <h3>Правила и детали продакшена</h3>
+    <p>Это уже не новые способы построить репозиторий, а правило про время жизни, без которого не работает ни один
+      из уровней: где границы единицы работы и как открыть её вне HTTP-запроса.</p>
+
+    <h4>Unit of Work — это scoped <code>DbContext</code></h4>
     <p>Отдельного класса-«менеджера транзакций» в этом варианте нет: единица работы — сам
       <code>DbContext</code>, а её граница — scope контейнера.</p>
     <div class="box note">
@@ -592,7 +598,7 @@ public sealed class CreateOrderHandler(IRepositoryBase&lt;Order&gt; orders)     
     </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
-      <p>Боевой код уровней (<code>OverdueOrdersQuery</code>, <code>PayOrderHandler</code>,
+      <p>Боевой код уровней и правил (<code>OverdueOrdersQuery</code>, <code>PayOrderHandler</code>,
         <code>CreateOrderHandler</code>, регистрация в <code>Program.cs</code>) в
         <code>SpecificationProbe</code> не прогонялся: стенд проверяет API библиотеки и SQL, а не сценарии
         приложения. Версии — Ardalis.Specification 9.1.0 и EF Core 8.0.13 (те же, что в стенде). Код
