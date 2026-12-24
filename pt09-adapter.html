@@ -485,10 +485,12 @@ Console.WriteLine($"[7] DI: {provider.GetRequiredService&lt;IPaymentGateway&gt;(
     <h2>Как это выглядит в реальном проде</h2>
     <p>В главе адаптер регистрируется одной строкой. В проекте вокруг этой же регистрации появляются ещё два
       слоя: декоратор, который добавляет лог <em>поверх</em> адаптера, не превращая адаптер в комбайн, и
-      маппинг чужих кодов ошибок в свой <code>enum</code>. Числа и поведение ниже — из прогона стендом
+      маппинг чужих кодов ошибок в свой <code>enum</code>. Ниже — три уровня (реальные способы реализации
+      адаптера) и отдельный блок «Правила и детали продакшена» без нумерации: уровни отвечают на «как сделать»,
+      блок — на «что обязательно сделать в проде». Числа и поведение — из прогона стендом
       <code>dotnet run --project scripts/probe/AdapterProbe</code> (18 проверок, расхождений нет) на .NET 8,
       Microsoft.Extensions.DependencyInjection 8.0.1 и Scrutor 4.2.2; боевой код приложения добавлен в каждый
-      уровень и проверен отдельно (сказано в конце раздела).</p>
+      уровень и в блок правил и проверен отдельно (сказано в конце раздела).</p>
 
     <h3>Уровень 1: адаптер и декоратор — рядом, но не вместо друг друга</h3>
     <p>Адаптер переводит чужой SDK в наш порт, декоратор добавляет к <em>этому же</em> порту поведение (лог,
@@ -558,11 +560,99 @@ public sealed class LoggingPaymentGateway(IPaymentGateway inner, ILogger&lt;Logg
 }</code></pre>
     </div>
 
-    <h3>Уровень 2: коды ошибок SDK наружу не выходят — их переводит маппер</h3>
-    <p>Адаптер из главы отдаёт строку SDK как есть (<code>unsupported_currency</code>). В проде это ломается
-      тихо: подрядчик переименовал код в новой версии SDK — и ваш <code>switch</code> больше не ловит случай.
-      Поэтому строку переводят в собственный <code>enum</code>, а незнакомое значение схлопывают в
-      <code>Unknown</code>.</p>
+    <h3>Уровень 2: потоковый адаптер в API — <code>IEnumerable&lt;T&gt;</code> → <code>IAsyncEnumerable&lt;T&gt;</code></h3>
+    <p>Это отдельный адаптер, а не расширение <code>LegacyPaymentAdapter</code> из уровня 1: он нужен, когда
+      старый код отдаёт список целиком, а endpoint должен отдавать ответ потоком: элементы уходят потребителю по
+      мере готовности, а не одним «залпом» в конце.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public static async IAsyncEnumerable&lt;string&gt; ToAsync(IEnumerable&lt;string&gt; source, // адаптер: синхронный источник на входе
+    [EnumeratorCancellation] CancellationToken ct)                             // без атрибута токен из WithCancellation не дойдёт
+{
+    foreach (var item in source)                          // перебираем синхронный источник
+    {
+        ct.ThrowIfCancellationRequested();                // отмена проверяется на каждом шаге
+        await Task.Delay(50, ct);                         // в проде здесь был бы await reader.ReadAsync(ct)
+        yield return item;                                // отдаём элемент сразу, без накопления в списке
+    }
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: элементы по одному, отмена посреди потока, обратный адаптер</span>
+      <ul>
+        <li><strong>Шаг ≈50 мс:</strong> три элемента пришли примерно на 50, 100 и 150 мс (точные миллисекунды
+          зависят от запуска) — первый результат клиент получил до того, как адаптер дочитал источник.</li>
+        <li><strong>Отмена через <code>WithCancellation</code>:</strong> токен отменился через 60 мс, прочитан
+          <code>1</code> элемент из <code>3</code>, затем <code>OperationCanceledException</code> — адаптер не
+          дочитывает источник «в стол». Без атрибута <code>[EnumeratorCancellation]</code> компилятор выдаёт
+          <code>warning CS8425</code> (текст предупреждения — выше в главе).</li>
+        <li><strong>Обратный адаптер</strong> <code>IAsyncEnumerable</code> → <code>IEnumerable</code> в .NET 8
+          есть: <code>ToBlockingEnumerable()</code> вернул <code>2</code> элемента, но он блокирует поток —
+          в проде лучше оставить весь путь асинхронным, а не «приземлять» поток.</li>
+      </ul>
+    </div>
+
+    <p>В API потоковый адаптер отдаёт ответ по мере готовности: эндпоинт возвращает
+      <code>IAsyncEnumerable&lt;string&gt;</code>, и ASP.NET Core пишет элементы сразу, не собирая список:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// эндпоинт: ответ уходит потоком — IAsyncEnumerable ASP.NET Core пишет по мере готовности
+app.MapGet("/lines", (LegacyLines legacy, CancellationToken ct) =&gt;  // ct — HttpContext.RequestAborted
+    ToAsync(legacy.All(), ct));                                        // синхронный список → асинхронный поток
+
+public sealed class LegacyLines(ILogger&lt;LegacyLines&gt; logger)          // старый синхронный источник строк
+{
+    public IEnumerable&lt;string&gt; All()                                   // отдаёт список целиком
+    {
+        logger.LogInformation("Чтение строк отчёта");                 // что делаем — в лог
+        return new[] { "первая", "вторая", "третья" };                 // в проекте здесь файл или курсор БД
+    }
+}</code></pre>
+    </div>
+
+    <h3>Уровень 3: адаптер, который уже в BCL</h3>
+    <p>Этот адаптер писать не нужно — он уже есть в BCL: <code>StreamReader</code> — тот же приём в библиотеке,
+      байтовый <code>Stream</code> снаружи выглядит как текстовый <code>TextReader</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using var bytes = new MemoryStream(Encoding.UTF8.GetBytes("первая\nвторая\n")); // байтовый источник
+using var reader = new StreamReader(bytes);                                      // TextReader поверх Stream
+Console.WriteLine(reader.ReadLine());                                            // первая
+Console.WriteLine(reader.ReadLine());                                            // вторая
+Console.WriteLine(ReferenceEquals(reader.BaseStream, bytes));                    // True — поток тот же</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: строки из байтов, исходный поток не подменён</span>
+      <p><code>ReadLine()</code> вернул <code>первая</code> и <code>вторая</code> из байтов UTF-8, а
+        <code>BaseStream</code> — тот же экземпляр <code>MemoryStream</code>. Один объект-переводчик и никаких
+        изменений ни в потоке, ни в потребителе — это и есть адаптер.</p>
+    </div>
+
+    <p>В проекте тот же адаптер BCL читает файл: наружу — строки, внутри — байты:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// сценарий: файл на диске — байты, строки читает адаптер из BCL
+public sealed class CsvHeadReader(ILogger&lt;CsvHeadReader&gt; logger)     // сервис-читатель
+{
+    public async Task&lt;string?&gt; FirstLineAsync(string path, CancellationToken ct) // метод, который зовёт эндпоинт
+    {
+        await using var bytes = File.OpenRead(path);                   // байтовый источник
+        using var reader = new StreamReader(bytes);                    // TextReader поверх Stream — адаптер BCL
+        var line = await reader.ReadLineAsync(ct);                     // первая строка как текст
+        logger.LogInformation("Заголовок {Path}: {Line}", path, line); // что прочитали — в лог
+        return line;                                                   // эндпоинт отдаёт строку
+    }
+}</code></pre>
+    </div>
+
+    <h3>Правила и детали продакшена</h3>
+    <p>Это уже не новые способы реализации паттерна, а обязательные правила поверх адаптера из уровня 1: как
+      переводить чужие коды ошибок и что происходит, когда синхронный SDK прячут за асинхронной подписью. Оба
+      подраздела ниже расширяют <code>LegacyPaymentAdapter</code> (класс из основной части главы, его регистрация —
+      уровень 1): порт <code>IPaymentGateway</code> и класс-адаптер остаются теми же, меняется начинка и то, что
+      видит вызывающий.</p>
+
+    <h4>Коды ошибок SDK наружу не выходят — их переводит маппер</h4>
+    <p>Расширяет <code>LegacyPaymentAdapter</code> из уровня 1. Адаптер из главы отдаёт строку SDK как есть
+      (<code>unsupported_currency</code>). В проде это ломается тихо: подрядчик переименовал код в новой версии
+      SDK — и ваш <code>switch</code> больше не ловит случай. Поэтому строку переводят в собственный
+      <code>enum</code>, а незнакомое значение схлопывают в <code>Unknown</code>.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">public enum PaymentFailure { None, InsufficientFunds, CardDeclined, UnsupportedCurrency, Unknown } // наши коды ошибок
 
@@ -608,10 +698,11 @@ public sealed class LegacyPaymentAdapter(LegacyPaymentSdk sdk, ILogger&lt;Legacy
 }</code></pre>
     </div>
 
-    <h3>Уровень 3: синхронный SDK за асинхронным портом — что даёт <code>Task.FromResult</code></h3>
-    <p>Адаптер возвращает <code>Task.FromResult(...)</code>: <code>Task</code> уже завершён в момент возврата,
-      поток не создаётся и состояние-машина <code>async</code> не нужна. Побочный эффект виден в прогоне:
-      исключение отмены бросается <em>синхронно</em>, до того как вызывающий получил <code>Task</code>.</p>
+    <h4>Синхронный SDK за асинхронным портом — что даёт <code>Task.FromResult</code></h4>
+    <p>Расширяет тот же <code>LegacyPaymentAdapter</code> из уровня 1: его <code>PayAsync</code> не делает
+      <code>async/await</code>, а возвращает <code>Task.FromResult(...)</code> — <code>Task</code> уже завершён в
+      момент возврата, поток не создаётся и состояние-машина <code>async</code> не нужна. Побочный эффект виден в
+      прогоне: исключение отмены бросается <em>синхронно</em>, до того как вызывающий получил <code>Task</code>.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">var ready = gateway.PayAsync(new PaymentRequest(5m, "EUR"), CancellationToken.None); // Task без async/await
 Console.WriteLine(ready.IsCompleted);                                               // True — ещё до await
@@ -656,85 +747,6 @@ app.MapPost("/pay", async (PaymentRequest request, IPaymentGateway gateway, Canc
       адаптере сработает до <code>sdk.Charge</code> — SDK не будет вызван вообще (в проверке вне репозитория
       счётчик вызовов SDK не изменился).</p>
 
-    <h3>Уровень 4: потоковый адаптер в API — <code>IEnumerable&lt;T&gt;</code> → <code>IAsyncEnumerable&lt;T&gt;</code></h3>
-    <p>Этот адаптер нужен, когда старый код отдаёт список целиком, а endpoint должен отдавать ответ потоком:
-      элементы уходят потребителю по мере готовности, а не одним «залпом» в конце.</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">public static async IAsyncEnumerable&lt;string&gt; ToAsync(IEnumerable&lt;string&gt; source, // адаптер: синхронный источник на входе
-    [EnumeratorCancellation] CancellationToken ct)                             // без атрибута токен из WithCancellation не дойдёт
-{
-    foreach (var item in source)                          // перебираем синхронный источник
-    {
-        ct.ThrowIfCancellationRequested();                // отмена проверяется на каждом шаге
-        await Task.Delay(50, ct);                         // в проде здесь был бы await reader.ReadAsync(ct)
-        yield return item;                                // отдаём элемент сразу, без накопления в списке
-    }
-}</code></pre>
-    </div>
-    <div class="box note">
-      <span class="t">Прогон: элементы по одному, отмена посреди потока, обратный адаптер</span>
-      <ul>
-        <li><strong>Шаг ≈50 мс:</strong> три элемента пришли примерно на 50, 100 и 150 мс (точные миллисекунды
-          зависят от запуска) — первый результат клиент получил до того, как адаптер дочитал источник.</li>
-        <li><strong>Отмена через <code>WithCancellation</code>:</strong> токен отменился через 60 мс, прочитан
-          <code>1</code> элемент из <code>3</code>, затем <code>OperationCanceledException</code> — адаптер не
-          дочитывает источник «в стол». Без атрибута <code>[EnumeratorCancellation]</code> компилятор выдаёт
-          <code>warning CS8425</code> (текст предупреждения — выше в главе).</li>
-        <li><strong>Обратный адаптер</strong> <code>IAsyncEnumerable</code> → <code>IEnumerable</code> в .NET 8
-          есть: <code>ToBlockingEnumerable()</code> вернул <code>2</code> элемента, но он блокирует поток —
-          в проде лучше оставить весь путь асинхронным, а не «приземлять» поток.</li>
-      </ul>
-    </div>
-
-    <p>В API потоковый адаптер отдаёт ответ по мере готовности: эндпоинт возвращает
-      <code>IAsyncEnumerable&lt;string&gt;</code>, и ASP.NET Core пишет элементы сразу, не собирая список:</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">// эндпоинт: ответ уходит потоком — IAsyncEnumerable ASP.NET Core пишет по мере готовности
-app.MapGet("/lines", (LegacyLines legacy, CancellationToken ct) =&gt;  // ct — HttpContext.RequestAborted
-    ToAsync(legacy.All(), ct));                                        // синхронный список → асинхронный поток
-
-public sealed class LegacyLines(ILogger&lt;LegacyLines&gt; logger)          // старый синхронный источник строк
-{
-    public IEnumerable&lt;string&gt; All()                                   // отдаёт список целиком
-    {
-        logger.LogInformation("Чтение строк отчёта");                 // что делаем — в лог
-        return new[] { "первая", "вторая", "третья" };                 // в проекте здесь файл или курсор БД
-    }
-}</code></pre>
-    </div>
-
-    <h3>Уровень 5: адаптер, который уже в BCL</h3>
-    <p><code>StreamReader</code> — тот же приём в библиотеке: байтовый <code>Stream</code> снаружи выглядит как
-      текстовый <code>TextReader</code>.</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">using var bytes = new MemoryStream(Encoding.UTF8.GetBytes("первая\nвторая\n")); // байтовый источник
-using var reader = new StreamReader(bytes);                                      // TextReader поверх Stream
-Console.WriteLine(reader.ReadLine());                                            // первая
-Console.WriteLine(reader.ReadLine());                                            // вторая
-Console.WriteLine(ReferenceEquals(reader.BaseStream, bytes));                    // True — поток тот же</code></pre>
-    </div>
-    <div class="box note">
-      <span class="t">Прогон: строки из байтов, исходный поток не подменён</span>
-      <p><code>ReadLine()</code> вернул <code>первая</code> и <code>вторая</code> из байтов UTF-8, а
-        <code>BaseStream</code> — тот же экземпляр <code>MemoryStream</code>. Один объект-переводчик и никаких
-        изменений ни в потоке, ни в потребителе — это и есть адаптер.</p>
-    </div>
-
-    <p>В проекте тот же адаптер BCL читает файл: наружу — строки, внутри — байты:</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">// сценарий: файл на диске — байты, строки читает адаптер из BCL
-public sealed class CsvHeadReader(ILogger&lt;CsvHeadReader&gt; logger)     // сервис-читатель
-{
-    public async Task&lt;string?&gt; FirstLineAsync(string path, CancellationToken ct) // метод, который зовёт эндпоинт
-    {
-        await using var bytes = File.OpenRead(path);                   // байтовый источник
-        using var reader = new StreamReader(bytes);                    // TextReader поверх Stream — адаптер BCL
-        var line = await reader.ReadLineAsync(ct);                     // первая строка как текст
-        logger.LogInformation("Заголовок {Path}: {Line}", path, line); // что прочитали — в лог
-        return line;                                                   // эндпоинт отдаёт строку
-    }
-}</code></pre>
-    </div>
     <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
       <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
     <div class="codewrap">
@@ -757,7 +769,7 @@ public sealed class CsvHeadReader(ILogger&lt;CsvHeadReader&gt; logger)     // с
     </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
-      <p>Боевой код уровней (регистрация у <code>builder.Services</code>, декоратор с <code>ILogger</code>,
+      <p>Боевой код уровней и правил (регистрация у <code>builder.Services</code>, декоратор с <code>ILogger</code>,
         адаптер с маппингом в <code>PaymentFailure</code> и логом <code>Unknown</code>, эндпоинты
         <code>/pay</code> и <code>/lines</code>, <code>CsvHeadReader</code>) в <code>AdapterProbe</code> не
         прогонялся: стенд проверяет механику (порядок «декоратор → адаптер → SDK», маппер,
