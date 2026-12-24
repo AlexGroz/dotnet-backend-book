@@ -414,11 +414,15 @@ public sealed class PriceView : IDisposable
     <p>В главе подписчиков вызывает сам сервис — <code>foreach</code> по
       <code>IEnumerable&lt;IOrderPaidHandler&gt;</code>. В проекте к этому добавляются две вещи: <code>event</code>,
       на который подписываются из любого места, и библиотека, которая находит обработчики по соглашению (MediatR).
-      Числа и поведение ниже — из прогона стендом <code>dotnet run --project scripts/probe/ObserverProbe</code>
+      Ниже три уровня (реальные способы реализации: событие C#, список обработчиков из DI и MediatR) и отдельное
+      «Главное правило прода». Числа и поведение — из прогона стендом
+      <code>dotnet run --project scripts/probe/ObserverProbe</code>
       (13 проверок, расхождений нет) на .NET 8, MediatR 12.4.1 и EF Core 9 + SQLite; боевой код приложения
-      добавлен в каждый уровень и проверен отдельно (сказано в конце раздела).</p>
+      добавлен в каждый уровень и в правило и проверен отдельно (сказано в конце раздела).</p>
 
     <h3>Уровень 1: подписка на событие — это сильная ссылка</h3>
+    <p>Способ первый — обычное событие C#: издатель держит список делегатов, подписчик добавляет свой через
+      <code>+=</code>, а снять подписку можно только через <code>-=</code>.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">public static class PriceCache                                  // «долгоживущий» издатель: живёт всё приложение
 {
@@ -483,6 +487,8 @@ public sealed class PriceView : IDisposable                        // подпи
     </div>
 
     <h3>Уровень 2: обработчики приходят из контейнера списком</h3>
+    <p>Способ второй — список обработчиков из контейнера: сервис просит <code>IEnumerable&lt;IOrderPaidHandler&gt;</code>
+      и обходит его в цикле.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">builder.Services.AddScoped&lt;IOrderPaidHandler, EmailOnPaid&gt;();     // подписчик 1: письмо
 builder.Services.AddScoped&lt;IOrderPaidHandler, StockOnPaid&gt;();     // подписчик 2: склад
@@ -509,6 +515,8 @@ public sealed class PaidOrderService(IEnumerable&lt;IOrderPaidHandler&gt; handle
       </ul>
     </div>
     <h3>Уровень 3: MediatR — <code>INotification</code> вместо ручного списка</h3>
+    <p>Способ третий — MediatR: событие становится <code>INotification</code>, обработчики
+      (<code>INotificationHandler&lt;T&gt;</code>) находит скан сборки, а публикует их <code>IPublisher.Publish</code>.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">using MediatR; // пакет MediatR: IRequest&lt;T&gt;, IRequestHandler&lt;,&gt;, IPipelineBehavior&lt;,&gt;, IPublisher
 using Microsoft.Extensions.DependencyInjection; // пакет MediatR: AddMediatR/AddOpenBehavior — расширения для IServiceCollection
@@ -697,7 +705,7 @@ public sealed class PaymentService(ShopDb db, IPublisher publisher, ILogger&lt;P
     </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
-      <p>Боевой код уровней (издатель с <code>Subscribe</code>/<code>IDisposable</code> и <code>PriceView</code>,
+      <p>Боевой код уровней и правила (издатель с <code>Subscribe</code>/<code>IDisposable</code> и <code>PriceView</code>,
         обработчики с <code>ILogger</code> и <code>ShipOrderHandler</code>, <code>PaymentService</code> с
         <code>ILogger</code>) в <code>ObserverProbe</code> не прогонялся: стенд проверяет механику
         (<code>WeakReference</code> и <code>-=</code>, список из DI, <code>Publish</code>, порядок
