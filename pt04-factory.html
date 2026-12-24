@@ -547,7 +547,8 @@ public sealed class NotificationFactory(IEnumerable&lt;INotificationSender&gt; s
     <h2>Как это выглядит в реальном проде</h2>
     <p>В главе уже разобраны две платформенные фабрики — <code>IHttpClientFactory</code> и
       <code>IDbContextFactory&lt;T&gt;</code>. Но в проекте остаётся третий случай: своя фабрика там, где
-      контейнер не умеет то, что нужно. Ниже три уровня, все числа — из прогона
+      контейнер не умеет то, что нужно. Ниже два уровня (реальные способы её собрать) и отдельный блок
+      «Правила и детали продакшена» — правило про scoped-зависимость в singleton’ах. Все числа — из прогона
       <code>dotnet run --project scripts/probe/DiProbe</code> (33 проверки, расхождений нет).</p>
 
     <h3>Уровень 1. Руками: фабричный делегат в регистрации</h3>
@@ -585,52 +586,11 @@ public sealed class ReportService(ILogger&lt;ReportService&gt; logger, Func&lt;R
       объект; плата — та же, что в «чем за это платишь»: <code>sp.GetRequiredService</code> внутри делегата —
       это Service Locator, спрятанный в регистрации.</p>
 
-    <h3>Уровень 2. Фабрика времени жизни: <code>IServiceScopeFactory</code></h3>
-    <p>Второй случай — singleton, которому нужен scoped-объект. Универсальная фабрика для этого встроена в
-      контейнер и доступна из корня всегда:</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">var scopeFactory = provider.GetRequiredService&lt;IServiceScopeFactory&gt;();  // есть всегда, без регистрации
-using var scope = scopeFactory.CreateScope();                            // своя граница владения
-var leaf = scope.ServiceProvider.GetRequiredService&lt;Leaf&gt;();             // scoped-экземпляр этого scope</code></pre>
-    </div>
-    <div class="box note">
-      <span class="t">Прогон: два scope — два экземпляра, и оба освобождены</span>
-      <p>Стенд создал два scope подряд: идентификаторы разные (<code>0f2c33</code> против
-        <code>b7e95a</code>), то есть каждый scope получил свой <code>Leaf</code>. После выхода из
-        <code>using</code> флаги <code>Disposed</code> у обоих — <strong>True</strong>: освобождает
-        зависимости именно закрытие scope, а не сборщик мусора.</p>
-    </div>
-
-    <p>Боевой случай этого уровня — фоновая служба: <code>BackgroundService</code> живёт singleton’ом и
-      сама открывает scope на каждую итерацию, поэтому scoped-зависимости из конструктора ей не нужны:</p>
-    <div class="codewrap">
-      <pre><code class="language-csharp">// Program.cs: scoped-сервис (держит EF-контекст) и фоновая служба, которой он нужен внутри итерации
-builder.Services.AddScoped&lt;OrderCleanupProcessor&gt;();                    // scoped: живёт один scope
-builder.Services.AddHostedService&lt;OrderCleanupWorker&gt;();               // хост создаёт службу один раз (singleton)
-
-public sealed class OrderCleanupWorker(IServiceScopeFactory scopeFactory, ILogger&lt;OrderCleanupWorker&gt; logger) // singleton
-    : BackgroundService                                                // фоновая служба хоста
-{
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken) // цикл, пока приложение работает
-    {
-        while (!stoppingToken.IsCancellationRequested)                 // пока не просят остановиться
-        {
-            using var scope = scopeFactory.CreateScope();              // своя граница владения на итерацию
-            var processor = scope.ServiceProvider.GetRequiredService&lt;OrderCleanupProcessor&gt;(); // scoped-зависимость этого scope
-            await processor.CleanupAsync(stoppingToken);               // работа внутри scope
-            logger.LogInformation("Очистка завершена");                // что сделали — в лог
-            await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);  // пауза до следующей итерации
-        }
-    }
-}</code></pre>
-    </div>
-    <p>Поэтому <code>IServiceScopeFactory</code> и лежит в контейнере без регистрации: она нужна каждому
-      singleton’у, который трогает scoped-зависимости. <code>using</code> в конце итерации закрывает scope —
-      и <code>OrderCleanupProcessor</code> освобождается так же, как <code>Leaf</code> в прогоне выше.</p>
-
-    <h3>Уровень 3. Autofac: фабрика и ленивость без регистрации</h3>
-    <p>Autofac выводит <code>Func&lt;T&gt;</code> и <code>Lazy&lt;T&gt;</code> сам — это его «неявные
-      связи» (implicit relationship types), отдельная регистрация не нужна.</p>
+    <h3>Уровень 2. Autofac: фабрика и ленивость без регистрации</h3>
+    <p>Это <strong>не следующий шаг</strong> после уровня 1, а <strong>альтернатива ему</strong>: тот же приём —
+      попросить у контейнера не объект, а фабрику, — только контейнер другой. Autofac выводит
+      <code>Func&lt;T&gt;</code> и <code>Lazy&lt;T&gt;</code> сам — это его «неявные связи» (implicit relationship
+      types), отдельная регистрация не нужна.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">using Autofac; // пакет Autofac: ContainerBuilder, RegisterType&lt;&gt;/RegisterAssemblyTypes/RegisterDecorator
 
@@ -676,6 +636,55 @@ public sealed class ReportServiceAutofac(Func&lt;ReportBuilder&gt; newBuilder, L
       <code>InstancePerLifetimeScope</code> в одном scope это один и тот же <code>ReportBuilder</code>, а не
       «новый каждый раз». Нужен именно новый объект — тип регистрируют с другой жизнью (как
       <code>AddTransient</code> в уровне 1), а не надеются на слово «фабрика».</p>
+
+    <h3>Правила и детали продакшена</h3>
+    <p>Это уже не способ собрать фабрику, а обязательное правило поверх обоих способов: о времени жизни
+      scoped-зависимостей в singleton’ах. Оно понадобится, как только фабрика из уровня 1 встретится с
+      <code>BackgroundService</code> или другим долгоживущим сервисом.</p>
+
+    <h4>Scoped-зависимость в singleton: фабрика времени жизни <code>IServiceScopeFactory</code></h4>
+    <p>Singleton не может держать scoped-зависимость в конструкторе: он живёт дольше scope. Универсальная
+      фабрика scope’ов для этого встроена в контейнер и доступна из корня всегда:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">var scopeFactory = provider.GetRequiredService&lt;IServiceScopeFactory&gt;();  // есть всегда, без регистрации
+using var scope = scopeFactory.CreateScope();                            // своя граница владения
+var leaf = scope.ServiceProvider.GetRequiredService&lt;Leaf&gt;();             // scoped-экземпляр этого scope</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: два scope — два экземпляра, и оба освобождены</span>
+      <p>Стенд создал два scope подряд: идентификаторы разные (<code>0f2c33</code> против
+        <code>b7e95a</code>), то есть каждый scope получил свой <code>Leaf</code>. После выхода из
+        <code>using</code> флаги <code>Disposed</code> у обоих — <strong>True</strong>: освобождает
+        зависимости именно закрытие scope, а не сборщик мусора.</p>
+    </div>
+
+    <p>Боевой случай этого правила — фоновая служба: <code>BackgroundService</code> живёт singleton’ом и
+      сама открывает scope на каждую итерацию, поэтому scoped-зависимости из конструктора ей не нужны:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: scoped-сервис (держит EF-контекст) и фоновая служба, которой он нужен внутри итерации
+builder.Services.AddScoped&lt;OrderCleanupProcessor&gt;();                    // scoped: живёт один scope
+builder.Services.AddHostedService&lt;OrderCleanupWorker&gt;();               // хост создаёт службу один раз (singleton)
+
+public sealed class OrderCleanupWorker(IServiceScopeFactory scopeFactory, ILogger&lt;OrderCleanupWorker&gt; logger) // singleton
+    : BackgroundService                                                // фоновая служба хоста
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken) // цикл, пока приложение работает
+    {
+        while (!stoppingToken.IsCancellationRequested)                 // пока не просят остановиться
+        {
+            using var scope = scopeFactory.CreateScope();              // своя граница владения на итерацию
+            var processor = scope.ServiceProvider.GetRequiredService&lt;OrderCleanupProcessor&gt;(); // scoped-зависимость этого scope
+            await processor.CleanupAsync(stoppingToken);               // работа внутри scope
+            logger.LogInformation("Очистка завершена");                // что сделали — в лог
+            await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);  // пауза до следующей итерации
+        }
+    }
+}</code></pre>
+    </div>
+    <p>Поэтому <code>IServiceScopeFactory</code> и лежит в контейнере без регистрации: она нужна каждому
+      singleton’у, который трогает scoped-зависимости. <code>using</code> в конце итерации закрывает scope —
+      и <code>OrderCleanupProcessor</code> освобождается так же, как <code>Leaf</code> в прогоне выше.</p>
+
     <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
       <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
     <div class="codewrap">
@@ -693,7 +702,7 @@ public sealed class ReportServiceAutofac(Func&lt;ReportBuilder&gt; newBuilder, L
     </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
-      <p>Прод-код уровней (<code>ReportService</code>, <code>OrderCleanupWorker</code>, настройка Autofac
+      <p>Прод-код уровней и правил (<code>ReportService</code>, <code>OrderCleanupWorker</code>, настройка Autofac
         в <code>Program.cs</code>) в <code>DiProbe</code> не прогонялся: стенд проверяет сам контейнер
         (<code>Func&lt;T&gt;</code>, scope, вывод типов Autofac), а не хостовую обвязку. Код примеров
         проверен компиляцией и коротким прогоном вне репозитория: два вызова
