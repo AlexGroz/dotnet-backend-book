@@ -295,10 +295,12 @@ services.AddSingleton&lt;IPriceCatalog&gt;(sp =&gt; new CachingPriceProxy( // п
     <h2>Как это выглядит в реальном проде</h2>
     <p>Свой прокси-класс — понятная школа, но в рабочем коде чаще встречаются прокси, которые создаёт
       рантайм: <code>System.Reflection.DispatchProxy</code> из BCL, Castle DynamicProxy и прокси-сущности
-      EF Core для ленивой загрузки. Числа и поведение ниже — из прогона стендом
-      <code>bash scripts/probe/ProxyProbe/run.sh</code> (27 проверок, расхождений нет) на .NET 8, Castle.Core
-      5.1.1, Microsoft.EntityFrameworkCore.Sqlite и Microsoft.EntityFrameworkCore.Proxies 8.0.13; боевой код
-      приложения добавлен в каждый уровень и проверен отдельно (сказано в конце раздела).</p>
+      EF Core для ленивой загрузки. Ниже три уровня (реальные способы: эти три генератора прокси) и отдельный
+      блок «Правила и детали продакшена» — про скрытые запросы ленивых прокси. Числа и поведение — из прогона
+      стендом <code>bash scripts/probe/ProxyProbe/run.sh</code> (27 проверок, расхождений нет) на .NET 8,
+      Castle.Core 5.1.1, Microsoft.EntityFrameworkCore.Sqlite и Microsoft.EntityFrameworkCore.Proxies 8.0.13;
+      боевой код приложения добавлен в каждый уровень и в блок правил и проверен отдельно (сказано в конце
+      раздела).</p>
 
     <h3>Уровень 1: <code>DispatchProxy</code> — прокси-тип генерируется в рантайме</h3>
     <p>Вместо ручного класса-обёртки можно описать только <em>перехватчик</em>: вызовы метода интерфейса
@@ -513,9 +515,6 @@ using (var db = new LibraryDb(plainOptions))             // контекст б�
           загружены (<code>2</code>).</li>
         <li><strong>Без прокси:</strong> <code>тип=Author books=0</code> — тот же <code>Find</code> без
           <code>Include</code> даёт настоящий <code>Author</code> с пустой навигацией.</li>
-        <li><strong>Побочный эффект прокси:</strong> запрос происходит незаметно в момент чтения свойства, а не
-          в момент запроса данных — поэтому в списках явно пишут <code>Include</code> (глава 7), а не полагаются
-          на прокси.</li>
       </ul>
     </div>
 
@@ -540,6 +539,13 @@ public sealed class AuthorHandler(LibraryDb db, ILogger&lt;AuthorHandler&gt; log
     }
 }</code></pre>
     </div>
+    <h3>Правила и детали продакшена</h3>
+    <p>Это уже не новые генераторы прокси, а правило, как с ними жить в проде.</p>
+
+    <h4>Ленивый прокси прячет запрос: в списках пишите <code>Include</code></h4>
+    <p>Побочный эффект прокси: запрос происходит незаметно в момент чтения свойства, а не в момент запроса
+      данных — поэтому в списках явно пишут <code>Include</code> (глава 7), а не полагаются на прокси.</p>
+
     <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
       <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
     <div class="codewrap">
