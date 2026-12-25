@@ -334,7 +334,7 @@ ok   | время: Fluent Builder медленнее конструктора, �
 var configuration = new ConfigurationBuilder()                        // fluent-интерфейс из BCL
     .SetBasePath(Directory.GetCurrentDirectory())                     // где искать файлы
     .AddJsonFile("appsettings.json", optional: false)                 // источник №1: файл настроек
-    .AddEnvironmentVariables("SHOP_")                                 // источник №2: переменные окружения SHOP_*
+    .AddEnvironmentVariables("SHOP_")                                 // источник №2: SHOP_Shop__Name → Shop:Name
     .AddCommandLine(args)                                             // источник №3: аргументы запуска — самый сильный
     .Build();                                                         // Build() собирает источники в один объект
 
@@ -344,6 +344,16 @@ public sealed class ShopOptions(IConfiguration configuration)         // пот�
         ?? throw new InvalidOperationException("Shop:Name не задан"); // без ключа — понятная ошибка на старте
 }</code></pre>
     </div>
+    <p><strong>Как из переменной окружения получается ключ <code>Shop:Name</code>.</strong>
+      <code>AddEnvironmentVariables("SHOP_")</code> снимает префикс <code>SHOP_</code> и заменяет двойное
+      подчёркивание <code>__</code> на <code>:</code>: переменная <code>SHOP_Shop__Name</code> даёт ключ
+      <code>Shop:Name</code> — именно её и читает строка <code>configuration["Shop:Name"]</code>. А переменная
+      <code>SHOP_Name</code> после снятия префикса станет ключом <code>Name</code>, и <code>Shop:Name</code> из
+      неё не прочитается. У вызова без префикса, <code>AddEnvironmentVariables()</code>, соответствие другое:
+      <code>Shop__Name</code> → <code>Shop:Name</code>. При чтении ключа <code>IConfiguration</code>
+      опрашивает провайдеры от последнего добавленного к первому: срабатывает первый <code>Add…</code>, где ключ
+      есть. Поэтому <code>--Shop:Name</code> из аргументов перекрывает переменную, а переменная — файл
+      <code>appsettings.json</code>.</p>
     <p>В ASP.NET Core такой <code>ConfigurationBuilder</code> собирает за вас хост:
       <code>WebApplication.CreateBuilder(args)</code> уже включает источники в нужном порядке — в прогоне вне
       репозитория у хоста в списке провайдеров видны два <code>JsonConfigurationProvider</code> (файлы
