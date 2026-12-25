@@ -186,20 +186,20 @@ sealed class ReportDirector                                  // директор
 
 sealed class HtmlReportBuilder : IReportBuilder             // конкретный строитель: HTML
 {
-    private string _title = "", _body = "", _footer = "";    // три детали, собранные по шагам
-    public void Title(string v) =&gt; _title = $"&lt;h1&gt;{v}&lt;/h1&gt;"; // заголовок в теге h1
-    public void Body(string v) =&gt; _body = $"&lt;p&gt;{v}&lt;/p&gt;";     // тело в теге p
-    public void Footer(string v) =&gt; _footer = $"&lt;footer&gt;{v}&lt;/footer&gt;"; // подвал в теге footer
-    public string Build() =&gt; _title + _body + _footer;       // склейка в HTML
+    private readonly List&lt;string&gt; _parts = [];               // детали по порядку вызовов — как их добавили
+    public void Title(string v) =&gt; _parts.Add($"&lt;h1&gt;{v}&lt;/h1&gt;"); // заголовок в теге h1
+    public void Body(string v) =&gt; _parts.Add($"&lt;p&gt;{v}&lt;/p&gt;");     // тело в теге p
+    public void Footer(string v) =&gt; _parts.Add($"&lt;footer&gt;{v}&lt;/footer&gt;"); // подвал в теге footer
+    public string Build() =&gt; string.Join("", _parts);        // склейка в порядке вызовов
 }
 
 sealed class TextReportBuilder : IReportBuilder             // второй строитель: простой текст
 {
-    private string _title = "", _body = "", _footer = "";    // те же три детали
-    public void Title(string v) =&gt; _title = v;               // без разметки
-    public void Body(string v) =&gt; _body = v;                 // без разметки
-    public void Footer(string v) =&gt; _footer = v;             // без разметки
-    public string Build() =&gt; $"{_title}\n{_body}\n{_footer}"; // склейка через перевод строки
+    private readonly List&lt;string&gt; _parts = [];               // те же детали по порядку
+    public void Title(string v) =&gt; _parts.Add(v);            // без разметки
+    public void Body(string v) =&gt; _parts.Add(v);             // без разметки
+    public void Footer(string v) =&gt; _parts.Add(v);           // без разметки
+    public string Build() =&gt; string.Join("\n", _parts);      // склейка через перевод строки
 }</code></pre>
     </div>
     <p>Конкретных строителей два — <code>HtmlReportBuilder</code> (оборачивает детали в теги) и

@@ -224,20 +224,20 @@ sealed class ReportDirector                                  // директор
 
 sealed class HtmlReportBuilder : IReportBuilder             // конкретный строитель: HTML
 {
-    private string _title = "", _body = "", _footer = "";    // три детали, собранные по шагам
-    public void Title(string v) => _title = $"<h1>{v}</h1>"; // заголовок в теге h1
-    public void Body(string v) => _body = $"<p>{v}</p>";     // тело в теге p
-    public void Footer(string v) => _footer = $"<footer>{v}</footer>"; // подвал в теге footer
-    public string Build() => _title + _body + _footer;       // склейка в HTML
+    private readonly List<string> _parts = [];               // детали по порядку вызовов — как их добавили
+    public void Title(string v) => _parts.Add($"<h1>{v}</h1>"); // заголовок в теге h1
+    public void Body(string v) => _parts.Add($"<p>{v}</p>");     // тело в теге p
+    public void Footer(string v) => _parts.Add($"<footer>{v}</footer>"); // подвал в теге footer
+    public string Build() => string.Join("", _parts);        // склейка в порядке вызовов
 }
 
 sealed class TextReportBuilder : IReportBuilder             // второй строитель: простой текст
 {
-    private string _title = "", _body = "", _footer = "";    // те же три детали
-    public void Title(string v) => _title = v;               // без разметки
-    public void Body(string v) => _body = v;                 // без разметки
-    public void Footer(string v) => _footer = v;             // без разметки
-    public string Build() => $"{_title}\n{_body}\n{_footer}"; // склейка через перевод строки
+    private readonly List<string> _parts = [];               // те же детали по порядку
+    public void Title(string v) => _parts.Add(v);            // без разметки
+    public void Body(string v) => _parts.Add(v);             // без разметки
+    public void Footer(string v) => _parts.Add(v);           // без разметки
+    public string Build() => string.Join("\n", _parts);      // склейка через перевод строки
 }
 
 // объект сборки: восемь полей — заголовок, клиент, город, статус, сумма, заметка, оплата, дата
