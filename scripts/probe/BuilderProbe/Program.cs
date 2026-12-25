@@ -255,7 +255,10 @@ public sealed class OrderBuilder                             // Fluent Builder: 
 
     public Order Build()                                     // финальный шаг: проверка и сборка
     {
-        if (_total < 0) throw new InvalidOperationException("Total не может быть отрицательным"); // валидация
+        if (_total < 0) throw new InvalidOperationException("Total не может быть отрицательным"); // валидация: сумма
+        if (string.IsNullOrWhiteSpace(_customer)) throw new InvalidOperationException("Customer не может быть пустым"); // валидация: клиент
+        if (string.IsNullOrWhiteSpace(_city)) throw new InvalidOperationException("City не может быть пустым"); // валидация: город
+        // …остальные проверки инвариантов устроены так же
         return new Order(_id, _customer, _city, _status, _total, _note, _isPaid, _createdAt); // новый объект
     }
 }
