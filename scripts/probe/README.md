@@ -1185,3 +1185,61 @@ bash scripts/probe/MsCaseProbe/run.sh
 Не проверялось: настоящий брокер, авторизация в шлюзе (10 мс — задержка), сброс нагрузки в живом сервисе
 (в стенде — пошаговая модель очереди).
 
+
+## Redis-главы: пайплайны, транзакции, Pub/Sub и RedLock.net
+
+```bash
+docker compose -f scripts/probe/redis/docker-compose.yml up -d   # rds (6379) и rl1–rl3 (7010–7012)
+scripts/probe/RedisProbe/run.sh                                  # прогнать четыре опыта
+```
+
+Стенд `redis/docker-compose.yml`: один `redis:7.4.12` на 6379 (контейнер `rds`) для главы 8 и три независимых
+`redis:7.4.12` на 7010–7012 (`rl1`, `rl2`, `rl3`) для кворума Redlock из главы 7. Проект — `RedisProbe`
+(StackExchange.Redis 2.8.58, RedLock.net 2.3.2, Microsoft.Extensions.Caching.Memory 8.0.1):
+
+1. **Пайплайны** — 500 `StringSetAsync` по одной против 500 через `db.CreateBatch()`: 71–75 мс против 1–6 мс
+   (три прогона), `tasks[0].Result = True`.
+2. **Транзакции** — `CreateTransaction()` с `Condition.StringEqual`: `executed=True/90/True`, затем
+   `executed=False` и `TaskCanceledException` в задаче невыполненной команды, затем `True/80`; ошибка выполнения
+   внутри `MULTI` (`INCR` по строке) не откатывает остальные команды (`tx:a=abc`, `tx:b=2`), а ошибка до `EXEC`
+   даёт `EXECABORT`.
+3. **Двухуровневый кэш** — две реплики с `MemoryCache` поверх Redis: `Publish` получают 2 подписчика, после
+   инвалидации обе читают `price=200` из Redis, третье чтение — `L1 hit`.
+4. **RedLock.net** — лок на трёх узлах (ключ `redlock:job:nightly`), вторая реплика лок не берёт; после 3,5 с
+   при TTL 2 с ключ продлён (осталось 1,948 с), третья реплика лок не получила; после `Dispose` ключа нет.
+
+Вывод прогона копируется в главы rd07 и rd08 дословно.
+
+## RabbitMQ-главы: shovel, диагностика, Outbox и MassTransit
+
+```bash
+docker compose -f scripts/probe/rabbit/docker-compose.yml up -d   # rmq (3.13.7) и pg (16)
+scripts/probe/RabbitProbe/run.sh                                  # глава 7: shovel, зависший потребитель, утечка каналов
+scripts/probe/OutboxMqProbe/run.sh                                # глава 8: Outbox + идемпотентность
+scripts/probe/MassTransitProbe/run.sh                             # глава 9: топология, UseMessageRetry, *_error, EF Outbox
+```
+
+Стенд `rabbit/docker-compose.yml`: `rabbitmq:3.13.7-management` (контейнер `rmq`, hostname `rmq`, порты
+5672/15672) и `postgres:16` (контейнер `pg`, база `shop`, порт 5432). При первом старте `rmq` может упасть на
+чтении `/var/lib/rabbitmq/.erlang.cookie` (`eacces`) — `run.sh` обходит это `docker start rmq` перед ожиданием
+готовности.
+
+1. **RabbitProbe** (глава 7): перенос 5 сообщений `q.dead → q.work` динамическим shovel (`set_parameter shovel`,
+   `ack-mode: on-confirm`); зависший потребитель — `q.stuck`: `messages_ready 2`, `messages_unacknowledged 10`,
+   `consumers 1`, в `list_consumers` `prefetch_count 10`/`ack_required true`, в `list_channels` — `1 10 10`;
+   утечка каналов — 300 каналов без закрытия (300 в `list_channels`), после обрыва соединения 0, с
+   `await using` на операцию — 0.
+2. **OutboxMqProbe** (глава 8): `orders` + `outbox` одной транзакцией (`order_id=1`,
+   `message_id=a8d1f43c-…`), воркер `SELECT … FOR UPDATE SKIP LOCKED LIMIT 10` + publish с confirm + `sent_at`,
+   потребитель с `processed_messages` + `ON CONFLICT DO NOTHING` (`inserted=1 → applied`); повторная доставка
+   того же `MessageId` — `inserted=0 → duplicate`, итог `orders=1, shipments=1, processed_messages=1,
+   outbox_unsent=0`.
+3. **MassTransitProbe** (глава 9, MassTransit 8.5.12 + MassTransit.RabbitMQ 8.5.12 + MassTransit.EntityFrameworkCore
+   8.5.12 + Npgsql.EntityFrameworkCore.PostgreSQL 9.0.4): топология `Order` (fanout-обменник и очередь) и
+   `MassTransitProbe:OrderPlaced` (fanout) с привязками; падающий консьюмер — 3 попытки (`Immediate(2)`), очередь
+   `Failing_error` с 1 сообщением и заголовками `MT-Fault-*` (`RetryCount = 2`, `MT-Reason = fault`); регистрация
+   встроенного EF Outbox — 49 сервисов в контейнере (доставка через него не запускалась).
+
+Перед опытами `MassTransitProbe/run.sh` сбрасывает брокер (`rabbitmqctl stop_app; reset; start_app`), поэтому
+запускать его поверх чужих очередей не стоит. Вывод прогонов копируется в главы mq07–mq09 дословно.
+

@@ -1,0 +1,17 @@
+# RabbitMQ-стенд глав mq07–mq09: брокер 3.13.7 (management) и PostgreSQL 16 для outbox-главы mq08.
+# Запуск: docker compose -f scripts/probe/rabbit/docker-compose.yml up -d
+# Порты: 5672 — AMQP, 15672 — веб-консоль; 5432 — PostgreSQL.
+services:
+  rmq:                                # брокер RabbitMQ 3.13.7
+    image: rabbitmq:3.13.7-management # management-образ: http://localhost:15672, guest/guest
+    container_name: rmq               # фиксированное имя: docker exec rmq rabbitmqctl …
+    hostname: rmq                     # имя узла rabbit@rmq — одинаковое в выводе любых команд
+    ports: ["5672:5672", "15672:15672"] # AMQP и веб-консоль
+
+  pg:                                 # PostgreSQL 16 для outbox и processed_messages
+    image: postgres:16                # та же мажорная версия, что в SQL-разделе
+    container_name: pg                # имя для docker exec
+    environment:                      # пароль и база создаются при первом старте
+      POSTGRES_PASSWORD: postgres     # пароль пользователя postgres
+      POSTGRES_DB: shop               # база shop
+    ports: ["5432:5432"]              # порт наружу для Npgsql

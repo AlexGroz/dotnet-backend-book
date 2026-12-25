@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 7 · Диагностика аварий и эксплуатация в продакшене</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="rabbitmq.html">← Оглавление</a>
+  <span class="booktitle">RabbitMQ</span>
+  <a href="mq08-outbox-idempotency.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">RabbitMQ · Часть IV · Кластер и отказоустойчивость</div>
+    <h1>Глава 7. Диагностика аварий и эксплуатация в продакшене</h1>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Ночью очередь встала: consumers=1, сообщения не двигаются, исключений в логах
+        нет. С чего начнёте и что посмотрите в брокере?»</p>
+      <p><strong>Фокус ответа:</strong> смотреть не логи приложения, а состояние брокера:
+        <code>messages_unacknowledged</code> против <code>prefetch_count</code>, <code>list_consumers</code> и
+        <code>list_channels</code>, а для возврата сообщений из <code>q.dead</code> — встроенный shovel.
+        <em>(Антипаттерн, на котором сыплются: «перезапустить потребителя и брокер — само пройдёт»)</em></p>
+    </div>
+    <p class="sublead">Shovel для возврата сообщений из <code>q.dead</code> обратно в работу, «зависший»
+      потребитель с полным окном prefetch и утечка каналов: что показывают <code>rabbitmqctl list_queues</code>,
+      <code>list_consumers</code> и <code>list_channels</code>. Выводы получены на RabbitMQ 3.13.7 и
+      RabbitMQ.Client 7.2.2.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Сообщения в <code>q.dead</code>: возврат через shovel</h2>
+    <p>Баг в обработчике найден и починен, но сообщения, которые за это время ушли в dead-letter очередь
+      (глава 4), лежат в <code>q.dead</code> — их надо вернуть в работу. Руками перекладывать сотни сообщений
+      через <code>BasicGet</code>/<code>BasicPublish</code> не нужно: в поставку RabbitMQ входит плагин
+      <strong>shovel</strong> — он перекладывает сообщения из очереди в очередь сам, сохраняя тело и
+      свойства. Сначала включаем плагин:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># rabbitmq-plugins enable — включить плагин на узле; rabbitmq_shovel идёт в комплекте с брокером
+docker exec rmq rabbitmq-plugins enable rabbitmq_shovel
+# Applying plugin configuration to rabbit@rmq...
+# The following plugins have been enabled:
+#   rabbitmq_shovel
+# ...
+# started 1 plugins.</code></pre>
+    </div>
+    <p>Стенд (проект <code>scripts/probe/RabbitProbe</code>, контейнеры <code>rmq</code> и <code>pg</code> из
+      <code>scripts/probe/rabbit/docker-compose.yml</code>) кладёт в <code>q.dead</code> пять сообщений
+      <code>job-1 … job-5</code> и показывает очереди до и после. Динамический shovel задаётся
+      <em>параметром</em> компонента <code>shovel</code>: имя параметра, затем JSON с исходной и целевой
+      очередью.</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># list_queues name messages — сколько сообщений в каждой очереди до перекладки
+docker exec rmq rabbitmqctl list_queues -p / name messages
+# name    messages
+# q.work  0
+# q.dead  5
+# параметры shovel — JSON: откуда брать, куда класть и когда подтверждать исходное
+SHOVEL='{"src-uri":"amqp://","src-queue":"q.dead","dest-uri":"amqp://","dest-queue":"q.work","ack-mode":"on-confirm"}'
+# set_parameter shovel — создать динамический shovel «shovel-back» с этими параметрами
+docker exec rmq rabbitmqctl set_parameter shovel shovel-back "$SHOVEL"
+# Setting runtime parameter "shovel-back" for component "shovel" to "..." in vhost "/" ...
+#   src-uri / dest-uri  — адреса брокеров: amqp:// — тот же узел; для другого брокера amqp://host:5672
+#   src-queue / dest-queue — из какой очереди в какую перекладывать
+#   ack-mode on-confirm  — подтвердить исходное сообщение, только когда целевая очередь его приняла
+# list_queues после перекладки (пара секунд на работу shovel)
+docker exec rmq rabbitmqctl list_queues -p / name messages
+# name    messages
+# q.work  5
+# q.dead  0
+# clear_parameter — убрать динамический shovel, когда перекладка закончена
+docker exec rmq rabbitmqctl clear_parameter shovel shovel-back</code></pre>
+    </div>
+    <p>В <code>q.work</code> вернулись те же пять сообщений и в том же порядке — <code>job-1</code> …
+      <code>job-5</code> (это проверяет потребитель стенда: <code>work: job-1 … work: job-5</code>). Обратите
+      внимание на <code>ack-mode: on-confirm</code>: исходное сообщение подтверждается только после того, как
+      целевая очередь приняла копию. Это даёт доставку «как минимум один раз»: если брокер упадёт между
+      подтверждениями, сообщение может оказаться в обеих очередях — потребитель всё равно должен быть
+      идемпотентным (глава 3).</p>
+
+    <h2>Очередь стоит, <code>consumers=1</code>, ошибок нет: полное окно prefetch</h2>
+    <p>Вторая типовая авария выглядит так: сообщения в очереди есть, потребитель один, в логах — тишина, а
+      очередь не движется. Причина обычно в том, что потребитель взял себе все сообщения, которые ему
+      разрешило окно prefetch, и ни одно не подтвердил: обработчик ждёт чего-то (заблокировался на внешнем
+      вызове, завис, потерял ack), исключения при этом нет. Воспроизведение: очередь <code>q.stuck</code>,
+      12 сообщений, <code>BasicQosAsync(prefetchCount: 10)</code>, обработчик, который принимает сообщения и
+      не вызывает <code>BasicAckAsync</code>. Смотрим состояние брокера, пока потребитель «висит»:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># готовность и неотданные сообщения по очередям: сразу видно, где затор
+docker exec rmq rabbitmqctl list_queues -p / name messages_ready messages_unacknowledged consumers
+# name     messages_ready  messages_unacknowledged  consumers
+# q.work   0               0                        0
+# q.stuck  2               10                       1
+# q.dead   0               0                        0
+# кто именно потребляет: тег, канал, нужен ли ack и какое окно prefetch
+docker exec rmq rabbitmqctl list_consumers -p /
+# queue_name  channel_pid                       consumer_tag                    ack_required  prefetch_count
+# q.stuck     &lt;rabbit@rmq.1798218237.11547.0&gt;  amq.ctag-w0CfrvJhhDwUsuZ3irYIaA  true          10
+# каналы: сколько потребителей и сколько сообщений висит неподтверждёнными
+docker exec rmq rabbitmqctl list_channels -p / consumer_count messages_unacknowledged prefetch_count
+# consumer_count  messages_unacknowledged  prefetch_count
+# 1               10                       10</code></pre>
+    </div>
+    <p>Что читать в этих цифрах:</p>
+    <ul>
+      <li><strong><code>messages_ready = 2</code>, <code>messages_unacknowledged = 10</code>.</strong>
+        Десять сообщений выданы потребителю и ждут подтверждения, два остались в очереди: окно prefetch
+        выбрано полностью, поэтому брокер больше ничего не отдаёт.</li>
+      <li><strong><code>consumers = 1</code>, <code>active = true</code>, <code>ack_required = true</code>,
+        <code>prefetch_count = 10</code>.</strong> Потребитель жив и подписан — брокер не считает его
+        упавшим, ребаланс ничего не запустит.</li>
+      <li><strong>Канал один, и на нём висят те же 10.</strong> <code>list_channels</code> показывает
+        <code>messages_unacknowledged = 10</code> и <code>prefetch_count = 10</code> — окно и долг совпали,
+        это и есть подпись «упёрлись в prefetch».</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Нет исключения — не значит, что всё хорошо</span>
+      <p>Пока обработчик не падает, брокер не замечает проблемы: сообщения числятся
+        неподтверждёнными, потребитель активен. Авария видна только в метриках: <code>messages_unacknowledged</code>
+        не уменьшается и равна <code>prefetch_count</code>, <code>messages_ready</code> не падает. Отсюда
+        практические правила: у обработки должен быть таймаут, <code>ack</code> — в конце обработки (и в
+        <code>finally</code> при отказе), окно prefetch — меньше, чем вы готовы держать «в руках», и алерт на
+        разницу <code>unacknowledged</code> и <code>prefetch_count</code> по каналам.</p>
+    </div>
+
+    <h2>Утечка каналов: <code>CreateChannelAsync</code> без закрытия</h2>
+    <p>Третья авария — тихая и накопительная. Соединение в приложении одно (глава 2), но если на каждой
+      операции открывать канал и не закрывать его, каналы копятся на брокере, пока жив процесс. Стенд открывает
+      300 каналов и держит соединение, а <code>run.sh</code> в это время считает каналы на брокере; потом
+      соединение закрывается, и каналы исчезают вместе с ним. Вторая половина опыта делает то же самое, но с
+      <code>await using</code> на каждой операции.</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># сколько каналов реально открыто: одна строка вывода list_channels — один канал
+docker exec rmq rabbitmqctl list_channels -p / | grep -c rabbit@
+# 300          ← 300 операций «создать канал и не закрыть»
+# ... соединение закрылось (процесс завершился)
+docker exec rmq rabbitmqctl list_channels -p / | grep -c rabbit@
+# 0            ← каналы ушли вместе с соединением
+# вариант с await using на каждой операции: 300 каналов созданы и закрыты
+docker exec rmq rabbitmqctl list_channels -p / | grep -c rabbit@
+# 0</code></pre>
+    </div>
+    <p>Как это выглядит в бою: в <code>list_channels</code> сотни строк одного и того же соединения, у каждой
+      <code>consumer_count = 0</code>; ошибок нет, пока не упрётесь в лимит или память. Лечится тем же правилом,
+      что в главе 2: канал открывается на операцию и закрывается вместе с ней
+      (<code>await using var ch = await conn.CreateChannelAsync()</code>) либо берётся из пула. Контроль —
+      число каналов на соединение: оно должно быть ограничено сверху, а не расти вместе с числом запросов.</p>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>Сообщения из <code>q.dead</code> возвращает встроенный плагин <strong>shovel</strong>:
+          <code>rabbitmq-plugins enable rabbitmq_shovel</code> и динамический параметр
+          <code>set_parameter shovel &lt;имя&gt; '{…}'</code> с <code>src-queue</code>/<code>dest-queue</code>.</li>
+        <li><code>ack-mode: on-confirm</code> — подтверждение исходного сообщения после приёма в целевую
+          очередь; возможны дубли, поэтому потребитель должен быть идемпотентным (глава 3).</li>
+        <li>После перекладки параметр убирают: <code>clear_parameter shovel &lt;имя&gt;</code>.</li>
+        <li>«Очередь стоит, ошибок нет» — это полное окно prefetch:
+          <code>messages_unacknowledged = 10</code> при <code>prefetch_count = 10</code>,
+          <code>messages_ready = 2</code>, <code>consumers = 1</code>; видно в <code>list_queues</code>,
+          <code>list_consumers</code> и <code>list_channels</code>.</li>
+        <li>Утечка каналов: 300 операций без закрытия — 300 каналов в <code>list_channels</code>; после
+          обрыва соединения — 0. С <code>await using</code> на операцию — 0 каналов.</li>
+        <li>Диагностировать надо брокер, а не только приложение: активный потребитель и отсутствие исключений
+          не означают, что очередь движется.</li>
+      </ul>
+    </div>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Что такое shovel и зачем он нужен?»</strong> — встроенный плагин RabbitMQ, который
+        перекладывает сообщения из очереди в очередь по параметру; применяется, чтобы вернуть сообщения из
+        dead-letter очереди после починки бага.</li>
+      <li><strong>«Что означает <code>ack-mode: on-confirm</code> у shovel?»</strong> — исходное сообщение
+        подтверждается только после того, как целевая очередь приняла копию; гарантия «как минимум один раз» и
+        возможные дубли.</li>
+      <li><strong>«Как по <code>list_consumers</code> и <code>list_channels</code> понять, что потребитель
+        завис на prefetch?»</strong> — <code>ack_required = true</code>, <code>prefetch_count = 10</code>,
+        <code>messages_unacknowledged = 10</code> и <code>consumers = 1</code> при недвижущихся
+        <code>messages_ready</code>.</li>
+      <li><strong>«Почему утечка каналов не видна в логах приложения?»</strong> — каналы живут на брокере до
+        закрытия или обрыва соединения, исключений при этом нет; видно только по <code>list_channels</code>.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«После починки бага в <code>q.dead</code> 500 сообщений. Как вернуть их в работу и что
+        проверить после?»</strong> <span class="tag lead">Middle</span> — включить <code>rabbitmq_shovel</code>,
+        создать динамический параметр <code>src-queue = q.dead</code>, <code>dest-queue = q.work</code>,
+        <code>ack-mode = on-confirm</code>, дождаться, пока <code>list_queues</code> покажет <code>q.dead 0</code>,
+        <code>q.work 500</code>, и убрать параметр.
+        <br><em>Добивка:</em> «чем рискует такой перенос?» — дублями при сбое между подтверждениями: доставка
+        «как минимум один раз», нужна идемпотентность у потребителя.</li>
+      <li><strong>«Очередь стоит: <code>messages_ready = 2</code>, <code>messages_unacknowledged = 10</code>,
+        <code>consumers = 1</code>, исключений нет. Где искать причину?»</strong>
+        <span class="tag lead">Middle</span> — в <code>list_channels</code>: <code>prefetch_count = 10</code>
+        совпадает с неподтверждёнными; обработчик взял окно и не подтверждает/завис; смотреть таймауты обработки
+        и <code>ack</code>.
+        <br><em>Добивка:</em> «как не допустить повторения?» — предел времени на обработку, <code>ack</code> в
+        конце (и отказ в <code>finally</code>), prefetch меньше окна, алерт на равенство
+        <code>unacknowledged</code> и <code>prefetch_count</code>.</li>
+      <li><strong>«Приложение держит одно соединение и на каждый запрос создаёт канал; через сутки в
+        <code>list_channels</code> 300 каналов от одного соединения. Что случилось и как исправить?»</strong>
+        <span class="tag core">Senior</span> — каналы не закрываются и живут до обрыва соединения; исправить
+        <code>await using var ch = await conn.CreateChannelAsync()</code> на операцию или пул каналов; после
+        обрыва соединения каналы исчезают (300 → 0 в прогоне).
+        <br><em>Добивка:</em> «почему 300 каналов с <code>consumer_count = 0</code> всё равно плохо?» — растёт
+        потребление памяти и метаданных на брокере, пока процесс жив; нужен верхний предел числа каналов и
+        алерт.</li>
+      <li><strong>«Shovel перенёс 5 сообщений, но в <code>q.work</code> их 6. Как такое возможно и что с этим
+        делать?»</strong> <span class="tag core">Senior</span> — <code>ack-mode: on-confirm</code> даёт
+        «как минимум один раз»: при обрыве между подтверждениями исходное сообщение осталось в <code>q.dead</code>
+        и копия уже в <code>q.work</code>; потребитель обрабатывает дубль идемпотентно (глава 3).
+        <br><em>Добивка:</em> «как убедиться, что дубль не списал деньги дважды?» — ключ <code>MessageId</code>
+        и отметка в <code>processed_messages</code> в одной транзакции с эффектом (глава 8).</li>
+    </ol>
+
+    <div class="pager">
+      <a href="mq06-cluster-quorum.html">← <span class="sp">Глава 6. Кластер из трёх узлов: quorum-очереди, отказ лидера и отсутствие потерь</span></a>
+      <a href="mq08-outbox-idempotency.html"><span class="sp">Глава 8. Надёжная интеграция с БД: Transactional Outbox и идемпотентность</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>

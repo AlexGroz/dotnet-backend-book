@@ -14,7 +14,7 @@
 <div class="topbar"><div class="in">
   <a href="redis.html">← Оглавление</a>
   <span class="booktitle">Redis</span>
-  <a href="redis.html">Далее →</a>
+  <a href="rd08-pipelines-pubsub.html">Далее →</a>
 </div></div>
 <div class="container">
   <div class="chapter">
@@ -232,6 +232,74 @@ Console.WriteLine(await db.KeyTimeToLiveAsync("rl:user"));                      
         TTL, либо fencing-токена, либо переноса в очередь с одним воркером.</li>
     </ul>
 
+    <h3>Готовое решение: пакет RedLock.net</h3>
+    <p>Писать кворум Redlock и таймер продления руками не нужно: для .NET есть пакет
+      <strong>RedLock.net</strong> (версия 2.3.2, поверх StackExchange.Redis). Фабрика
+      <code>RedLockFactory</code> держит соединения со всеми узлами и одна на приложение; лок берётся
+      <code>CreateLockAsync</code>, а продление TTL библиотека делает сама — внутренним таймером, пока лок
+      не освобождён или процесс не упал. Стенд <code>RedisProbe</code> (контейнеры <code>rl1</code>,
+      <code>rl2</code>, <code>rl3</code> на портах 7010–7012 из
+      <code>scripts/probe/redis/docker-compose.yml</code>) держит лок дольше его TTL и смотрит на ключ прямо
+      на узле:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using System.Net;                                      // DnsEndPoint — адрес узла кворума
+using RedLockNet;                                      // RedLockFactory, RedLockEndPoint
+using RedLockNet.SERedis;                              // фабрика поверх StackExchange.Redis
+using RedLockNet.SERedis.Configuration;                // RedLockEndPoint
+using StackExchange.Redis;                             // ConnectionMultiplexer — посмотреть ключ на узле
+
+var endPoints = new List&lt;RedLockEndPoint&gt;          // три независимых Redis, а не реплики одного
+{
+    new DnsEndPoint("localhost", 7010),                // узел rl1
+    new DnsEndPoint("localhost", 7011),                // узел rl2
+    new DnsEndPoint("localhost", 7012),                // узел rl3
+};
+using var factory = RedLockFactory.Create(endPoints);  // одна фабрика на приложение: держит соединения
+var expiry = TimeSpan.FromSeconds(2);                  // TTL лока на каждом узле
+
+await using var held = await factory.CreateLockAsync("job:nightly", expiry);  // взять лок
+Console.WriteLine($"первая реплика взяла: {held.IsAcquired}");  // True — большинство узлов «за»
+
+await using var second = await factory.CreateLockAsync("job:nightly", expiry,   // сосед пытается взять лок
+    TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(100));  // ждёт до 300 мс, повтор каждые 100 мс
+Console.WriteLine($"вторая реплика взяла: {second.IsAcquired}");  // False — лок занят
+
+await using var rl1 = await ConnectionMultiplexer.ConnectAsync("localhost:7010");   // смотрим узел 1
+var rl1Db = rl1.GetDatabase();                         // БД узла rl1
+await Task.Delay(50);                                  // дать ключу лечь на узел
+var keys = (string[])(await rl1Db.ExecuteAsync("KEYS", "redlock:*"))!;  // имя ключа от библиотеки
+Console.WriteLine($"ключи на rl1: {string.Join(", ", keys)}");  // redlock:job:nightly
+Console.WriteLine($"ttl на rl1 сразу: {rl1Db.KeyTimeToLive("redlock:job:nightly")}");  // ~2 с
+
+await Task.Delay(3500);                                // держим лок дольше TTL (2 с)
+Console.WriteLine($"через 3,5 с: ttl={rl1Db.KeyTimeToLive("redlock:job:nightly")}, держу={held.IsAcquired}");  // ключ продлён
+
+await using var third = await factory.CreateLockAsync("job:nightly", expiry,    // ещё одна попытка соседа
+    TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(100));  // после продления лока
+Console.WriteLine($"третья реплика через 3,5 с взяла: {third.IsAcquired}");  // False — продление работает
+
+await held.DisposeAsync();                             // отпустить лок до выхода из using
+await Task.Delay(100);                                 // дать команде удаления дойти до узла
+Console.WriteLine($"после Dispose: ключ есть={await rl1Db.KeyExistsAsync("redlock:job:nightly")}");  // ключа нет</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">первая реплика взяла: True
+вторая реплика взяла: False
+ключи на rl1: redlock:job:nightly
+ttl на rl1 сразу: 00:00:01.4430000
+через 3,5 с: ttl=00:00:01.9480000, держу=True
+третья реплика через 3,5 с взяла: False
+после Dispose: ключ есть=False</code></pre>
+    </div>
+    <p>Что видно из прогона: ключ на узле называется <code>redlock:job:nightly</code>; пока лок наш, TTL
+      обновляется — через 3,5 с при исходном TTL 2 с ключ жив (осталось 1,948 с), <code>held.IsAcquired</code>
+      по-прежнему <code>True</code>, и третья реплика лок не получила. После <code>DisposeAsync</code> ключ
+      удалён. Параметры <code>CreateLockAsync</code>: ресурс, срок жизни, сколько ждать освобождения и как часто
+      повторять попытку — последние два обязательны. Продление не отменяет предупреждения выше: если процесс
+      завис на паузе дольше TTL (GC, виртуалка), таймер не успеет продлить ключ, и лок достанется другому —
+      для инвариантов это по-прежнему не подходит, только идемпотентность и уникальные ограничения в БД.
+      Фабрику создают один раз на приложение и освобождают при остановке.</p>
+
     <div class="box gold">
       <span class="t">★ Что запомнить</span>
       <ul>
@@ -253,7 +321,7 @@ Console.WriteLine(await db.KeyTimeToLiveAsync("rl:user"));                      
 
     <div class="pager">
       <a href="rd06-operations-memory.html">← <span class="sp">Глава 6. Эксплуатация: память, eviction, персистентность и отказоустойчивость</span></a>
-      <a href="redis.html"><span class="sp">Оглавление</span> →</a>
+      <a href="rd08-pipelines-pubsub.html"><span class="sp">Глава 8. Пайплайны, транзакции и Pub/Sub</span> →</a>
     </div>
   </div>
 </div>

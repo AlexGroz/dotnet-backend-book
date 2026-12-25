@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 8 · Надёжная интеграция с БД: Transactional Outbox и идемпотентность</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="rabbitmq.html">← Оглавление</a>
+  <span class="booktitle">RabbitMQ</span>
+  <a href="mq09-masstransit.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">RabbitMQ · Часть V · Практика в .NET</div>
+    <h1>Глава 8. Надёжная интеграция с БД: Transactional Outbox и идемпотентность</h1>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Сервис пишет заказ в PostgreSQL и публикует событие в RabbitMQ. Где вы
+        потеряете событие или получите дубль и как этого не допустить?»</p>
+      <p><strong>Фокус ответа:</strong> событие пишется в таблицу outbox в той же транзакции, что и заказ;
+        отдельный воркер отправляет его с подтверждениями и помечает <code>sent_at</code>; потребитель
+        отсекает повторы через <code>processed_messages</code> в одной транзакции с эффектом.
+        <em>(Антипаттерн, на котором сыплются: «сначала опубликовать в RabbitMQ, потом записать в БД»)</em></p>
+    </div>
+    <p class="sublead">Сквозной стенд PostgreSQL 16 + RabbitMQ 3.13.7: заказ и строка outbox одной транзакцией,
+      воркер с <code>SELECT … FOR UPDATE SKIP LOCKED</code> и Publisher Confirms, потребитель с
+      <code>INSERT … ON CONFLICT DO NOTHING</code> и повторная доставка того же <code>MessageId</code>, которая
+      не применяет эффект второй раз. Код — на Npgsql 8.0.6 и RabbitMQ.Client 7.2.2.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Проблема: две системы и нет общей транзакции</h2>
+    <p>Заказ нужно сохранить в PostgreSQL и отправить событие в RabbitMQ. Общей транзакции у двух систем нет:
+      коммит в БД и запись в брокер — два независимых действия. Отсюда две классические поломки:</p>
+    <ul>
+      <li><strong>Сначала publish, потом INSERT.</strong> Упали между ними — событие в брокере есть, а заказа
+        в БД нет: потребитель обработает то, чего не существует.</li>
+      <li><strong>Сначала INSERT и коммит, потом publish.</strong> Упали между коммитом и публикацией — заказ
+        есть, события нет и уже никогда не будет.</li>
+    </ul>
+    <p><strong>Transactional Outbox</strong> убирает обе: рядом с бизнес-таблицей появляется таблица
+      исходящих сообщений, и заказ с событием пишутся <em>одной транзакцией</em> БД. Отправку делает отдельный
+      воркер: читает неотправленные строки, публикует, проставляет <code>sent_at</code>. Если процесс упал до
+      коммита — нет ни заказа, ни события; если после — оба лежат в БД, и воркер отправит событие, когда
+      поднимется. Схема стенда (<code>scripts/probe/OutboxMqProbe</code>, контейнеры <code>pg</code> и
+      <code>rmq</code> из <code>scripts/probe/rabbit/docker-compose.yml</code>):</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- бизнес-таблица: заказ
+CREATE TABLE orders (
+    id bigserial PRIMARY KEY,                 -- суррогатный ключ заказа
+    amount int NOT NULL,                      -- сумма
+    created_at timestamptz NOT NULL DEFAULT now()  -- когда создан
+);
+-- outbox: исходящие сообщения; пишутся в той же транзакции, что и заказ
+CREATE TABLE outbox (
+    id bigserial PRIMARY KEY,                 -- порядок отправки и пачки
+    message_id uuid NOT NULL UNIQUE,          -- ключ идемпотентности для потребителя
+    payload jsonb NOT NULL,                   -- что отправляем
+    sent_at timestamptz NULL,                 -- NULL — ещё не отправлено
+    created_at timestamptz NOT NULL DEFAULT now()  -- когда поставлено в очередь
+);
+-- отметки обработанных сообщений у потребителя
+CREATE TABLE processed_messages (
+    message_id uuid PRIMARY KEY,              -- MessageId из сообщения
+    processed_at timestamptz NOT NULL DEFAULT now()  -- когда обработали
+);
+-- эффект потребителя: отгрузка по заказу
+CREATE TABLE shipments (
+    order_id bigint PRIMARY KEY,              -- один заказ — одна отгрузка
+    amount int NOT NULL                       -- сумма
+);</code></pre>
+    </div>
+
+    <h2>Шаг 1: заказ и событие — одной транзакцией</h2>
+    <p>Одна транзакция охватывает <code>INSERT</code> в <code>orders</code> и <code>INSERT</code> в
+      <code>outbox</code>; <code>Commit</code> фиксирует оба — или ни одного. Публикации в RabbitMQ на этом шаге
+      нет вообще.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using Npgsql;                                          // NpgsqlConnection, NpgsqlCommand, NpgsqlDbType
+using NpgsqlTypes;                                     // NpgsqlDbType.Jsonb — тип параметра jsonb
+
+const string Db = "Host=localhost;Port=5432;Username=postgres;Password=postgres;Database=shop";  // pg
+await using var pg = new NpgsqlConnection(Db);         // соединение с PostgreSQL
+await pg.OpenAsync();                                  // открыть
+
+await using var tx = await pg.BeginTransactionAsync(); // одна транзакция на заказ и событие
+long orderId;                                          // id созданного заказа
+await using (var insOrder = new NpgsqlCommand(     // команда вставки заказа
+    "INSERT INTO orders (amount) VALUES (100) RETURNING id", pg, tx))   // бизнес-запись
+{
+    orderId = (long)(await insOrder.ExecuteScalarAsync())!;   // id заказа
+}
+var messageId = Guid.NewGuid();                        // ключ сообщения: по нему отличаем повтор
+var payload = $"{{\"order_id\":{orderId},\"amount\":100}}";  // событие: что произошло
+await using (var insOutbox = new NpgsqlCommand(    // команда вставки в outbox
+    "INSERT INTO outbox (message_id, payload) VALUES (@id, @payload)", pg, tx))  // строка outbox
+{
+    insOutbox.Parameters.AddWithValue("id", messageId);    // uuid — параметром
+    insOutbox.Parameters.Add(new NpgsqlParameter("payload", NpgsqlDbType.Jsonb) { Value = payload });  // jsonb
+    await insOutbox.ExecuteNonQueryAsync();            // вставка в outbox
+}
+await tx.CommitAsync();                                // коммитим обе записи вместе
+Console.WriteLine($"enqueue: order_id={orderId}, message_id={messageId}, payload={payload}");  // итог шага 1</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">enqueue: order_id=1, message_id=a8d1f43c-3640-491e-850e-a4e277c401aa, payload={"order_id":1,"amount":100}</code></pre>
+    </div>
+    <p>Что это даёт: если транзакция не закоммитилась, в <code>outbox</code> нет строки — и нечего отправлять;
+      если закоммитилась — заказ и событие есть в БД, и потерять событие уже нельзя: оно лежит на диске вместе
+      с заказом. Осталось его отправить — этим занимается воркер.</p>
+
+    <h2>Шаг 2: воркер — <code>FOR UPDATE SKIP LOCKED</code>, публикация с confirm, <code>sent_at</code></h2>
+    <p>Воркер забирает пачку неотправленных строк, публикует каждую в очередь <code>orders.events</code> и
+      проставляет <code>sent_at</code>. Два ключевых элемента: <code>FOR UPDATE SKIP LOCKED</code> — строки
+      блокируются на время транзакции, а соседний воркер пропускает уже занятые и берёт следующие (не ждёт и
+      не дублирует); канал создан с подтверждениями — <code>BasicPublishAsync</code> не вернётся, пока брокер
+      не подтвердит запись.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using System.Text;                                     // Encoding.UTF8 — JSON-тело в байты
+using Npgsql;                                          // NpgsqlConnection, NpgsqlCommand
+using RabbitMQ.Client;                                 // ConnectionFactory, IChannel, BasicProperties
+
+const string Db = "Host=localhost;Port=5432;Username=postgres;Password=postgres;Database=shop";  // pg
+await using var pg = new NpgsqlConnection(Db);         // PostgreSQL
+await pg.OpenAsync();                                  // открыть
+var factory = new ConnectionFactory { HostName = "localhost", UserName = "guest", Password = "guest" };  // фабрика AMQP
+await using var mq = await factory.CreateConnectionAsync();       // RabbitMQ
+await using var ch = await mq.CreateChannelAsync(new CreateChannelOptions(  // канал с подтверждениями
+    publisherConfirmationsEnabled: true,               // брокер подтверждает каждую публикацию
+    publisherConfirmationTrackingEnabled: true));      // BasicPublishAsync ждёт confirm
+await ch.QueueDeclareAsync("orders.events", durable: true, exclusive: false, autoDelete: false);  // очередь
+
+await using var tx = await pg.BeginTransactionAsync(); // транзакция на пачку
+var rows = new List&lt;(long Id, Guid MessageId, string Payload)&gt;();  // что забрали
+await using (var select = new NpgsqlCommand(        // выборка неотправленных строк
+    """
+    SELECT id, message_id, payload::text               -- payload отдаём текстом
+    FROM outbox
+    WHERE sent_at IS NULL                              -- только неотправленные
+    ORDER BY id
+    LIMIT 10                                           -- пачкой по 10
+    FOR UPDATE SKIP LOCKED                            -- чужие незакоммиченные строки пропускаем
+    """, pg, tx))
+{
+    await using var reader = await select.ExecuteReaderAsync();  // читаем выборку
+    while (await reader.ReadAsync())                   // построчно
+    {
+        rows.Add((reader.GetInt64(0), reader.GetGuid(1), reader.GetString(2)));  // id, message_id, payload
+    }
+}
+foreach (var row in rows)                              // публикуем каждую строку
+{
+    var props = new BasicProperties                    // свойства сообщения
+    {
+        Persistent = true,                             // сохранять на диск
+        ContentType = "application/json",              // тело — JSON
+        MessageId = row.MessageId.ToString(),          // ключ идемпотентности для потребителя
+    };
+    await ch.BasicPublishAsync(exchange: "", routingKey: "orders.events", mandatory: true,  // публикация
+        basicProperties: props, body: Encoding.UTF8.GetBytes(row.Payload));  // confirm дождались здесь
+    await using var mark = new NpgsqlCommand(         // отметка sent_at
+        "UPDATE outbox SET sent_at = now() WHERE id = @id", pg, tx);         // отметить отправленной
+    mark.Parameters.AddWithValue("id", row.Id);        // в той же транзакции
+    await mark.ExecuteNonQueryAsync();                 // UPDATE
+    Console.WriteLine($"worker: опубликовано message_id={row.MessageId}, sent_at проставлен");  // лог
+}
+await tx.CommitAsync();                                // confirm уже был — фиксируем отметки
+Console.WriteLine($"worker: пачка={rows.Count}");  // сколько строк в пачке</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">worker: опубликовано message_id=a8d1f43c-3640-491e-850e-a4e277c401aa, sent_at проставлен
+worker: пачка=1</code></pre>
+    </div>
+    <p>Порядок «сначала confirm, потом <code>sent_at</code> и коммит» — не случайность. Если процесс упадёт
+      после подтверждения брокером, но до коммита, строка останется с <code>sent_at IS NULL</code> и уйдёт
+      повторно: дубль лучше потери. Если бы мы, наоборот, коммитили <code>sent_at</code> до подтверждения,
+      падение между коммитом и confirm потеряло бы событие навсегда. Поэтому воркер обязан быть
+      «как минимум один раз», а разбираться с дублями — на стороне потребителя.</p>
+
+    <h2>Шаг 3: потребитель — <code>processed_messages</code> и <code>ON CONFLICT DO NOTHING</code></h2>
+    <p>Потребитель читает <code>orders.events</code> с ручным <code>ack</code> и делает две вещи в одной
+      транзакции: вставляет <code>MessageId</code> в <code>processed_messages</code> (<code>ON CONFLICT DO
+      NOTHING</code> — повтор не вставится) и, только если отметка вставилась (<code>inserted = 1</code>),
+      применяет эффект — вставляет отгрузку. <code>ack</code> — после коммита.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using System.Text;                                     // Encoding.UTF8 — тело в строку
+using System.Text.Json;                                // JsonDocument — разбор payload
+using Npgsql;                                          // NpgsqlConnection, NpgsqlCommand
+using RabbitMQ.Client;                                 // ConnectionFactory, IChannel
+
+const string Db = "Host=localhost;Port=5432;Username=postgres;Password=postgres;Database=shop";  // pg
+await using var pg = new NpgsqlConnection(Db);         // PostgreSQL
+await pg.OpenAsync();                                  // открыть
+var factory = new ConnectionFactory { HostName = "localhost", UserName = "guest", Password = "guest" };  // фабрика AMQP
+await using var mq = await factory.CreateConnectionAsync();       // RabbitMQ
+await using var ch = await mq.CreateChannelAsync();    // канал: только чтение, без confirm
+await ch.QueueDeclareAsync("orders.events", durable: true, exclusive: false, autoDelete: false);  // очередь
+await Task.Delay(200);                                 // дать публикациям дойти до очереди
+int got = 0, applied = 0, duplicates = 0;              // счётчики прохода
+while (true)                                           // пока очередь не опустеет
+{
+    var d = await ch.BasicGetAsync("orders.events", autoAck: false);  // ручной ack
+    if (d is null) break;                              // пусто — конец
+    got++;                                             // сколько получили
+    var messageId = Guid.Parse(d.BasicProperties.MessageId!);         // MessageId от продюсера
+    await using var tx = await pg.BeginTransactionAsync();            // отметка и эффект вместе
+    int inserted;                                      // 1 — новое, 0 — повтор
+    await using (var mark = new NpgsqlCommand(          // отметка MessageId
+        "INSERT INTO processed_messages (message_id) VALUES (@id) ON CONFLICT DO NOTHING", pg, tx))
+    {
+        mark.Parameters.AddWithValue("id", messageId); // ключ сообщения
+        inserted = await mark.ExecuteNonQueryAsync();  // число вставленных отметок
+    }
+    if (inserted == 1)                                 // новое сообщение — делаем эффект
+    {
+        var doc = JsonDocument.Parse(Encoding.UTF8.GetString(d.Body.Span)).RootElement;  // {"order_id":…}
+        await using var ship = new NpgsqlCommand(       // вставка отгрузки
+            "INSERT INTO shipments (order_id, amount) VALUES (@o, @a)", pg, tx);  // эффект: отгрузка
+        ship.Parameters.AddWithValue("o", doc.GetProperty("order_id").GetInt64());  // id заказа
+        ship.Parameters.AddWithValue("a", doc.GetProperty("amount").GetInt32());    // сумма
+        await ship.ExecuteNonQueryAsync();             // вставили отгрузку
+        applied++;                                     // счётчик применённых
+    }
+    else duplicates++;                                 // повтор: эффект не применяем
+    await tx.CommitAsync();                            // фиксируем отметку и эффект
+    await ch.BasicAckAsync(d.DeliveryTag, multiple: false);  // ack только после коммита
+    Console.WriteLine($"consume: message_id={messageId} inserted={inserted} → {(inserted == 1 ? "applied" : "duplicate")}");  // лог
+}
+Console.WriteLine($"consume: получено={got}, applied={applied}, duplicate={duplicates}");  // итог прохода</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">consume: message_id=a8d1f43c-3640-491e-850e-a4e277c401aa inserted=1 → applied
+consume: получено=1, applied=1, duplicate=0</code></pre>
+    </div>
+    <p>Теперь проверка на дубль: стенд публикует <em>то же самое сообщение</em> ещё раз — с тем же
+      <code>MessageId</code> и тем же телом (имитация повторной доставки после падения воркера между confirm и
+      коммитом, режим <code>redeliver</code>), и запускает потребителя второй раз. Затем — итоговые счётчики
+      таблиц.</p>
+    <div class="codewrap">
+      <pre><code class="language-text">redeliver: повторно отправлено message_id=a8d1f43c-3640-491e-850e-a4e277c401aa с тем же MessageId
+consume: message_id=a8d1f43c-3640-491e-850e-a4e277c401aa inserted=0 → duplicate
+consume: получено=1, applied=0, duplicate=1
+итог: orders=1, shipments=1, processed_messages=1, outbox_unsent=0</code></pre>
+    </div>
+    <p>Разбор: второе сообщение дошло до обработчика, но <code>INSERT … ON CONFLICT DO NOTHING</code> вернул
+      <code>0</code> — отметка уже есть, эффект не применяется: <code>shipments = 1</code>, а не 2. При этом
+      сообщение всё равно подтверждено <code>ack</code> — иначе брокер присылал бы его снова и снова.
+      <code>orders = 1</code>, <code>outbox_unsent = 0</code> — заказ один, всё из outbox отправлено.</p>
+    <div class="box note">
+      <span class="t">Почему отметка и эффект — в одной транзакции</span>
+      <p>Если вставка отгрузки упадёт, транзакция откатится вместе с отметкой в <code>processed_messages</code>:
+        сообщение не подтверждено, придёт снова, и эффект будет применён с первой успешной попытки. Если же
+        сначала закоммитить отметку, а потом упасть на эффекте — сообщение считается обработанным, а отгрузки
+        нет: потеря. Поэтому <code>INSERT</code> в <code>processed_messages</code>, эффект и <code>Commit</code> —
+        одна транзакция, и только после неё <code>BasicAckAsync</code>. Тот же приём на уровне обработчика уже
+        показан в главе 3 — здесь он собран целиком, с PostgreSQL и сквозным прогоном.</p>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>Общей транзакции у PostgreSQL и RabbitMQ нет: publish → INSERT теряет заказ или даёт событие без
+          заказа, INSERT → publish теряет событие при падении между ними.</li>
+        <li>Outbox: заказ и строка <code>outbox</code> пишутся одной транзакцией БД — после коммита событие
+          уже не потерять (в прогоне <code>order_id=1</code>, <code>message_id=a8d1f43c-…</code>).</li>
+        <li>Воркер: <code>SELECT … FOR UPDATE SKIP LOCKED LIMIT 10</code>, публикация с подтверждениями,
+          <code>sent_at</code> — после confirm. Порядок «confirm → sent_at → commit» даёт «как минимум один
+          раз».</li>
+        <li>Потребитель: <code>processed_messages</code> + <code>INSERT … ON CONFLICT DO NOTHING</code> в одной
+          транзакции с эффектом; <code>BasicAckAsync</code> — после коммита.</li>
+        <li>Повторная доставка того же <code>MessageId</code>: <code>inserted=0</code> → <code>duplicate</code>,
+          эффект не применён, <code>shipments=1</code>, <code>processed_messages=1</code>.</li>
+        <li>Отметка и эффект в разных транзакциях — падение между ними даёт либо потерю, либо повторный
+          эффект; они должны коммититься вместе.</li>
+      </ul>
+    </div>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Что такое Transactional Outbox и какую проблему он решает?»</strong> — событие пишется в
+        таблицу рядом с бизнес-данными в той же транзакции БД; отдельный воркер отправляет его в брокер, поэтому
+        нет ни потери события, ни события без заказа.</li>
+      <li><strong>«Зачем воркеру <code>FOR UPDATE SKIP LOCKED</code>?»</strong> — строки блокируются на время
+        транзакции, а соседний воркер занятые строки пропускает и берёт следующие: параллельные воркеры не
+        дублируют строки и не ждут друг друга.</li>
+      <li><strong>«Почему <code>sent_at</code> проставляется после подтверждения публикации?»</strong> — иначе
+        падение между коммитом и публикацией потеряло бы событие навсегда; при обратном порядке возможен дубль,
+        который отсекает потребитель.</li>
+      <li><strong>«Как потребитель отсекает повторную доставку?»</strong> — вставляет <code>MessageId</code> в
+        <code>processed_messages</code> с <code>ON CONFLICT DO NOTHING</code> в одной транзакции с эффектом и
+        применяет эффект только при <code>inserted = 1</code>.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Сервис коммитит заказ в PostgreSQL и только потом публикует событие. Как сделать, чтобы
+        события не терялись?»</strong> <span class="tag lead">Middle</span> — добавить таблицу <code>outbox</code>
+        и писать её в той же транзакции, что и заказ; воркер читает неотправленные строки, публикует с
+        подтверждениями и проставляет <code>sent_at</code>.
+        <br><em>Добивка:</em> «а если воркер упал после публикации, но до коммита <code>sent_at</code>?» —
+        строка останется неотправленной и уйдёт повторно; дубль отсечёт потребитель.</li>
+      <li><strong>«В outbox 100 000 строк. Как разгрести их несколькими экземплярами воркера?»</strong>
+        <span class="tag lead">Middle</span> — каждый воркер берёт пачку <code>LIMIT 10</code> с
+        <code>FOR UPDATE SKIP LOCKED</code>: занятые строки пропускаются, работу делят без координации.
+        <br><em>Добивка:</em> «почему не <code>FOR UPDATE</code> без <code>SKIP LOCKED</code>?» — второй воркер
+        встал бы в ожидание блокировки вместо того, чтобы брать следующие строки.</li>
+      <li><strong>«Одно и то же сообщение доставлено дважды. Что произойдёт с эффектом и почему?»</strong>
+        <span class="tag core">Senior</span> — первый раз <code>inserted=1</code> → <code>applied</code>,
+        эффект выполнен; второй раз <code>inserted=0</code> → <code>duplicate</code>, эффект не применяется;
+        <code>shipments = 1</code>, <code>processed_messages = 1</code>, сообщение всё равно подтверждено.
+        <br><em>Добивка:</em> «что будет, если отметку закоммитить отдельно от эффекта?» — падение между ними
+        даст сообщение «обработанным» без эффекта — потеря; поэтому отметка, эффект и коммит — одна
+        транзакция.</li>
+      <li><strong>«Можно ли просто проставлять <code>sent_at</code> до публикации, чтобы не было дублей?»</strong>
+        <span class="tag core">Senior</span> — нет: падение между коммитом <code>sent_at</code> и публикацией
+        потеряет событие навсегда; выбран вариант «как минимум один раз» с повторной отправкой.
+        <br><em>Добивка:</em> «чем тогда платим за этот выбор?» — дублями, которые должен переживать
+        идемпотентный потребитель (<code>processed_messages</code> + <code>ON CONFLICT DO NOTHING</code>).</li>
+    </ol>
+
+    <div class="pager">
+      <a href="mq07-troubleshooting.html">← <span class="sp">Глава 7. Диагностика аварий и эксплуатация в продакшене</span></a>
+      <a href="mq09-masstransit.html"><span class="sp">Глава 9. MassTransit поверх RabbitMQ: топология, повторы и встроенный Outbox</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>

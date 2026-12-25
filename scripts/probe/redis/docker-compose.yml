@@ -1,0 +1,23 @@
+# Redis-стенд глав rd07/rd08: один Redis 7.4.12 (глава 8) и три независимых узла для Redlock (глава 7).
+# Запуск: docker compose -f scripts/probe/redis/docker-compose.yml up -d
+# Порты: 6379 — одиночный Redis; 7010–7012 — три независимых узла для кворума Redlock.
+services:
+  rds:                                # основной узел: пайплайны, транзакции, Pub/Sub
+    image: redis:7.4.12               # та же версия, что в тексте глав
+    container_name: rds               # фиксированное имя: docker exec rds redis-cli …
+    ports: ["6379:6379"]              # порт наружу для клиента .NET
+
+  rl1:                                # узел 1 кворума Redlock
+    image: redis:7.4.12               # независимый экземпляр, не реплика rds
+    container_name: rl1               # имя для redis-cli
+    ports: ["7010:6379"]              # порт наружу: localhost:7010
+
+  rl2:                                # узел 2 кворума Redlock
+    image: redis:7.4.12               # тот же образ
+    container_name: rl2               # имя для redis-cli
+    ports: ["7011:6379"]              # порт наружу: localhost:7011
+
+  rl3:                                # узел 3 кворума Redlock
+    image: redis:7.4.12               # тот же образ
+    container_name: rl3               # имя для redis-cli
+    ports: ["7012:6379"]              # порт наружу: localhost:7012

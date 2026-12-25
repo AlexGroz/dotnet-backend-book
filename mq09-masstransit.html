@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 9 · MassTransit поверх RabbitMQ: топология, повторы и встроенный Outbox</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="rabbitmq.html">← Оглавление</a>
+  <span class="booktitle">RabbitMQ</span>
+  <a href="kafka.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">RabbitMQ · Часть V · Практика в .NET</div>
+    <h1>Глава 9. MassTransit поверх RabbitMQ: топология, повторы и встроенный Outbox</h1>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Подключили MassTransit к RabbitMQ, а в брокере появились обменники и очереди,
+        которых вы не создавали, и очередь <code>Failing_error</code>. Откуда они и что с ними делать?»</p>
+      <p><strong>Фокус ответа:</strong> MassTransit строит топологию сам — обменник на тип сообщения, обменник и
+        очередь на эндпоинт, привязки между ними; после исчерпания <code>UseMessageRetry</code> сообщение уходит
+        в очередь <code>*_error</code> с заголовками <code>MT-Fault-*</code> без ручного DLX.
+        <em>(Антипаттерн, на котором сыплются: «MassTransit просто кладёт сообщения в очередь — остальное
+        магия»)</em></p>
+    </div>
+    <p class="sublead">Минимальное приложение на MassTransit.RabbitMQ: <code>AddMassTransit</code>,
+      <code>UsingRabbitMq</code>, <code>ConfigureEndpoints</code>; что именно появилось в брокере по
+      <code>rabbitmqctl list_exchanges</code>, <code>list_queues</code> и <code>list_bindings</code>; падающий
+      консьюмер, <code>UseMessageRetry</code> и очередь <code>Failing_error</code> с заголовками
+      <code>MT-Fault-*</code>; встроенный EF Outbox как замена самописному из главы 8. Прогон на RabbitMQ
+      3.13.7 и MassTransit 8.5.12.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Минимальное приложение: публикация и потребитель</h2>
+    <p>MassTransit — надстройка над транспортным клиентом: транспорт для RabbitMQ ставится пакетом
+      <code>MassTransit.RabbitMQ</code> (здесь 8.5.12, внутри тот же <code>RabbitMQ.Client</code> 7.2.2).
+      Приложение описывает потребителей и контракты, а топологию, сериализацию, повторы и разбор ошибок берёт
+      на себя. Стенд — проект <code>scripts/probe/MassTransitProbe</code>, контейнер <code>rmq</code> из
+      <code>scripts/probe/rabbit/docker-compose.yml</code>. Код целиком:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using MassTransit;                                      // AddMassTransit, IBus, IConsumer, UseMessageRetry
+using MassTransitProbe;                                 // контракт OrderPlaced и OrderConsumer
+using Microsoft.Extensions.DependencyInjection;        // GetRequiredService для IBus
+using Microsoft.Extensions.Hosting;                     // Host
+
+var builder = Host.CreateApplicationBuilder();          // хост с DI
+builder.Services.AddMassTransit(x =>                    // регистрация MassTransit
+{
+    x.AddConsumer&lt;OrderConsumer&gt;();                     // потребитель события
+    x.UsingRabbitMq((context, cfg) =>                   // транспорт — RabbitMQ
+    {
+        cfg.Host("localhost", "/", h => { h.Username("guest"); h.Password("guest"); });  // локальный rmq
+        cfg.UseMessageRetry(r => r.Immediate(2));       // 3 попытки: первая и 2 повтора подряд
+        cfg.ConfigureEndpoints(context);                // очереди и обменники по потребителям
+    });
+});
+using var host = builder.Build();                       // собрать хост
+await host.StartAsync();                                // старт: MassTransit создаёт топологию
+var bus = host.Services.GetRequiredService&lt;IBus&gt;();     // шина
+await bus.Publish(new OrderPlaced(Guid.NewGuid(), 100));// опубликовать событие
+Console.WriteLine("publish: OrderPlaced отправлен");    // отметка о публикации
+await Task.Delay(2000);                                 // ждём обработку
+await host.StopAsync();                                 // остановка хоста
+
+namespace MassTransitProbe                              // пространство имён: из него MassTransit строит URN типа
+{
+    public sealed class OrderConsumer : IConsumer&lt;OrderPlaced&gt;        // потребитель события
+    {
+        public Task Consume(ConsumeContext&lt;OrderPlaced&gt; context)      // вызывается на каждое сообщение
+        {
+            Console.WriteLine($"consumer: получил OrderPlaced id={context.Message.Id} amount={context.Message.Amount}");  // напечатать, что пришло
+            return Task.CompletedTask;                              // успешно обработали
+        }
+    }
+
+    public record OrderPlaced(Guid Id, int Amount);                 // контракт события
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">Configured endpoint Order, Consumer: MassTransitProbe.OrderConsumer
+Bus started: rabbitmq://localhost/
+publish: OrderPlaced отправлен
+consumer: получил OrderPlaced id=72ca588b-49eb-4ea5-82cb-ab3aeae29cde amount=100</code></pre>
+    </div>
+    <p>Строки лога MassTransit <code>Configured endpoint Order, Consumer: MassTransitProbe.OrderConsumer</code> и
+      <code>Bus started: rabbitmq://localhost/</code> — уже подсказка про топологию: у потребителя появился
+      эндпоинт с именем <code>Order</code>, а публикация идёт через шину. Дальше смотрим, что MassTransit
+      создал в брокере.</p>
+    <div class="box warn">
+      <span class="t">Тип сообщения обязан быть в пространстве имён</span>
+      <p>Если объявить контракт в глобальном пространстве имён, MassTransit падает ещё до публикации:
+        <code>System.ArgumentException: Messages types must have a valid namespace: OrderPlaced (Parameter 'T')</code>
+        (проверено запуском). Причина в том, что имя типа сообщения строится из пространства имён и имени типа —
+        это видно и в имени обменника (<code>MassTransitProbe:OrderPlaced</code> ниже).</p>
+    </div>
+
+    <h2>Топология, которую MassTransit создал сам</h2>
+    <p>После запуска примера смотрим в брокер теми же командами, что и в главах 4–7:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># обменники: какие MassTransit создал для одного потребителя и одного события
+docker exec rmq rabbitmqctl list_exchanges -p / name type
+# name                          type
+#                               direct       ← default exchange (глава 1)
+# Order                         fanout       ← обменник эндпоинта потребителя OrderConsumer
+# MassTransitProbe:OrderPlaced  fanout       ← обменник типа сообщения OrderPlaced
+# очереди
+docker exec rmq rabbitmqctl list_queues -p / name durable messages
+# name   durable  messages
+# Order  true     0
+# привязки: что к чему привязано
+docker exec rmq rabbitmqctl list_bindings -p / source_name source_kind destination_name destination_kind routing_key
+# source_name                   source_kind  destination_name  destination_kind  routing_key
+#                               exchange     Order             queue             Order
+# MassTransitProbe:OrderPlaced  exchange     Order             exchange
+# Order                         exchange     Order             queue</code></pre>
+    </div>
+    <table>
+      <thead><tr><th>Что в брокере</th><th>Кто это создал</th></tr></thead>
+      <tbody>
+        <tr><td><code>MassTransitProbe:OrderPlaced</code> (fanout)</td><td>обменник <strong>типа
+          сообщения</strong>: пространство имён и имя типа через двоеточие. Сюда приходит
+          <code>Publish</code></td></tr>
+        <tr><td><code>Order</code> (fanout)</td><td>обменник <strong>эндпоинта</strong> потребителя
+          <code>OrderConsumer</code> — имя <code>Order</code> MassTransit напечатал в логе
+          (<code>Configured endpoint Order, Consumer: MassTransitProbe.OrderConsumer</code>)</td></tr>
+        <tr><td><code>Order</code> (queue, durable)</td><td>очередь эндпоинта, из которой читает
+          потребитель</td></tr>
+        <tr><td>Привязки</td><td>обменник типа → обменник эндпоинта → очередь; плюс default exchange →
+          очередь. Публикатору достаточно знать только тип сообщения</td></tr>
+      </tbody>
+    </table>
+    <p>Отсюда главный вывод про MassTransit: он не «кладёт сообщение в очередь по имени», а строит
+      <em>топологию из типов</em>. <code>Publish</code> уходит в обменник типа сообщения; тот через привязки
+      доходит до обменников и очередей тех потребителей, кто на этот тип подписан. Поэтому в коде нет имён
+      очередей — только контракты и потребители; но и в брокере теперь есть сущности, которых вы не объявляли
+      руками, и при разборе аварий (глава 7) смотреть надо на них.</p>
+
+    <h2>Повторы: <code>UseMessageRetry</code> и очередь <code>*_error</code></h2>
+    <p>Продолжаем тот же пример, но меняем потребителя на такой, который всегда бросает исключение, и смотрим,
+      что сделает MassTransit. В конфигурации по-прежнему <code>cfg.UseMessageRetry(r =&gt; r.Immediate(2))</code> —
+      первая попытка и два повтора подряд, всего три вызова:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class FailingConsumer : IConsumer&lt;OrderPlaced&gt;      // потребитель, который всегда падает
+{
+    private static int _attempts;                                 // номер попытки в этом процессе
+    public Task Consume(ConsumeContext&lt;OrderPlaced&gt; context)       // каждый повтор — новый вызов Consume
+    {
+        int attempt = Interlocked.Increment(ref _attempts);        // считаем попытки
+        Console.WriteLine($"failing-consumer: попытка {attempt} → бросаем исключение");  // видно все попытки
+        throw new InvalidOperationException("обработчик всегда падает (стенд)");  // исключение → повтор → error
+    }
+}</code></pre>
+    </div>
+    <p>В регистрации меняется одна строка — <code>x.AddConsumer&lt;FailingConsumer&gt;()</code>;
+      <code>UseMessageRetry</code> и <code>ConfigureEndpoints</code> — те же. После исчерпания трёх попыток
+      MassTransit сам создал очередь ошибок <code>Failing_error</code> и положил туда сообщение — никакого
+      dead-letter exchange в конфигурации не было. Смотрим брокер:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">publish: OrderPlaced отправлен
+failing-consumer: попытка 1 → бросаем исключение
+failing-consumer: попытка 2 → бросаем исключение
+failing-consumer: попытка 3 → бросаем исключение
+-- list_queues --
+Failing_error   true  1
+Failing         true  0
+-- list_exchanges --
+MassTransit:Fault                               fanout
+                                                direct
+MassTransit:Fault--MassTransitProbe:OrderPlaced--  fanout
+Failing                                         fanout
+Failing_error                                   fanout
+MassTransitProbe:OrderPlaced                    fanout</code></pre>
+    </div>
+    <p>Через <code>rabbitmqctl list_queues</code> видно главное: рабочая очередь <code>Failing</code> пуста,
+      а <code>Failing_error</code> содержит 1 сообщение. Рядом появились служебные обменники
+      <code>MassTransit:Fault</code> и <code>MassTransit:Fault--MassTransitProbe:OrderPlaced--</code> — их
+      MassTransit тоже создал сам. Читаем сообщение из <code>Failing_error</code> напрямую через
+      RabbitMQ.Client и печатаем его заголовки (стек-трейс в выводе пропущен — в заголовке
+      <code>MT-Fault-StackTrace</code> он занимает много строк):</p>
+    <div class="codewrap">
+      <pre><code class="language-text">faultread: queue=Failing_error
+faultread: MT-Fault-ConsumerType = MassTransitProbe.FailingConsumer
+faultread: MT-Fault-ExceptionType = System.InvalidOperationException
+faultread: MT-Fault-InputAddress = rabbitmq://localhost/Failing
+faultread: MT-Fault-Message = обработчик всегда падает (стенд)
+faultread: MT-Fault-MessageType = MassTransitProbe.OrderPlaced
+faultread: MT-Fault-RetryCount = 2
+faultread: MT-Fault-Timestamp = 2026-12-25T17:15:29.2933587Z
+faultread: MT-Host-MassTransitVersion = 8.5.12.0
+faultread: MT-Reason = fault</code></pre>
+    </div>
+    <p>Что говорят заголовки: <strong>какой потребитель</strong> упал (<code>MT-Fault-ConsumerType</code>),
+      <strong>какое исключение</strong> (<code>MT-Fault-ExceptionType</code>) и с каким
+      <strong>сообщением</strong>, <strong>из какой очереди</strong> пришло (<code>MT-Fault-InputAddress =
+      rabbitmq://localhost/Failing</code>), <strong>сколько было повторов</strong>
+      (<code>MT-Fault-RetryCount = 2</code> — две повторные попытки после первой) и <strong>причина</strong>
+      (<code>MT-Reason = fault</code>). Версия MassTransit — в <code>MT-Host-MassTransitVersion</code>.</p>
+    <p>Практические следствия: <code>UseMessageRetry</code> действует на эндпоинты, а <code>*_error</code> —
+      обычная очередь, которую нужно кому-то разбирать: вернуть сообщения в работу shovel'ом (глава 7), повесить
+      на неё отдельного потребителя-разборщика или хотя бы следить за <code>messages</code> в
+      <code>list_queues</code>. <code>Immediate(2)</code> в примере — повторы без паузы; политику интервалов
+      выбирают под причину сбоя, но лимит повторов и очередь ошибок MassTransit делает за вас.</p>
+
+    <h2>Встроенный EF Outbox вместо самописного</h2>
+    <p>В главе 8 outbox, воркер с <code>FOR UPDATE SKIP LOCKED</code> и таблица <code>processed_messages</code>
+      написаны руками — полезно понимать, как это устроено. В проекте на EF Core ту же работу делает встроенный
+      outbox MassTransit: пакет <code>MassTransit.EntityFrameworkCore</code> (8.5.12) добавляет
+      <code>AddEntityFrameworkOutbox&lt;TDbContext&gt;()</code> — пять строк конфигурации вместо своего воркера.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using MassTransit;                                     // AddMassTransit, AddEntityFrameworkOutbox
+using Microsoft.EntityFrameworkCore;                   // AddDbContext, DbContext, UseNpgsql
+using Microsoft.Extensions.DependencyInjection;        // IServiceCollection
+
+static void ConfigureOutbox(IServiceCollection services)  // конфигурация встроенного EF Outbox
+{
+    services.AddDbContext&lt;ShopDbContext&gt;(o =&gt;          // контекст EF Core поверх PostgreSQL
+        o.UseNpgsql("Host=localhost;Database=shop;Username=postgres;Password=postgres"));  // строка подключения
+    services.AddMassTransit(x =&gt;                       // MassTransit поверх того же контекста
+    {
+        x.AddEntityFrameworkOutbox&lt;ShopDbContext&gt;(o =&gt; // встроенный transactional outbox
+        {
+            o.UsePostgres();                           // диалект SQL для PostgreSQL
+            o.UseBusOutbox();                          // Publish пишет в outbox в транзакции бизнес-кода
+        });
+        x.UsingRabbitMq((context, cfg) =&gt; cfg.ConfigureEndpoints(context));  // транспорт и эндпоинты
+    });
+}
+
+public sealed class ShopDbContext(DbContextOptions&lt;ShopDbContext&gt; options) : DbContext(options);  // контекст для outbox</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">outbox-config: сервисов в контейнере=49</code></pre>
+    </div>
+    <p>Что проверено, а что нет: конфигурация собрана и зарегистрирована в DI (в контейнере оказалось 49
+      сервисов — это вывод <code>outbox-config</code>), брокер и база при этом не поднимались, доставка через
+      встроенный outbox в этом прогоне не проверялась — поведение описано по XML-документации пакета
+      <code>MassTransit.EntityFrameworkCore</code> 8.5.12 и по именам его методов. Из документации видно, что
+      <code>AddEntityFrameworkOutbox</code> работает с сущностями <code>OutboxMessage</code>,
+      <code>OutboxState</code> и <code>InboxState</code> (в пакете есть методы
+      <code>AddOutboxMessageEntity</code>, <code>AddOutboxStateEntity</code>, <code>AddInboxStateEntity</code>):
+      входящие сообщения MassTransit тоже умеет дедуплицировать через <code>InboxState</code>. Смысл тот же,
+      что в главе 8: <code>Publish</code> внутри транзакции EF Core сначала пишет сообщение в таблицы outbox, а
+      в брокер его доставляет отдельный цикл MassTransit — без вашего <code>SELECT … FOR UPDATE SKIP LOCKED</code>.
+      Гарантии при этом те же: «как минимум один раз», очередь <code>*_error</code> и заголовки
+      <code>MT-Fault-*</code> остаются на месте — их всё равно надо кому-то разбирать.</p>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>MassTransit строит топологию из типов: обменник сообщения <code>MassTransitProbe:OrderPlaced</code>
+          (fanout) → обменник эндпоинта <code>Order</code> (fanout) → очередь <code>Order</code> (durable). В
+          коде — только контракт и потребитель, имён очередей нет.</li>
+        <li>Контракт обязан быть в пространстве имён: без него публикация падает с
+          <code>ArgumentException: Messages types must have a valid namespace</code>.</li>
+        <li><code>UseMessageRetry(r =&gt; r.Immediate(2))</code> — три вызова <code>Consume</code>; после
+          исчерпания MassTransit сам создаёт очередь <code>*_error</code> (<code>Failing_error</code>, 1
+          сообщение) и служебные обменники <code>MassTransit:Fault</code> /
+          <code>MassTransit:Fault--MassTransitProbe:OrderPlaced--</code>.</li>
+        <li>Заголовки сообщения в <code>*_error</code>: <code>MT-Fault-ConsumerType</code>,
+          <code>MT-Fault-ExceptionType</code>, <code>MT-Fault-Message</code>, <code>MT-Fault-MessageType</code>,
+          <code>MT-Fault-InputAddress</code>, <code>MT-Fault-RetryCount</code> (= 2),
+          <code>MT-Fault-Timestamp</code>, <code>MT-Reason = fault</code>,
+          <code>MT-Host-MassTransitVersion</code> (8.5.12.0).</li>
+        <li><code>*_error</code> — обычная очередь: разбирать её нужно (shovel из главы 7, отдельный
+          потребитель, метрики по <code>list_queues</code>).</li>
+        <li>Встроенный EF Outbox: <code>AddEntityFrameworkOutbox&lt;DbContext&gt;()</code>,
+          <code>UsePostgres()</code>, <code>UseBusOutbox()</code>; сущности <code>OutboxMessage</code>,
+          <code>OutboxState</code>, <code>InboxState</code>. В прогоне проверена регистрация (49 сервисов),
+          доставка через него не запускалась.</li>
+      </ul>
+    </div>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Какие сущности MassTransit создаёт в RabbitMQ для одного потребителя и одного
+        события?»</strong> — обменник типа сообщения (<code>MassTransitProbe:OrderPlaced</code>, fanout), обменник
+        эндпоинта (<code>Order</code>, fanout), очередь эндпоинта (<code>Order</code>, durable) и привязки между
+        ними.</li>
+      <li><strong>«Куда попадёт сообщение, если потребитель упал после всех повторов?»</strong> — в очередь
+        <code>*_error</code> (<code>Failing_error</code>) с заголовками <code>MT-Fault-*</code>; вручную
+        dead-letter exchange настраивать не нужно.</li>
+      <li><strong>«Что означает <code>MT-Fault-RetryCount = 2</code> при <code>Immediate(2)</code>?»</strong> —
+        две повторные попытки после первой, всего три вызова <code>Consume</code>.</li>
+      <li><strong>«Что даёт <code>AddEntityFrameworkOutbox&lt;TDbContext&gt;()</code> с
+        <code>UseBusOutbox()</code>?»</strong> — <code>Publish</code> внутри транзакции EF Core пишет сообщение в
+        таблицы outbox (<code>OutboxMessage</code>, <code>OutboxState</code>, <code>InboxState</code>), а доставку
+        в брокер делает MassTransit — без самописного воркера.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«<code>Publish(OrderPlaced)</code> — в каком обменнике искать сообщение и почему не сразу в
+        очереди?»</strong> <span class="tag lead">Middle</span> — в обменнике типа
+        <code>MassTransitProbe:OrderPlaced</code> (fanout); он привязан к обменнику эндпоинта <code>Order</code>,
+        а тот — к очереди <code>Order</code>; в коде имя очереди не задаётся.
+        <br><em>Добивка:</em> «как узнать имя очереди потребителя?» — из лога
+        <code>Configured endpoint Order, Consumer: MassTransitProbe.OrderConsumer</code> или из
+        <code>list_bindings</code>.</li>
+      <li><strong>«Консьюмер всегда падает. Что настроить, чтобы сообщения не терялись, и что появится в
+        брокере?»</strong> <span class="tag lead">Middle</span> — <code>UseMessageRetry</code>; с
+        <code>Immediate(2)</code> будет три попытки, после — очередь <code>Failing_error</code> с одним
+        сообщением; разбирать её нужно отдельно.
+        <br><em>Добивка:</em> «как вернуть сообщения из <code>Failing_error</code> в работу?» — динамическим
+        shovel <code>src-queue = Failing_error</code>, <code>dest-queue = Failing</code> (глава 7).</li>
+      <li><strong>«В брокере появились обменники <code>MassTransit:Fault</code> и
+        <code>MassTransit:Fault--MassTransitProbe:OrderPlaced--</code>. Что это?»</strong>
+        <span class="tag core">Senior</span> — служебные обменники MassTransit для сообщений об ошибках; они
+        созданы автоматически и сопровождают очередь <code>*_error</code>, удалять их не нужно.
+        <br><em>Добивка:</em> «какие заголовки у сообщения в <code>Failing_error</code>?» —
+        <code>MT-Fault-ConsumerType</code>, <code>MT-Fault-ExceptionType</code>, <code>MT-Fault-Message</code>,
+        <code>MT-Fault-MessageType</code>, <code>MT-Fault-InputAddress</code>,
+        <code>MT-Fault-RetryCount = 2</code>, <code>MT-Fault-Timestamp</code>, <code>MT-Reason = fault</code>,
+        <code>MT-Host-MassTransitVersion = 8.5.12.0</code>.</li>
+      <li><strong>«Чем встроенный EF Outbox отличается от самописного из главы 8?»</strong>
+        <span class="tag core">Senior</span> — смысл тот же (событие пишется в outbox в транзакции бизнес-кода,
+        доставляет отдельный цикл), но вместо своего воркера с <code>FOR UPDATE SKIP LOCKED</code> и своей
+        <code>processed_messages</code> — <code>AddEntityFrameworkOutbox&lt;TDbContext&gt;()</code>,
+        <code>UsePostgres()</code>, <code>UseBusOutbox()</code> и сущности <code>OutboxMessage</code>,
+        <code>OutboxState</code>, <code>InboxState</code>; в прогоне проверена регистрация (49 сервисов), а
+        доставка через него не запускалась.
+        <br><em>Добивка:</em> «что остаётся на вас?» — понимание гарантий «как минимум один раз» и разбор
+        очередей <code>*_error</code> с заголовками <code>MT-Fault-*</code>.</li>
+    </ol>
+
+    <div class="pager">
+      <a href="mq08-outbox-idempotency.html">← <span class="sp">Глава 8. Надёжная интеграция с БД: Transactional Outbox и идемпотентность</span></a>
+      <a href="rabbitmq.html"><span class="sp">Оглавление</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
