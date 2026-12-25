@@ -156,6 +156,39 @@ q.requeue left=0                            # ack во второй раз уб�
       <li><strong>Обработчик должен быть идемпотентным.</strong> Повторный <code>job-1</code> не должен списать
         деньги второй раз: проверяйте <code>MessageId</code> или уникальный ключ в БД.</li>
     </ul>
+    <p><strong>Как это делают в коде.</strong> Продюсер заполняет <code>MessageId</code> (глава 2) — по нему
+      потребитель отличает повтор. Минимальная схема — таблица обработанных сообщений с этим ключом (пример для
+      PostgreSQL):</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- таблица обработанных сообщений: ключ — MessageId от продюсера
+CREATE TABLE processed_messages (
+    message_id   text PRIMARY KEY,                    -- уникальный ключ: повтор с тем же MessageId не вставится
+    processed_at timestamptz NOT NULL DEFAULT now()   -- когда обработали: старые записи потом чистят
+);</code></pre>
+    </div>
+    <p>В обработчике отметка о <code>MessageId</code> и сама операция идут в одной транзакции: повтор упирается в
+      уникальный ключ и до списания не доходит.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// обработчик сообщения: отметка MessageId и списание — одной транзакцией
+await using var tx = await db.Database.BeginTransactionAsync(ct);        // одна транзакция на отметку и эффект
+// 1 — ключ наш, 0 — уже обрабатывали: вставка с ON CONFLICT DO NOTHING возвращает число строк
+var inserted = await db.Database.ExecuteSqlInterpolatedAsync(
+    $"INSERT INTO processed_messages (message_id) VALUES ({ea.BasicProperties.MessageId}) ON CONFLICT DO NOTHING", ct);
+if (inserted == 1)                                                       // сообщение новое — делаем эффект
+{
+    // списание — тот же db и та же транзакция
+    await db.Database.ExecuteSqlInterpolatedAsync(
+        $"UPDATE accounts SET balance = balance - {amount} WHERE id = {orderId}", ct);
+}
+await tx.CommitAsync(ct);                                                // фиксируем: на повторе транзакция пустая
+await ch.BasicAckAsync(ea.DeliveryTag, multiple: false);                 // подтверждаем и новое, и повтор</code></pre>
+    </div>
+    <p>Если транзакция не закоммитилась (ошибка в обработчике), откатится и отметка — сообщение придёт снова
+      (requeue или переподключение после сбоя) и обработается заново: это и есть «обработчик идемпотентен».
+      Повтор тоже подтверждают (<code>ack</code>), иначе брокер будет присылать его снова. Тот же приём с таблицей
+      входящих (<code>Inbox</code>) подробно разобран в .NET-разделе — <a href="ch37-outbox-idempotency.html">глава
+      37 «Надёжные интеграции: Transactional Outbox, идемпотентность и саги»</a>, а в «Микросервисах» —
+      <a href="ms05-idempotency.html">глава 5 «Идемпотентность: доставка повторяется»</a>.</p>
     <div class="box warn">
       <span class="t">Бесконечный requeue — это «отравленное» сообщение</span>
       <p>Если обработчик падает всегда, <code>requeue: true</code> превращает сообщение в вечный цикл: оно

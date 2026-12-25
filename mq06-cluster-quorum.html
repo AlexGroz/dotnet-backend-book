@@ -196,6 +196,32 @@ docker exec r3 rabbitmqctl list_queues name type messages messages_ready message
       (<code>r2</code> + <code>r3</code>), поэтому 200 сообщений уже переживут потерю любого из оставшихся
       узлов. Обратите внимание на цифры: <code>messages 700</code> — это 500 «до» плюс 200 «во время
       аварии».</p>
+    <p><strong>Как это выглядит в приложении.</strong> Подключение к одному узлу с портом из переменной окружения
+      — приём стенда: так видно, что публикация идёт через <code>r2</code>. В приложении перечисляют сразу все узлы
+      кластера: у <code>RabbitMQ.Client</code> 7.x для этого есть перегрузка
+      <code>CreateConnectionAsync(IEnumerable&lt;AmqpTcpEndpoint&gt;, …)</code> — клиент пробует адреса в случайном
+      порядке, пока кто-нибудь не ответит, и этот же список использует при переподключении:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using RabbitMQ.Client;                                              // ConnectionFactory, AmqpTcpEndpoint, CreateChannelOptions
+
+// Program.cs — все узлы кластера одним списком (порты стенда: r1 на 5672, r2 на 5673, r3 на 5674)
+AmqpTcpEndpoint[] endpoints =
+[
+    new("localhost", 5672),       // узел r1: имя хоста и AMQP-порт
+    new("localhost", 5673),       // узел r2
+    new("localhost", 5674),       // узел r3
+];
+var factory = new ConnectionFactory { UserName = "guest", Password = "guest" };  // учётка одна для всех узлов
+await using var conn = await factory.CreateConnectionAsync(endpoints);            // подключение к живому узлу из списка
+// канал с подтверждениями — тот же CreateChannelOptions, что в начале главы
+await using var ch = await conn.CreateChannelAsync(new CreateChannelOptions(
+    publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true));</code></pre>
+    </div>
+    <p>Проверено на этом кластере: один адрес упавшего узла даёт
+      <code>BrokerUnreachableException: None of the specified endpoints were reachable</code>, а список из трёх
+      адресов подключается к живому узлу; когда узел, с которым было соединение, убивают (<code>docker kill</code>),
+      клиент переподключается к другому адресу из списка (<code>RECOVERED -&gt; amqp://localhost:5673</code>), и
+      публикация с подтверждениями продолжает работать.</p>
     <div class="box warn">
       <span class="t">Статистика очередей обновляется не мгновенно</span>
       <p>Сразу после публикации <code>rabbitmqctl list_queues</code> может показать старое число
@@ -408,6 +434,15 @@ docker exec r1 rabbitmqctl list_queues name type state
           <td>восстановить связь; не перезапускать узлы по одному «вслепую»</td></tr>
       </tbody>
     </table>
+    <p><strong>А стоит ли писать всё это руками?</strong> В этой главе вся работа с брокером — список узлов,
+      объявление очередей, подтверждения, DLQ — написана на <code>RabbitMQ.Client</code> напрямую: так видно, что
+      именно делает клиент. В реальных .NET-проектах такую обвязку (топологию, сериализацию, повторы, outbox) часто
+      закрывают фреймворком уровня MassTransit: транспорт у него тот же <code>RabbitMQ.Client</code> (пакет
+      <code>MassTransit.RabbitMQ</code> 8.5.12 зависит от <code>RabbitMQ.Client</code> 7.2.2), а топология
+      (<code>ConfigureEndpoints</code>), повторы (<code>UseMessageRetry</code>) и outbox описываются конфигурацией;
+      сага на MassTransit разобрана в .NET-разделе, <a href="ch38-saga.html">глава 38</a>. Ручной
+      <code>RabbitMQ.Client</code> остаётся там, где нужна полная власть над топологией или не хочется лишней
+      зависимости.</p>
 
     <div class="box gold">
       <span class="t">★ Что запомнить</span>
