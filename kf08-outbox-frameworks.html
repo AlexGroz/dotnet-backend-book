@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 8 · Интеграция с БД и фреймворки: Outbox, CDC и обёртки над клиентом</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="kafka.html">← Оглавление</a>
+  <span class="booktitle">Kafka</span>
+  <a href="docker.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Kafka · Часть V · Практика в .NET</div>
+    <h1>Глава 8. Интеграция с БД и фреймворки: Outbox, CDC и обёртки над клиентом</h1>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Сервис пишет заказ в PostgreSQL и должен отправить событие в Kafka. Как не
+        потерять событие и сохранить порядок событий одного заказа?»</p>
+      <p><strong>Фокус ответа:</strong> Transactional Outbox — заказ и событие в одной транзакции БД, воркер с
+        <code>FOR UPDATE SKIP LOCKED</code> и ключом <code>AggregateId</code>; альтернатива — CDC через
+        Debezium; обёртка вроде KafkaFlow убирает ручной цикл <code>Consume</code>.
+        <em>(Антипаттерн, на котором сыплются: «сначала отправить в Kafka, потом записать в БД»)</em></p>
+    </div>
+    <p class="sublead">Сквозной стенд PostgreSQL 16 + Kafka 3.9.1: заказ и событие одной транзакцией, воркер с
+      <code>SELECT … FOR UPDATE SKIP LOCKED</code> и <code>EnableIdempotence</code>, ключ <code>AggregateId</code>
+      и порядок в партиции; альтернатива без самописного воркера — CDC через Debezium (разбор по документации,
+      без стенда); KafkaFlow 4.2.0 — DI, типизированный обработчик и встроенные middleware вместо ручного цикла.
+      Код — на Confluent.Kafka 2.16.0 и Npgsql 8.0.6.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Проблема: транзакция Kafka не покрывает PostgreSQL</h2>
+    <p>В главе 6 транзакция Kafka склеила запись в топики и коммит оффсетов в одно атомарное действие. Но
+      запись в <strong>PostgreSQL</strong> в неё не входит: база данных — внешняя система, и общей транзакции
+      у неё с брокером нет. Отсюда две классические поломки, если писать «в лоб»:</p>
+    <ul>
+      <li><strong>Сначала <code>ProduceAsync</code>, потом <code>INSERT</code>.</strong> Упали между ними —
+        событие в Kafka есть, а заказа в БД нет: потребитель обработает то, чего не существует.</li>
+      <li><strong>Сначала <code>INSERT</code> и коммит, потом <code>ProduceAsync</code>.</strong> Упали между
+        коммитом и отправкой — заказ есть, события нет и уже никогда не будет.</li>
+    </ul>
+    <p><strong>Transactional Outbox</strong> убирает обе: рядом с бизнес-таблицей появляется таблица исходящих
+      сообщений, и заказ с событием пишутся <em>одной транзакцией БД</em>. Отправку в Kafka делает отдельный
+      воркер: читает неотправленные строки, публикует, проставляет <code>sent_at</code>. Стенд —
+      <code>scripts/probe/kafka-outbox/docker-compose.yml</code> (брокер <code>kafka-outbox</code> на 29093 и
+      PostgreSQL <code>pg-outbox</code> на 5433), проект <code>scripts/probe/KafkaOutboxProbe</code>. Схема:</p>
+    <div class="codewrap">
+      <pre><code class="language-sql">-- бизнес-таблица: заказ
+CREATE TABLE orders (
+    id bigserial PRIMARY KEY,                 -- суррогатный ключ заказа
+    amount int NOT NULL,                      -- сумма
+    created_at timestamptz NOT NULL DEFAULT now()  -- когда создан
+);
+-- outbox: события, которые нужно отправить в Kafka
+CREATE TABLE outbox (
+    id bigserial PRIMARY KEY,                 -- порядок событий
+    aggregate_id text NOT NULL,               -- id заказа: он же ключ сообщения и партиции
+    payload jsonb NOT NULL,                   -- событие целиком
+    sent_at timestamptz NULL,                 -- NULL — ещё не отправлено
+    created_at timestamptz NOT NULL DEFAULT now()  -- когда поставлено в очередь
+);</code></pre>
+    </div>
+
+    <h2>Шаг 1: заказы и события — одной транзакцией БД</h2>
+    <p>В одной транзакции создаются два заказа и три события: у <code>order-1</code> два события
+      (<code>OrderCreated</code> и <code>OrderPaid</code>), у <code>order-2</code> — одно. В Kafka на этом шаге
+      ничего не отправляется.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using Npgsql;                                          // NpgsqlConnection, NpgsqlCommand
+using NpgsqlTypes;                                     // NpgsqlDbType.Jsonb — тип параметра jsonb
+
+const string Db = "Host=localhost;Port=5433;Username=postgres;Password=postgres;Database=shop";  // pg-outbox
+await using var pg = new NpgsqlConnection(Db);         // соединение с PostgreSQL
+await pg.OpenAsync();                                  // открыть
+
+await using var tx = await pg.BeginTransactionAsync(); // одна транзакция на заказы и события
+long id1, id2;                                         // id созданных заказов
+await using (var ins = new NpgsqlCommand("INSERT INTO orders (amount) VALUES (100), (70) RETURNING id", pg, tx))  // заказ + id
+await using (var r = await ins.ExecuteReaderAsync())   // читаем id двух строк
+{
+    await r.ReadAsync(); id1 = r.GetInt64(0);          // id первого заказа
+    await r.ReadAsync(); id2 = r.GetInt64(0);          // id второго заказа
+}
+var events = new (string Aggregate, string Payload)[]  // два события для order-1, одно для order-2
+{
+    ($"order-{id1}", $"{{\"event\":\"OrderCreated\",\"order_id\":{id1},\"amount\":100}}"),  // order-1 создан
+    ($"order-{id1}", $"{{\"event\":\"OrderPaid\",\"order_id\":{id1},\"amount\":100}}"),     // order-1 оплачен
+    ($"order-{id2}", $"{{\"event\":\"OrderCreated\",\"order_id\":{id2},\"amount\":70}}"),   // order-2 создан
+};
+foreach (var e in events)                              // три строки outbox в той же транзакции
+{
+    await using var insOutbox = new NpgsqlCommand(  // строка outbox
+        "INSERT INTO outbox (aggregate_id, payload) VALUES (@a, @p)", pg, tx);  // строка outbox
+    insOutbox.Parameters.AddWithValue("a", e.Aggregate);                     // ключ партиции
+    insOutbox.Parameters.Add(new NpgsqlParameter("p", NpgsqlDbType.Jsonb) { Value = e.Payload });  // jsonb
+    await insOutbox.ExecuteNonQueryAsync();            // вставка
+}
+await tx.CommitAsync();                                // коммитим заказы и outbox вместе
+Console.WriteLine($"enqueue: orders=2 (id={id1},{id2}), outbox=3");         // итог шага
+Console.WriteLine($"enqueue: keys={events[0].Aggregate}, {events[1].Aggregate}, {events[2].Aggregate}");  // ключи</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">enqueue: orders=2 (id=1,2), outbox=3
+enqueue: keys=order-1, order-1, order-2</code></pre>
+    </div>
+    <p>Что это даёт: упали до <code>Commit</code> — в базе нет ни заказов, ни событий; закоммитили — заказы и
+      события лежат на диске вместе, и потерять событие уже нельзя. Отправкой занимается воркер.</p>
+
+    <h2>Шаг 2: воркер — <code>FOR UPDATE SKIP LOCKED</code> и ключ <code>AggregateId</code></h2>
+    <p>Воркер забирает пачку неотправленных строк, публикует каждую в топик <code>orders.events</code> (3
+      партиции, создан заранее — в стенде автосоздание топиков выключено) и проставляет <code>sent_at</code>. Два
+      ключевых элемента: <code>FOR UPDATE SKIP LOCKED</code> — строки блокируются на время транзакции, а соседний
+      воркер занятые пропускает и берёт следующие; <code>Key = aggregate_id</code> — одинаковый ключ у событий
+      одного заказа означает одну и ту же партицию, а в партиции Kafka порядок сохраняется.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using Confluent.Kafka;                                 // ProducerConfig, ProducerBuilder, Message
+using Npgsql;                                          // NpgsqlConnection, NpgsqlCommand
+
+const string Db = "Host=localhost;Port=5433;Username=postgres;Password=postgres;Database=shop";  // pg-outbox
+const string Brokers = "localhost:29093";              // брокер стенда kafka-outbox
+const string Topic = "orders.events";                  // топик событий (3 партиции, создан заранее)
+await using var pg = new NpgsqlConnection(Db);         // PostgreSQL
+await pg.OpenAsync();                                  // открыть
+var producerConfig = new ProducerConfig                // продюсер Kafka
+{
+    BootstrapServers = Brokers,                        // адрес брокера
+    ClientId = "outbox-worker",                        // имя клиента
+    Acks = Acks.All,                                   // подтверждения от всех реплик
+    EnableIdempotence = true,                          // без дублей при ретраях продюсера
+};
+using var producer = new ProducerBuilder&lt;string, string&gt;(producerConfig).Build();  // ключ и значение — строки
+await using var tx = await pg.BeginTransactionAsync(); // пачка строк — одна транзакция
+var rows = new List&lt;(long Id, string Aggregate, string Payload)&gt;();  // что забрали
+await using (var select = new NpgsqlCommand(        // выборка неотправленных пачкой
+    """
+    SELECT id, aggregate_id, payload::text             -- payload отдаём текстом
+    FROM outbox
+    WHERE sent_at IS NULL                              -- только неотправленные
+    ORDER BY id                                        -- порядок событий сохраняется
+    LIMIT 10                                           -- пачкой по 10
+    FOR UPDATE SKIP LOCKED                             -- чужие незакоммиченные строки пропускаем
+    """, pg, tx))
+{
+    await using var r = await select.ExecuteReaderAsync();    // выборка
+    while (await r.ReadAsync())                        // построчно
+    {
+        rows.Add((r.GetInt64(0), r.GetString(1), r.GetString(2)));  // id, aggregate_id, payload
+    }
+}
+foreach (var row in rows)                              // публикуем каждое событие
+{
+    var dr = await producer.ProduceAsync(Topic, new Message&lt;string, string&gt;
+    {
+        Key = row.Aggregate,                           // AggregateId — ключ: порядок в партиции сохраняется
+        Value = row.Payload,                           // тело события
+    });
+    Console.WriteLine($"worker: key={row.Aggregate} partition={dr.Partition.Value} offset={dr.Offset.Value}");
+    await using var mark = new NpgsqlCommand(
+        "UPDATE outbox SET sent_at = now() WHERE id = @id", pg, tx);  // отметить отправленной
+    mark.Parameters.AddWithValue("id", row.Id);        // id строки
+    await mark.ExecuteNonQueryAsync();                 // UPDATE в той же транзакции
+}
+await tx.CommitAsync();                                // фиксируем отметки
+Console.WriteLine($"worker: пачка={rows.Count}");       // сколько отправили за проход</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">worker: key=order-1 partition=1 offset=0
+worker: key=order-1 partition=1 offset=1
+worker: key=order-2 partition=0 offset=0
+worker: пачка=3</code></pre>
+    </div>
+    <p>Что видно в выводе: оба события <code>order-1</code> попали в партицию <code>1</code> и получили
+      оффсеты <code>0</code> и <code>1</code> — порядок «создан → оплачен» в партиции сохранён. Событие
+      <code>order-2</code> с другим ключом ушло в партицию <code>0</code>. В базе после прохода все три строки
+      помечены отправленными:</p>
+    <div class="codewrap">
+      <pre><code class="language-text"> id | aggregate_id | sent
+----+--------------+------
+  1 | order-1      | t
+  2 | order-1      | t
+  3 | order-2      | t
+(3 rows)</code></pre>
+    </div>
+    <p><code>EnableIdempotence = true</code> вместе с <code>Acks.All</code> защищает от дублей, которые продюсер
+      сам создаёт при повторах после потерянного подтверждения. Но на уровне связки «БД + Kafka» гарантия —
+      «как минимум один раз»: если процесс упадёт после <code>ProduceAsync</code>, но до <code>Commit</code>,
+      <code>sent_at</code> не проставится и событие уйдёт повторно. Поэтому событию дают собственный id (в
+      <code>payload</code> или в заголовке) и потребитель отсекает повторы по нему — иначе одно и то же
+      «оплачено» применится дважды.</p>
+    <div class="box note">
+      <span class="t">Почему <code>ORDER BY id</code> и ключ — id заказа</span>
+      <p><code>ORDER BY id</code> задаёт порядок публикации в пачке: события читаются в том же порядке, в каком
+        писались. Ключ <code>aggregate_id</code> превращает «порядок в пачке» в «порядок в партиции» — Kafka
+        кладёт сообщения с одинаковым ключом в одну партицию, а порядок внутри партиции не меняется. Второй
+        воркер, запущенный параллельно, из-за <code>SKIP LOCKED</code> возьмёт не те же строки, а следующие —
+        дубли не появятся.</p>
+    </div>
+    <p>Проверка со стороны потребителя (та же группа читает топик с начала) показывает ту же картину:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">consume: key=order-1 partition=1 offset=0 value={"event": "OrderCreated", "amount": 100, "order_id": 1}
+consume: key=order-1 partition=1 offset=1 value={"event": "OrderPaid", "amount": 100, "order_id": 1}
+consume: key=order-2 partition=0 offset=0 value={"event": "OrderCreated", "amount": 70, "order_id": 2}
+consume: всего 3</code></pre>
+    </div>
+    <p>Обратите внимание на пробелы после двоеточий в <code>value</code>: это <code>jsonb</code> PostgreSQL
+      вернул текст в своём каноническом виде — для Kafka важно лишь то, что тело осталось валидным JSON.</p>
+
+    <h2>Альтернатива без самописного воркера: CDC через Debezium</h2>
+    <p><strong>Change Data Capture</strong> (CDC) читает не таблицу outbox запросами, а журнал изменений
+      PostgreSQL — WAL. Debezium подключается к PostgreSQL как потребитель логического декодирования:
+      по документации коннектора, «Logical decoding extracts changes that are committed to the transaction log,
+      and an output plug-in formats those changes for consumption by client applications»; стандартный плагин
+      PostgreSQL 10+ — <code>pgoutput</code> — «the only logical decoding output plug-in that Debezium
+      supports». Для него в <code>postgresql.conf</code> нужны <code>wal_level=logical</code>,
+      <code>max_wal_senders</code> и <code>max_replication_slots</code> — Debezium читает WAL через replication
+      slot.</p>
+    <p>Схема потока: приложение по-прежнему пишет событие в таблицу outbox одной транзакцией с бизнес-данными,
+      но воркера с <code>SELECT … FOR UPDATE SKIP LOCKED</code> уже нет — изменения забирает Debezium.</p>
+    <div class="codewrap">
+      <pre><code class="language-text">PostgreSQL (wal_level=logical, replication slot)
+  └─ таблица outbox: INSERT в одной транзакции с бизнес-данными
+          │ WAL, логическое декодирование (плагин pgoutput)
+          ▼
+Kafka Connect + Debezium PostgreSQL connector
+          │ Outbox Event Router (SMT): route.by.field=aggregatetype, key=aggregateid
+          ▼
+топик outbox.event.orders  ──▶  потребители</code></pre>
+    </div>
+    <p>Что делает <strong>Outbox Event Router</strong> (SMT — single message transformation): по документации
+      Debezium, «enables you to implement the outbox pattern in a Debezium application by routing change events
+      from an outbox table to the topics that consuming services read». Структура таблицы по умолчанию —
+      <code>id uuid</code>, <code>aggregatetype varchar(255)</code>, <code>aggregateid varchar(255)</code>,
+      <code>type varchar(255)</code>, <code>payload jsonb</code>:</p>
+    <ul>
+      <li><code>aggregatetype</code> — к чему приписать топик: значение подставляется вместо
+        <code>${routedByValue}</code> в шаблоне <code>outbox.event.${routedByValue}</code>; в документации
+        пример: <code>customers</code> → <code>outbox.event.customers</code>, <code>orders</code> →
+        <code>outbox.event.orders</code>.</li>
+      <li><code>aggregateid</code> — ключ сообщения. Дословно из документации: «The SMT uses this value as the
+        key in the emitted outbox message. This is important for maintaining correct order in Kafka
+        partitions» — тот же приём, что <code>Key = aggregate_id</code> в нашем воркере.</li>
+      <li><code>payload</code> — тело события; <code>id</code> — «unique ID of the event» (в сообщении
+        становится заголовком; в документации его предлагают использовать для удаления дублей).</li>
+    </ul>
+    <table>
+      <thead><tr><th></th><th>Самописный Outbox (прогон выше)</th><th>Debezium CDC (по документации)</th></tr></thead>
+      <tbody>
+        <tr><td>Что пишет приложение</td><td><code>INSERT</code> в outbox в транзакции с заказом</td>
+          <td><code>INSERT</code> в outbox в транзакции с заказом</td></tr>
+        <tr><td>Что читает события</td><td>воркер: <code>SELECT … FOR UPDATE SKIP LOCKED</code></td>
+          <td>коннектор: WAL через логическое декодирование (<code>pgoutput</code>)</td></tr>
+        <tr><td>Ключ и порядок</td><td><code>Key = aggregate_id</code>, <code>ORDER BY id</code></td>
+          <td><code>aggregateid</code> становится ключом сообщения</td></tr>
+        <tr><td>Дополнительная инфраструктура</td><td>только само приложение</td>
+          <td>Kafka Connect, коннектор, replication slot</td></tr>
+        <tr><td>Проверено в книге</td><td>да, прогоном</td><td>нет — стенд не поднимался, описание по
+          документации</td></tr>
+      </tbody>
+    </table>
+    <div class="box warn">
+      <span class="t">Что помнить про CDC</span>
+      <p>Debezium в этой книге не запускался — детали поведения (задержка, объём WAL, поведение при простое
+        slot'а) здесь не измерены, а взяты из документации. Два практических момента из неё: replication slot
+        удерживает WAL, пока его никто не читает (в документации прямо предупреждают о расходе диска и bloat,
+        если slot долго не используется), а коннектор должен быть настроен на стандартную структуру outbox
+        таблицы — иначе SMT не найдёт колонки и придётся переопределять <code>table.field.event.*</code>.</p>
+    </div>
+
+    <h2>Обёртка над клиентом: KafkaFlow вместо ручного цикла</h2>
+    <p>Пока в примерах мы сами крутили <code>while (true) { consumer.Consume(…) }</code>, сами создавали продюсера
+      и вручную добавляли повторы. В проекте на .NET поверх Confluent.Kafka это обычно отдают
+      обёртке-фреймворку: <strong>KafkaFlow</strong> (здесь 4.2.0) регистрируется в DI, сам поднимает конвейеры,
+      сериализует сообщения middleware'ами и даёт типизированные обработчики
+      <code>IMessageHandler&lt;T&gt;</code>. Пакеты: <code>KafkaFlow</code>,
+      <code>KafkaFlow.Microsoft.DependencyInjection</code>, <code>KafkaFlow.Extensions.Hosting</code>,
+      <code>KafkaFlow.Serializer.JsonCore</code>, <code>KafkaFlow.LogHandler.Console</code>,
+      <code>KafkaFlow.Retry</code> (4.0.0). Стенд — тот же <code>kafka-outbox</code> (29093), проект
+      <code>scripts/probe/KafkaFlowProbe</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using KafkaFlow;                                       // AddKafkaFlowHostedService, IMessageHandler
+using KafkaFlow.Producers;                             // IProducerAccessor — доступ к продюсерам
+using KafkaFlow.Retry;                                 // RetrySimple — middleware повторов
+using KafkaFlow.Serializer;                            // JsonCoreSerializer, JsonCoreDeserializer
+using Microsoft.Extensions.DependencyInjection;        // GetRequiredService
+using Microsoft.Extensions.Hosting;                    // Host
+
+var builder = Host.CreateApplicationBuilder();         // хост с DI
+builder.Services.AddKafkaFlowHostedService(kafka => kafka  // hosted service: шина стартует вместе с хостом
+    .UseConsoleLog()                                   // логи KafkaFlow в консоль
+    .AddCluster(cluster => cluster                     // кластер
+        .WithBrokers(new[] { "localhost:29093" })      // брокер стенда kafka-outbox
+        .CreateTopicIfNotExists("orders.flow", 3, 1)   // топик: 3 партиции, 1 реплика
+        .AddProducer("flow-producer", producer => producer          // продюсер по имени
+            .DefaultTopic("orders.flow")               // топик по умолчанию
+            .AddMiddlewares(m => m.AddSerializer&lt;JsonCoreSerializer&gt;()))  // сериализация JSON
+        .AddConsumer(consumer => consumer              // потребитель
+            .Topic("orders.flow")                      // какой топик читать
+            .WithGroupId("flow-workers")               // группа потребителей
+            .WithBufferSize(100)                       // размер буфера сообщений
+            .WithWorkersCount(2)                       // два воркера на группу
+            .AddMiddlewares(middlewares => middlewares // цепочка middleware
+                .AddDeserializer&lt;JsonCoreDeserializer&gt;()   // десериализация JSON
+                .RetrySimple(r => r.HandleAnyException().TryTimes(2).WithTimeBetweenTriesPlan(  // 2 повтора
+                    TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(200)))
+                .AddTypedHandlers(h => h.AddHandler&lt;OrderFlowHandler&gt;())))));  // типизированный обработчик
+using var host = builder.Build();                      // собрать хост
+await host.StartAsync();                               // старт: KafkaFlow поднимает конвейеры
+
+var producer = host.Services.GetRequiredService&lt;IProducerAccessor&gt;()  // доступ к продюсерам
+    .GetProducer("flow-producer");                     // наш продюсер
+await producer.ProduceAsync("orders.flow", "order-1", new OrderEvent("order-1", 100));  // ключ + событие
+Console.WriteLine("publish: OrderEvent order-1 отправлен");  // отметка
+await Task.Delay(4000);                                // ждём обработку и повторы
+await host.StopAsync();                                // остановка хоста
+
+public sealed record OrderEvent(string Id, int Amount);   // контракт события
+
+public sealed class OrderFlowHandler : IMessageHandler&lt;OrderEvent&gt;   // типизированный обработчик
+{
+    private static int _attempts;                      // номер попытки в этом процессе
+    public Task Handle(IMessageContext context, OrderEvent message)   // вызывается на каждое сообщение
+    {
+        int attempt = Interlocked.Increment(ref _attempts);          // считаем попытки
+        Console.WriteLine($"handler: попытка {attempt}, partition={context.ConsumerContext.Partition}, " +  // лог попытки
+                          $"offset={context.ConsumerContext.Offset}, id={message.Id}, amount={message.Amount}");  // что пришло
+        if (attempt == 1) throw new InvalidOperationException("первая попытка падает (стенд)");  // middleware повторит
+        Console.WriteLine("handler: обработано");      // вторая попытка успешна
+        return Task.CompletedTask;                     // готово
+    }
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">KafkaFlow: Partitions assigned | Data: {"GroupId":"flow-workers","ConsumerName":"dd2ab7de-bb66-4b82-a54c-bffe7a53c65d","UpdatedTopics":[{"Topic":"orders.flow","PartitionsCount":3,"Partitions":[0,1,2]}],"CurrentTopics":[{"Topic":"orders.flow","PartitionsCount":3,"Partitions":[0,1,2]}]}
+publish: OrderEvent order-1 отправлен
+handler: попытка 1, partition=1, offset=0, id=order-1, amount=100
+KafkaFlow: Exception captured by RetrySimpleMiddleware. Retry in process. | Data: {"AttemptNumber":1,"WaitMilliseconds":200,"PartitionNumber":1,"Worker":0,"Offset":0,"ExceptionType":"System.InvalidOperationException"} | Exception: {…}
+handler: попытка 2, partition=1, offset=0, id=order-1, amount=100
+handler: обработано
+KafkaFlow: Offsets committed | Data: {"Offsets":[{"Topic":"orders.flow","Partitions":[{"Partition":1,"Offset":0}]}]}</code></pre>
+    </div>
+    <p>Что здесь произошло, по шагам конвейера:</p>
+    <ul>
+      <li><strong>Hosted service стартовал шину</strong> — <code>Partitions assigned</code> с тремя партициями
+        топика <code>orders.flow</code> (топик создан <code>CreateTopicIfNotExists</code> при старте:
+        <code>kafka-topics.sh --describe</code> показывает <code>PartitionCount: 3, ReplicationFactor: 1</code>).</li>
+      <li><strong>Продюсер</strong> сериализовал <code>OrderEvent</code> в JSON middleware'ом
+        <code>JsonCoreSerializer</code> и отправил с ключом <code>order-1</code> — он снова дал
+        <code>partition=1</code> (тот же ключ, что в outbox-примере выше: партиционирование по ключу
+        детерминировано).</li>
+      <li><strong>Обработчик упал на первой попытке</strong> — <code>RetrySimpleMiddleware</code> перехватил
+        исключение и записал попытку: <code>AttemptNumber=1</code>, <code>WaitMilliseconds=200</code>,
+        <code>ExceptionType=System.InvalidOperationException</code>. JSON исключения в выводе сокращён: там
+        стек-трейс и русский текст сообщения в <code>\uXXXX</code>-экранировании.</li>
+      <li><strong>Вторая попытка</strong> прошла, и только после неё KafkaFlow закоммитил оффсет:
+        <code>Offsets committed</code>, <code>Partition 1, Offset 0</code>.</li>
+    </ul>
+    <p>Сравните с ручным циклом из главы 4: там десериализация, повтор и коммит оффсета писались руками в
+      <code>while</code>, а здесь это цепочка middleware — <code>AddDeserializer</code>,
+      <code>RetrySimple</code>, <code>AddTypedHandlers</code> — и обработчик <code>IMessageHandler&lt;T&gt;</code>
+      получает уже готовый типизированный объект и <code>IMessageContext</code> с партицией и оффсетом. В пакете
+      <code>KafkaFlow.Retry</code> 4.0.0 есть и другие варианты (публичные методы <code>RetryForever</code> и
+      <code>RetryDurable</code>); в прогоне использован <code>RetrySimple</code> — повторы в процессе.</p>
+    <div class="box warn">
+      <span class="t">AddKafka без hosted service шину не запускает</span>
+      <p>Если зарегистрировать конфигурацию через <code>services.AddKafka(…)</code> и просто запустить хост,
+        <code>KafkaBus.StartAsync</code> не вызывается: топик из <code>CreateTopicIfNotExists</code> не создаётся,
+        а первая же публикация падает с
+        <code>Confluent.Kafka.ProduceException: Broker: Unknown topic or partition</code> (проверено). Для
+        generic host нужен <code>AddKafkaFlowHostedService(…)</code> — тогда шина стартует вместе с хостом; либо
+        <code>services.AddKafka(…)</code> и явный <code>provider.CreateKafkaBus().StartAsync()</code>, как в
+        примерах KafkaFlow для консольных приложений.</p>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>Транзакция Kafka покрывает записи в топики и оффсеты, но не запись в PostgreSQL: publish → INSERT
+          теряет заказ или даёт событие без заказа, INSERT → publish теряет событие.</li>
+        <li>Outbox: заказ и строка <code>outbox</code> пишутся одной транзакцией БД (в прогоне
+          <code>orders=2</code>, <code>outbox=3</code>), в Kafka на этом шаге ничего не уходит.</li>
+        <li>Воркер: <code>ORDER BY id</code> + <code>LIMIT 10</code> + <code>FOR UPDATE SKIP LOCKED</code>,
+          <code>Key = aggregate_id</code>, <code>EnableIdempotence = true</code> + <code>Acks.All</code>,
+          <code>sent_at</code> после публикации.</li>
+        <li>Порядок: <code>order-1</code> → партиция 1, оффсеты 0 и 1; <code>order-2</code> → партиция 0,
+          оффсет 0. Гарантия связки — «как минимум один раз»: падение между публикацией и коммитом даёт дубль,
+          нужен id события и идемпотентный потребитель.</li>
+        <li>CDC через Debezium: читает WAL через логическое декодирование (<code>pgoutput</code>), нужны
+          <code>wal_level=logical</code> и replication slot; Outbox Event Router маршрутизирует строки outbox по
+          <code>aggregatetype</code> (топик <code>outbox.event.${routedByValue}</code>), ключ сообщения —
+          <code>aggregateid</code>; в книге не прогонялся — по документации.</li>
+        <li>KafkaFlow: <code>AddKafkaFlowHostedService</code> + <code>WithBrokers</code> +
+          <code>CreateTopicIfNotExists</code> + <code>AddProducer</code>/<code>AddConsumer</code>, middleware
+          <code>JsonCoreSerializer/Deserializer</code> и <code>RetrySimple(TryTimes(2), 200 мс)</code>, обработчик
+          <code>IMessageHandler&lt;T&gt;</code>. Без hosted service шина не стартует:
+          <code>ProduceException: Broker: Unknown topic or partition</code>.</li>
+      </ul>
+    </div>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Почему нельзя просто записать в PostgreSQL и отправить в Kafka?»</strong> — общей транзакции
+        у базы и брокера нет: при порядке «сначала Kafka, потом БД» событие может оказаться без заказа, при
+        обратном — событие теряется при падении между коммитом и отправкой.</li>
+      <li><strong>«Зачем воркеру <code>FOR UPDATE SKIP LOCKED</code>?»</strong> — строки блокируются на время
+        транзакции, а параллельный воркер занятые пропускает и берёт следующие: строки не дублируются, воркеры не
+        ждут друг друга.</li>
+      <li><strong>«Зачем ключ сообщения равен <code>AggregateId</code>?»</strong> — события одного агрегата
+        попадают в одну партицию, а порядок внутри партиции сохраняется (<code>order-1</code> → оффсеты 0 и 1 в
+        партиции 1).</li>
+      <li><strong>«Что читает Debezium у PostgreSQL и что для этого включают?»</strong> — журнал изменений WAL
+        через логическое декодирование плагином <code>pgoutput</code>; нужны <code>wal_level=logical</code>,
+        <code>max_wal_senders</code>, <code>max_replication_slots</code> и replication slot.</li>
+      <li><strong>«Что делает Outbox Event Router и куда попадёт строка с <code>aggregatetype = orders</code>?»</strong>
+        — маршрутизирует строки outbox в топик; при настройках по умолчанию значение <code>aggregatetype</code>
+        подставляется в <code>outbox.event.${routedByValue}</code>, то есть в <code>outbox.event.orders</code>, а
+        ключом становится <code>aggregateid</code>.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Воркер отправил событие в Kafka и упал до <code>Commit</code>. Что произойдёт после
+        рестарта?»</strong> <span class="tag lead">Middle</span> — <code>sent_at</code> не проставлен, строка
+        осталась неотправленной и уйдёт повторно: гарантия «как минимум один раз», потребитель должен отсекать
+        повторы по id события.
+        <br><em>Добивка:</em> «а если сначала закоммитить <code>sent_at</code>, а потом отправить?» — падение между
+        коммитом и отправкой потеряет событие навсегда; выбран вариант с возможным дублем.</li>
+      <li><strong>«Два экземпляра воркера читают outbox одновременно. Как не отправить одно событие
+        дважды?»</strong> <span class="tag lead">Middle</span> — <code>FOR UPDATE SKIP LOCKED</code>: строки
+        блокируются до коммита, второй воркер занятые строки пропускает и берёт следующие; пачка ограничена
+        <code>LIMIT 10</code>.
+        <br><em>Добивка:</em> «что произойдёт, если убрать <code>SKIP LOCKED</code>?» — второй воркер встанет
+        ждать блокировку вместо того, чтобы обрабатывать другие строки.</li>
+      <li><strong>«<code>order-1</code> получил оффсеты 0 и 1, <code>order-2</code> — оффсет 0. Почему и что
+        это значит для порядка?»</strong> <span class="tag core">Senior</span> — разные ключи дали разные
+        партиции (1 и 0); порядок гарантирован внутри партиции, между партициями общего порядка нет, поэтому
+        события одного заказа должны идти с одним ключом.
+        <br><em>Добивка:</em> «как это же обеспечивает Debezium?» — в Outbox Event Router ключом сообщения
+        становится колонка <code>aggregateid</code> — по документации, ровно для порядка в партициях.</li>
+      <li><strong>«Команда выбирает: самописный воркер или Debezium CDC. Что предложите и чем платите?»</strong>
+        <span class="tag core">Senior</span> — самописный воркер: только приложение, полный контроль (наш прогон),
+        но код и его эксплуатация на вас; Debezium: приложение пишет только <code>INSERT</code> в outbox, но
+        появляются Kafka Connect, коннектор, replication slot, требования <code>wal_level=logical</code>.
+        <br><em>Добивка:</em> «какой риск у replication slot?» — он удерживает WAL, пока его не читают: по
+        документации Debezium это грозит расходом диска и bloat; в этой книге Debezium не прогонялся.</li>
+      <li><strong>«Почему <code>AddKafkaFlowHostedService</code> вместо <code>AddKafka</code> и что дают
+        middleware?»</strong> <span class="tag core">Senior</span> — hosted service запускает
+        <code>KafkaBus.StartAsync</code> вместе с хостом (без него — <code>Unknown topic or partition</code>);
+        middleware дают десериализацию (<code>JsonCoreDeserializer</code>), повторы (<code>RetrySimple</code>:
+        <code>AttemptNumber=1</code>, <code>WaitMilliseconds=200</code>) и типизированный
+        <code>IMessageHandler&lt;T&gt;</code>, а оффсет коммитится только после успешной обработки.
+        <br><em>Добивка:</em> «что произойдёт, если обработчик упадёт все попытки?» — в прогоне вторая попытка
+        была успешной; поведение после исчерпания <code>TryTimes(2)</code> в этом стенде не проверялось, а в
+        пакете для таких случаев есть <code>RetryForever</code> и <code>RetryDurable</code>.</li>
+    </ol>
+
+    <div class="pager">
+      <a href="kf07-schema-registry.html">← <span class="sp">Глава 7. Сериализация и Schema Registry: контракты без поломок</span></a>
+      <a href="kafka.html"><span class="sp">Оглавление</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>

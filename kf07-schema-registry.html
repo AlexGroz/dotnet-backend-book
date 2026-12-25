@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 7 · Сериализация и Schema Registry: контракты без поломок</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="kafka.html">← Оглавление</a>
+  <span class="booktitle">Kafka</span>
+  <a href="kf08-outbox-frameworks.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Kafka · Часть V · Практика в .NET</div>
+    <h1>Глава 7. Сериализация и Schema Registry: контракты без поломок</h1>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Продюсер добавляет в событие новое поле, а удаляет старое обязательное. Какие
+        из этих изменений пропустит Schema Registry при режиме BACKWARD и почему?»</p>
+      <p><strong>Фокус ответа:</strong> контракт живёт в реестре, в сообщении едет id схемы, а совместимость
+        проверяет реестр: необязательное поле добавить можно, удалить обязательное — <code>409 Conflict</code>.
+        <em>(Антипаттерн, на котором сыплются: «в Kafka полетит обычный JSON — как-нибудь разберёмся на
+        месте»)</em></p>
+    </div>
+    <p class="sublead">JSON Schema в Confluent Schema Registry 7.9.0: продюсер и потребитель с
+      <code>JsonSerializer&lt;T&gt;</code> / <code>JsonDeserializer&lt;T&gt;</code>, автоматическая регистрация
+      схемы, wire-заголовок из magic byte и 4 байт schema id, эволюция контракта: необязательное поле проходит,
+      удаление обязательного даёт <code>409 Conflict</code>. Прогон на Kafka 3.9.1, Confluent.Kafka 2.16.0 и
+      Confluent.SchemaRegistry.Serdes.Json 2.16.0.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Зачем контракту реестр</h2>
+    <p>В главах 3–6 сообщения ездили как строки: <code>ProducerBuilder&lt;string, string&gt;</code>, а что
+      внутри строки — договорённость между продюсером и потребителем. Пока сервис один, это работает. Как только
+      потребителей несколько и они живут в разных релизах, договорённость ломается: один ждёт
+      <code>{"id":"order-1","amount":100}</code>, другой — <code>{"id":"order-1","sum":100}</code>, третий
+      молча получает <code>null</code> вместо поля.</p>
+    <p><strong>Schema Registry</strong> делает договорённость явной и проверяемой:</p>
+    <ul>
+      <li><strong>Контракт хранится в реестре</strong> — отдельный HTTP-сервис (порт 8081) с REST API; схемы
+        лежат в служебном топике Kafka <code>_schemas</code>.</li>
+      <li><strong>В сообщении едет id схемы</strong> — первые 5 байт значения: magic byte <code>0x00</code> и
+        4 байта id <code>schemaId</code>. Потребитель достаёт по нему схему из реестра.</li>
+      <li><strong>Совместимость проверяет реестр</strong> — новая версия схемы регистрируется, только если
+        проходит правило совместимости (по умолчанию <code>BACKWARD</code>): новая схема должна уметь читать
+        данные, записанные по старой. Иначе — <code>409 Conflict</code>.</li>
+    </ul>
+    <p>Форматов три, и для каждого свой пакет <code>Confluent.SchemaRegistry.Serdes.*</code> (версии 2.16.0):
+      <code>.Avro</code>, <code>.Protobuf</code> и <code>.Json</code>. Здесь разобран <strong>JSON Schema</strong>:
+      схема генерируется прямо из C#-типа (пакет зависит от <code>NJsonSchema.NewtonsoftJson</code>, поэтому
+      атрибуты — из <code>Newtonsoft.Json</code>), и контракт выглядит знакомым JSON. Стенд —
+      <code>scripts/probe/schema-registry/docker-compose.yml</code>: брокер <code>kafka-sr</code> (Kafka 3.9.1,
+      порт 29092) и <code>schema-registry</code> (<code>confluentinc/cp-schema-registry:7.9.0</code>, порт 8081),
+      проект <code>scripts/probe/SchemaRegistryProbe</code>.</p>
+
+    <h2>Продюсер: схема из типа и авторегистрация</h2>
+    <p>Продюсер не пишет схему руками: <code>JsonSerializer&lt;OrderCreatedV1&gt;</code> собирает её из типа
+      (через зависимость <code>NJsonSchema.NewtonsoftJson</code>), отправляет в реестр и, если схемы там ещё нет,
+      регистрирует её — <code>AutoRegisterSchemas</code> по умолчанию равно <code>true</code> (дословно из
+      XML-документации пакета: «default: true»). Имя subject'а по умолчанию — <code>&lt;топик&gt;-value</code>,
+      то есть <code>orders-value</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using Confluent.Kafka;                                 // ProducerConfig, ProducerBuilder, Message, Acks
+using Confluent.SchemaRegistry;                        // CachedSchemaRegistryClient, SchemaRegistryConfig
+using Confluent.SchemaRegistry.Serdes;                 // JsonSerializer&lt;T&gt;
+using Newtonsoft.Json;                                 // JsonProperty — имя и обязательность поля в схеме
+
+const string Brokers = "localhost:29092";              // брокер стенда kafka-sr
+const string RegistryUrl = "http://localhost:8081";    // HTTP API Schema Registry
+const string Topic = "orders";                         // топик: subject по умолчанию — orders-value
+using var registry = new CachedSchemaRegistryClient(new SchemaRegistryConfig { Url = RegistryUrl });  // клиент реестра
+var producerConfig = new ProducerConfig { BootstrapServers = Brokers, Acks = Acks.All, EnableIdempotence = true };  // надёжная запись
+
+using var producer = new ProducerBuilder&lt;string, OrderCreatedV1&gt;(producerConfig)  // продюсер V1
+    .SetValueSerializer(new JsonSerializer&lt;OrderCreatedV1&gt;(registry))  // схема из типа + авторегистрация
+    .Build();  // собрать
+var dr = await producer.ProduceAsync(Topic, new Message&lt;string, OrderCreatedV1&gt;  // отправить событие V1
+{
+    Key = "order-1",                                   // ключ — id заказа
+    Value = new OrderCreatedV1 { Id = "order-1", Amount = 100 },  // событие версии 1
+});
+Console.WriteLine($"produce: partition={dr.Partition.Value} offset={dr.Offset.Value} value={dr.Message.Value}");  // куда легло
+var subjects = await registry.GetAllSubjectsAsync();   // что появилось в реестре
+Console.WriteLine($"subjects: {string.Join(", ", subjects)}");   // orders-value
+var v1 = await registry.GetRegisteredSchemaAsync("orders-value", 1);  // схема версии 1
+Console.WriteLine($"схема: id={v1.Id} version={v1.Version} type={v1.Schema.SchemaType}");  // что за схема
+Console.WriteLine($"схема JSON: {v1.Schema.SchemaString}");       // сама JSON Schema
+
+public record OrderCreatedV1                           // контракт версии 1
+{
+    [JsonProperty("id", Required = Required.Always)]   // обязательное поле id
+    public string Id { get; init; } = "";              // идентификатор заказа
+    [JsonProperty("amount", Required = Required.Always)]   // обязательное поле amount
+    public int Amount { get; init; }                   // сумма
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">produce: partition=1 offset=0 value=OrderCreatedV1 { Id = order-1, Amount = 100 }
+subjects: orders-value
+схема: id=1 version=1 type=Json
+схема JSON: {"$schema":"http://json-schema.org/draft-04/schema#","title":"OrderCreatedV1","type":"object","additionalProperties":false,"required":["id","amount"],"properties":{"id":{"type":"string"},"amount":{"type":"integer","format":"int32"}}}</code></pre>
+    </div>
+    <p>Что в этой схеме откуда: <code>title</code> — имя C#-типа; <code>required: ["id","amount"]</code> — поля
+      с <code>Required = Required.Always</code>; <code>additionalProperties: false</code> — «закрытая» модель
+      (лишние поля запрещены); <code>amount</code> получил <code>format: int32</code> по типу <code>int</code>.
+      Schema id <code>1</code> и версия <code>1</code> присвоены реестром. Проверяем реестр его же HTTP API:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># список subject'ов в реестре
+curl -s http://localhost:8081/subjects
+# ["orders-value"]
+# версии схем этого subject'а
+curl -s http://localhost:8081/subjects/orders-value/versions
+# [1]
+# глобальный уровень совместимости реестра
+curl -s http://localhost:8081/config
+# {"compatibilityLevel":"BACKWARD"}
+# уровень, настроенный именно на subject
+curl -s http://localhost:8081/config/orders-value
+# {"error_code":40408,"message":"Subject 'orders-value' does not have subject-level compatibility configured"}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">40408 — это не ошибка, а «своего уровня нет»</span>
+      <p>У subject'а нет отдельной настройки совместимости: реестр отвечает кодом <code>40408</code>, и тогда
+        действует глобальный уровень — <code>{"compatibilityLevel":"BACKWARD"}</code>. Тот же ответ вернёт и
+        <code>GetCompatibilityAsync("orders-value")</code> в .NET (исключение
+        <code>SchemaRegistryException</code> с кодом 40408 — проверено), поэтому в примерах уровень читается через
+        <code>/config</code>. Уровень на subject при необходимости меняют через API реестра — в этом прогоне он
+        остался глобальным.</p>
+    </div>
+
+    <h2>Потребитель: десериализация по id схемы</h2>
+    <p>Потребитель не знает, какую версию схемы использовал продюсер: он читает id из первых байт значения и
+      берёт по нему схему из реестра. Код — тот же контракт <code>OrderCreatedV1</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using Confluent.Kafka;                                 // ConsumerConfig, ConsumerBuilder
+using Confluent.Kafka.SyncOverAsync;                   // AsSyncOverAsync — адаптер async-десериализатора
+using Confluent.SchemaRegistry;                        // CachedSchemaRegistryClient
+using Confluent.SchemaRegistry.Serdes;                 // JsonDeserializer&lt;T&gt;
+
+using var registry = new CachedSchemaRegistryClient(new SchemaRegistryConfig { Url = "http://localhost:8081" });  // клиент реестра
+var consumerConfig = new ConsumerConfig                // потребитель
+{
+    BootstrapServers = "localhost:29092",              // брокер стенда
+    GroupId = "sr-demo",                               // своя группа
+    AutoOffsetReset = AutoOffsetReset.Earliest,        // читать с начала
+    EnableAutoCommit = false,                          // оффсет коммитим сами
+};
+using var consumer = new ConsumerBuilder&lt;string, OrderCreatedV1&gt;(consumerConfig)  // потребитель V1
+    .SetValueDeserializer(new JsonDeserializer&lt;OrderCreatedV1&gt;(registry).AsSyncOverAsync())  // контракт V1
+    .Build();  // собрать
+consumer.Subscribe("orders");                          // подписка на топик
+int got = 0;                                           // сколько прочитали
+var deadline = DateTime.UtcNow.AddSeconds(10);         // максимум 10 с на первое сообщение
+while (DateTime.UtcNow &lt; deadline)  // ждём до таймаута
+{
+    var cr = consumer.Consume(TimeSpan.FromMilliseconds(500));       // ждём до 500 мс
+    if (cr is null) { if (got &gt; 0) break; continue; }                // тишина после данных — конец
+    Console.WriteLine($"consume: key={cr.Message.Key} id={cr.Message.Value.Id} amount={cr.Message.Value.Amount} " +  // что прочитали
+                      $"partition={cr.Partition.Value} offset={cr.Offset.Value}");
+    consumer.Commit(cr);                               // оффсет — после обработки
+    got++;                                             // счётчик
+    deadline = DateTime.UtcNow.AddSeconds(2);          // ждём тишины 2 с
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">consume: key=order-1 id=order-1 amount=100 partition=1 offset=0
+consume: всего 1</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Почему <code>AsSyncOverAsync()</code></span>
+      <p>В Confluent.Kafka 2.16 у <code>ConsumerBuilder</code> метод <code>SetValueDeserializer</code> принимает
+        только синхронный <code>IDeserializer&lt;T&gt;</code>, а <code>JsonDeserializer&lt;T&gt;</code> из
+        пакета Serdes — асинхронный (<code>IAsyncDeserializer&lt;T&gt;</code>). Поэтому его оборачивают
+        адаптером <code>AsSyncOverAsync()</code> из <code>Confluent.Kafka.SyncOverAsync</code>. Продюсеру проще:
+        у <code>SetValueSerializer</code> есть перегрузка под <code>IAsyncSerializer&lt;T&gt;</code>. Ошибка
+        компиляции без адаптера выглядит как «cannot convert from
+        <code>JsonDeserializer&lt;OrderCreatedV1&gt;</code> to <code>IDeserializer&lt;OrderCreatedV1&gt;</code>».</p>
+    </div>
+
+    <h2>Wire-формат: 1 байт magic и 4 байта schema id</h2>
+    <p>Что именно лежит в значении сообщения, видно, если прочитать его без десериализатора — сырыми байтами.
+      Потребитель с <code>byte[]</code>-значением и разбор первых пяти байт:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using System.Text;                                     // Encoding.UTF8 — payload в строку
+using Confluent.Kafka;                                 // ConsumerConfig, ConsumerBuilder, ConsumeResult
+using Confluent.SchemaRegistry;                        // CachedSchemaRegistryClient
+
+using var registry = new CachedSchemaRegistryClient(new SchemaRegistryConfig { Url = "http://localhost:8081" });  // клиент реестра
+var config = new ConsumerConfig { BootstrapServers = "localhost:29092", GroupId = "sr-raw",  // «сырой» потребитель
+    AutoOffsetReset = AutoOffsetReset.Earliest, EnableAutoCommit = false };   // группа для «сырого» чтения
+using var raw = new ConsumerBuilder&lt;byte[], byte[]&gt;(config).Build();   // значение — байты, без serdes
+raw.Subscribe("orders");                               // тот же топик
+ConsumeResult&lt;byte[], byte[]&gt;? got = null;             // первое сообщение
+var deadline = DateTime.UtcNow.AddSeconds(10);         // максимум 10 с
+while (got is null &amp;&amp; DateTime.UtcNow &lt; deadline)      // ждём сообщение
+{
+    got = raw.Consume(TimeSpan.FromMilliseconds(500)); // null — за 500 мс тишина
+}
+var b = got!.Message.Value!;                           // байты значения как есть
+Console.WriteLine($"raw: длина={b.Length}");           // полная длина значения
+Console.WriteLine($"raw: первые 5 байт = {string.Join(" ", b.Take(5).Select(x => x.ToString("X2")))}");  // hex-заголовок
+int schemaId = (b[1] &lt;&lt; 24) | (b[2] &lt;&lt; 16) | (b[3] &lt;&lt; 8) | b[4];   // 4 байта id, big-endian
+Console.WriteLine($"raw: magic=0x{b[0]:X2} schemaId={schemaId}");  // разбор заголовка
+Console.WriteLine($"raw: payload={Encoding.UTF8.GetString(b, 5, b.Length - 5)}");  // JSON после заголовка
+raw.Commit(got);                                       // сдвинуть оффсет группы sr-raw</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">raw: длина=34
+raw: первые 5 байт = 00 00 00 00 01
+raw: magic=0x00 schemaId=1
+raw: payload={"id":"order-1","amount":100}</code></pre>
+    </div>
+    <p>Разбор по байтам: байт 0 — <code>0x00</code> (magic byte формата Confluent); байты 1–4 — schema id
+      <code>1</code> в big-endian (<code>00 00 00 01</code>), тот самый id, что присвоил реестр; с байта 5 начинается
+      сам JSON — <code>{"id":"order-1","amount":100}</code>. Длина сходится: 5 байт заголовка + 29 байт JSON = 34.
+      Именно поэтому <code>JsonDeserializer</code> не спрашивает у приложения версию схемы: id едет в сообщении, а
+      реестр по нему отдаёт нужную схему.</p>
+
+    <h2>Совместимая эволюция: новое необязательное поле</h2>
+    <p>Теперь меняем контракт: в <code>OrderCreatedV2</code> появляется поле <code>note</code> без
+      <code>Required.Always</code> — в JSON Schema оно не попадает в <code>required</code>. Продюсер с типом V2
+      регистрирует новую версию схемы, а потребитель читает и старые, и новые сообщения — это и есть
+      совместимость <code>BACKWARD</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using var producer = new ProducerBuilder&lt;string, OrderCreatedV2&gt;(producerConfig)  // продюсер V2
+    .SetValueSerializer(new JsonSerializer&lt;OrderCreatedV2&gt;(registry))  // схема V2 с полем note
+    .Build();  // собрать
+var dr = await producer.ProduceAsync("orders", new Message&lt;string, OrderCreatedV2&gt;  // отправить событие V2
+{
+    Key = "order-2",                                   // новый заказ
+    Value = new OrderCreatedV2 { Id = "order-2", Amount = 200, Note = "rush" },  // с новым полем
+});
+Console.WriteLine($"evolve: partition={dr.Partition.Value} offset={dr.Offset.Value} value={dr.Message.Value}");  // куда легло
+var versions = await registry.GetSubjectVersionsAsync("orders-value");   // версии subject'а
+Console.WriteLine($"versions: {string.Join(", ", versions)}");           // 1, 2
+var v2 = await registry.GetRegisteredSchemaAsync("orders-value", 2);    // схема версии 2
+Console.WriteLine($"схема V2: id={v2.Id} version={v2.Version}: {v2.Schema.SchemaString}");  // схема V2 из реестра
+
+using var consumer = new ConsumerBuilder&lt;string, OrderCreatedV2&gt;(consumerConfig)  // потребитель V2
+    .SetValueDeserializer(new JsonDeserializer&lt;OrderCreatedV2&gt;(registry,  // десериализатор V2
+        new JsonDeserializerConfig { UseLatestVersion = true }).AsSyncOverAsync())  // читающая схема — последняя из реестра
+    .Build();  // собрать
+consumer.Subscribe("orders");                          // читаем с начала: оба сообщения
+// ... цикл Consume как выше; печатаем note через ?? "&lt;null&gt;"
+
+public record OrderCreatedV2                           // контракт версии 2: добавлено необязательное поле
+{
+    [JsonProperty("id", Required = Required.Always)]   // обязательное поле id
+    public string Id { get; init; } = "";              // идентификатор заказа
+    [JsonProperty("amount", Required = Required.Always)]   // обязательное поле amount
+    public int Amount { get; init; }                   // сумма
+    [JsonProperty("note")]                             // необязательное поле: в required не попадает
+    public string? Note { get; init; }                 // заметка к заказу
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">evolve: partition=0 offset=0 value=OrderCreatedV2 { Id = order-2, Amount = 200, Note = rush }
+versions: 1, 2
+схема V2: id=2 version=2: {"$schema":"http://json-schema.org/draft-04/schema#","title":"OrderCreatedV2","type":"object","additionalProperties":false,"required":["id","amount"],"properties":{"id":{"type":"string"},"amount":{"type":"integer","format":"int32"},"note":{"type":["null","string"]}}}
+v2-consume: key=order-1 id=order-1 amount=100 note=&lt;null&gt;
+v2-consume: key=order-2 id=order-2 amount=200 note=rush
+v2-consume: всего 2
+versions: [1,2]</code></pre>
+    </div>
+    <p>Что произошло: реестр принял версию 2 со схемой, где <code>required</code> по-прежнему
+      <code>["id","amount"]</code>, а <code>note</code> имеет тип <code>["null","string"]</code>. Потребитель с
+      контрактом V2 прочитал оба сообщения: старое (схема id=1, поля <code>note</code> нет) получило
+      <code>note=&lt;null&gt;</code>, новое (схема id=2) — <code>note=rush</code>. Это и есть смысл
+      <code>BACKWARD</code>: <em>новая</em> схема читает данные, записанные <em>старой</em>.</p>
+    <div class="box warn">
+      <span class="t">Без <code>UseLatestVersion = true</code> потребитель V2 падает на старом сообщении</span>
+      <p>С настройками десериализатора по умолчанию прогон на том же сообщении V1 закончился исключением:
+        <code>ConsumeException: Local: Value deserialization error</code>, внутри —
+        <code>System.IO.InvalidDataException: Schema validation failed for properties: [#/note]</code>
+        (проверено). С <code>JsonDeserializerConfig { UseLatestVersion = true }</code> читающая схема берётся из
+        последней версии subject'а, и оба сообщения читаются. XML-документация пакета про эту настройку
+        предупреждает прямо: «Specifies whether or not the JSON deserializer should use the latest subject
+        version for serialization. WARNING: There is no check that the latest schema is backwards compatible
+        with the schema of the object being serialized».</p>
+    </div>
+
+    <h2>Ломающая эволюция: удалён обязательный <code>amount</code> — 409 Conflict</h2>
+    <p>Вторая правка контракта — <code>OrderCreatedV3</code> без поля <code>amount</code>. Продюсер с типом V3
+      пытается зарегистрировать схему, и реестр её отклоняет: при <code>BACKWARD</code> новая схема должна читать
+      старые сообщения, а «закрытая» модель (<code>additionalProperties: false</code>) без обязательного поля
+      старого контракта этого не позволяет.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using var producer = new ProducerBuilder&lt;string, OrderCreatedV3&gt;(producerConfig)  // продюсер V3
+    .SetValueSerializer(new JsonSerializer&lt;OrderCreatedV3&gt;(registry))  // схема V3 без обязательного amount
+    .Build();  // собрать
+try
+{
+    await producer.ProduceAsync("orders", new Message&lt;string, OrderCreatedV3&gt;  // попытка отправить V3
+    {
+        Key = "order-3",                               // третий заказ
+        Value = new OrderCreatedV3 { Id = "order-3", Note = "x" },  // amount отсутствует
+    });
+    Console.WriteLine("break: неожиданно зарегистрировано");  // сюда попасть не должны
+}
+catch (Exception ex)                               // реестр отказал
+{
+    for (var e = ex; e is not null; e = e.InnerException)       // печатаем всю цепочку
+        Console.WriteLine($"break: {e.GetType().Name}: {e.Message}");  // причина отказа
+}
+var versions = await registry.GetSubjectVersionsAsync("orders-value");   // версий по-прежнему две
+Console.WriteLine($"versions после отказа: {string.Join(", ", versions)}");  // версии не изменились
+
+public record OrderCreatedV3                           // контракт версии 3: amount больше нет
+{
+    [JsonProperty("id", Required = Required.Always)]   // обязательное поле id
+    public string Id { get; init; } = "";              // идентификатор заказа
+    [JsonProperty("note")]                             // необязательное поле
+    public string? Note { get; init; }                 // заметка
+}</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-text">break: ProduceException`2: Local: Value serialization error
+break: SchemaRegistryException: Schema being registered is incompatible with an earlier schema for subject "orders-value", details: [{errorType:"PROPERTY_REMOVED_FROM_CLOSED_CONTENT_MODEL", description:"The new has a closed content model and is missing a property or item present at path '#/properties/amount' in the old schema'"}, {oldSchemaVersion: 2}, {oldSchema: '{"$schema":"http://json-schema.org/draft-04/schema#","title":"OrderCreatedV2","type":"object","additionalProperties":false,"required":["id","amount"],"properties":{"id":{"type":"string"},"amount":{"type":"integer","format":"int32"},"note":{"type":["null","string"]}}}'}, {validateFields: 'false', compatibility: 'BACKWARD'}]; error code: 409
+versions после отказа: 1, 2</code></pre>
+    </div>
+    <p>Разбор отказа — по полям ответа реестра:</p>
+    <ul>
+      <li><strong><code>ProduceException: Local: Value serialization error</code></strong> — наружу ошибка вышла
+        в обёртке продюсера, а внутри — <code>SchemaRegistryException</code> от реестра.</li>
+      <li><strong><code>error code: 409</code>, <code>Schema being registered is incompatible with an earlier
+        schema for subject "orders-value"</code></strong> — HTTP-ответ Conflict: регистрация новой версии
+        схемы отклонена.</li>
+      <li><strong><code>errorType: PROPERTY_REMOVED_FROM_CLOSED_CONTENT_MODEL</code>, путь
+        <code>#/properties/amount</code>, <code>oldSchemaVersion: 2</code></strong> — причина: из «закрытой»
+        модели (<code>additionalProperties: false</code>) исчезло обязательное свойство, и схема с
+        <code>compatibility: 'BACKWARD'</code> не может читать старые сообщения.</li>
+      <li><strong><code>versions после отказа: 1, 2</code></strong> — список версий не изменился: отклонённая
+        схема в реестр не попала, продюсер V3 ничего не отправил.</li>
+    </ul>
+    <div class="box note">
+      <span class="t">Что можно и что нельзя при BACKWARD</span>
+      <p>Для JSON Schema в режиме <code>BACKWARD</code> прогон показал границу: <strong>добавить
+        необязательное поле</strong> (<code>note</code> в V2) — можно, новая схема читает старые сообщения;
+        <strong>удалить обязательное поле</strong> (<code>amount</code> в V3) — <code>409 Conflict</code>, потому
+        что новая схема перестаёт читать старые данные. Это ровно то правило, которым реестр защищает
+        потребителей: сломать контракт нельзя, пока в журнале есть сообщения по старой схеме, — а они там есть
+        (retention, глава 5). Если изменение всё-таки нужно, его делают в два шага: сначала добавить новое
+        необязательное поле, выпустить потребителей, потом убрать старое поле — и уже при следующем уровне
+        совместимости.</p>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить</span>
+      <ul>
+        <li>Схема живёт в Schema Registry (HTTP 8081, служебный топик <code>_schemas</code>); subject по
+          умолчанию — <code>&lt;топик&gt;-value</code> (<code>orders-value</code>).</li>
+        <li><code>JsonSerializer&lt;T&gt;</code> генерирует JSON Schema из C#-типа (NJsonSchema + атрибуты
+          <code>[JsonProperty]</code>) и регистрирует её сам: <code>AutoRegisterSchemas</code> по умолчанию
+          <code>true</code>; схема V1 в прогоне — id=1, version=1, <code>required: ["id","amount"]</code>,
+          <code>additionalProperties: false</code>.</li>
+        <li>Потребитель в 2.16: <code>JsonDeserializer&lt;T&gt;</code> асинхронный, а
+          <code>SetValueDeserializer</code> ждёт синхронный — нужен <code>AsSyncOverAsync()</code>.</li>
+        <li>Wire-формат значения: байт 0 — <code>0x00</code>, байты 1–4 — schema id (big-endian), с байта 5 —
+          JSON: <code>00 00 00 00 01</code>, длина 34 = 5 + 29.</li>
+        <li>Уровень совместимости: глобальный <code>BACKWARD</code> (<code>GET /config</code>); запрос
+          <code>GET /config/orders-value</code> вернул <code>40408</code> — своего уровня у subject'а нет.</li>
+        <li>Эволюция: новое необязательное поле (<code>note</code>) — принято (V2, id=2), потребитель V2 с
+          <code>UseLatestVersion = true</code> читает старое сообщение с <code>note=&lt;null&gt;</code>; без этой
+          настройки — <code>InvalidDataException: Schema validation failed for properties: [#/note]</code>.</li>
+        <li>Удаление обязательного <code>amount</code> — <code>409 Conflict</code>:
+          <code>PROPERTY_REMOVED_FROM_CLOSED_CONTENT_MODEL</code>, <code>oldSchemaVersion: 2</code>,
+          <code>compatibility: 'BACKWARD'</code>; версии остались <code>[1,2]</code>.</li>
+      </ul>
+    </div>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Зачем нужен Schema Registry, если есть JSON?»</strong> — контракт хранится централизованно,
+        в сообщении едет id схемы, а реестр проверяет совместимость новой версии со старой и отвечает
+        <code>409 Conflict</code> на ломающее изменение.</li>
+      <li><strong>«Какой формат значения у сообщения с JSON Schema serdes?»</strong> — байт 0 magic
+        <code>0x00</code>, байты 1–4 — schema id (big-endian), дальше JSON (<code>00 00 00 00 01</code> и
+        <code>{"id":"order-1","amount":100}</code> в прогоне).</li>
+      <li><strong>«Что означает режим BACKWARD?»</strong> — новая схема читает данные, записанные старой:
+        добавление необязательного поля проходит, удаление обязательного — <code>409</code>
+        (<code>PROPERTY_REMOVED_FROM_CLOSED_CONTENT_MODEL</code>).</li>
+      <li><strong>«Почему <code>GET /config/orders-value</code> вернул 40408?»</strong> — уровень на subject
+        не настроен, и действует глобальный <code>{"compatibilityLevel":"BACKWARD"}</code>.</li>
+      <li><strong>«Зачем <code>AsSyncOverAsync()</code> у десериализатора?»</strong> — <code>JsonDeserializer&lt;T&gt;</code>
+        асинхронный, а <code>SetValueDeserializer</code> в Confluent.Kafka 2.16 принимает синхронный
+        <code>IDeserializer&lt;T&gt;</code>; адаптер из <code>Confluent.Kafka.SyncOverAsync</code> соединяет их.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Команда хочет добавить поле в событие. Что сделаете и как проверите, что потребители не
+        сломаются?»</strong> <span class="tag lead">Middle</span> — добавить поле необязательным
+        (<code>[JsonProperty("note")]</code> без <code>Required.Always</code>), зарегистрировать V2, убедиться,
+        что версии стали <code>[1,2]</code>, и прочитать старые сообщения контрактом V2
+        (<code>note=&lt;null&gt;</code>).
+        <br><em>Добивка:</em> «что выставить десериализатору, чтобы V2 прочитал V1?» —
+        <code>UseLatestVersion = true</code>, иначе <code>Schema validation failed for properties: [#/note]</code>.</li>
+      <li><strong>«Из контракта убрали поле <code>amount</code>. Что скажет реестр и почему?»</strong>
+        <span class="tag lead">Middle</span> — <code>409 Conflict</code>,
+        <code>PROPERTY_REMOVED_FROM_CLOSED_CONTENT_MODEL</code>: при <code>BACKWARD</code> новая схема должна
+        читать старые сообщения, а закрытая модель без обязательного поля старого контракта этого не
+        позволяет; версии остаются <code>[1,2]</code>.
+        <br><em>Добивка:</em> «как удалить поле законно?» — в два шага: сначала новое необязательное поле и
+        потребители, потом удаление старого — с другим уровнем совместимости.</li>
+      <li><strong>«Потребитель V1 получает сообщение, записанное по схеме V2 с полем <code>note</code>. Что
+        будет?»</strong> <span class="tag core">Senior</span> — по схеме V1 (<code>additionalProperties:
+        false</code>) поле <code>note</code> не разрешено — это выход за контракт; <code>BACKWARD</code>
+        гарантирует чтение старых данных новой схемой, а не наоборот. Поэтому потребителей обновляют раньше
+        продюсера.
+        <br><em>Добивка:</em> «какой режим совместимости разрешает обратное?» — этот вопрос в прогоне не
+        проверялся; в реестре есть и другие уровни совместимости, их выбирают на subject через API.</li>
+      <li><strong>«Как прочитать сообщение из топика, не зная контракта вообще?»</strong>
+        <span class="tag core">Senior</span> — байтами: magic <code>0x00</code>, id схемы из байт 1–4, JSON с
+        байта 5; по id запросить схему в реестре. В прогоне: <code>00 00 00 00 01</code>, schemaId=1, payload
+        <code>{"id":"order-1","amount":100}</code>, длина 34.
+        <br><em>Добивка:</em> «зачем это на практике?» — диагностика и разбор «чужого» топика: по заголовку
+        видно, какой версией схемы написано сообщение.</li>
+    </ol>
+
+    <div class="pager">
+      <a href="kf06-transactions.html">← <span class="sp">Глава 6. Транзакции и exactly-once: атомарная запись и коммит оффсетов</span></a>
+      <a href="kf08-outbox-frameworks.html"><span class="sp">Глава 8. Интеграция с БД и фреймворки: Outbox, CDC и обёртки над клиентом</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
+

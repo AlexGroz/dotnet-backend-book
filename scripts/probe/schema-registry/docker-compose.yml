@@ -1,0 +1,43 @@
+# Стенд главы kf07: один брокер Kafka 3.9.1 (KRaft) и Confluent Schema Registry поверх него.
+# Запуск: docker compose -f scripts/probe/schema-registry/docker-compose.yml up -d
+# Порты: 29092 — Kafka для клиентов с хоста, 8081 — HTTP API Schema Registry.
+services:
+  kafka-sr:                               # брокер Kafka 3.9.1 в режиме KRaft
+    image: apache/kafka:3.9.1             # тот же образ, что в главах 1–6
+    container_name: kafka-sr              # фиксированное имя: docker exec kafka-sr …
+    hostname: kafka-sr                    # имя узла внутри сети стенда
+    networks: [srs]                       # общая сеть с Schema Registry
+    ports: ["29092:29092"]                # внешний листенер для клиентов с хоста
+    environment:
+      KAFKA_NODE_ID: 1                    # номер узла в кворуме
+      KAFKA_PROCESS_ROLES: broker,controller  # узел и брокер, и контроллер
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29092  # что слушаем
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-sr:9092,EXTERNAL://localhost:29092  # что сообщаем клиентам
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER  # листенер кворума контроллера
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-sr:9093  # кворум из одного узла
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT  # без TLS
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL  # брокер говорит по INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1  # один узел — одна реплика служебных топиков
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1  # как и для __transaction_state
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1  # минимум один ISR
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0  # не ждать перед первым rebalance
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"  # Schema Registry создаёт служебный топик _schemas сам
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw  # id кластера: образ ждёт CLUSTER_ID
+      KAFKA_CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw  # тот же id в виде конфига брокера
+
+  schema-registry:                        # Confluent Schema Registry 7.9.0
+    image: confluentinc/cp-schema-registry:7.9.0  # HTTP-API реестра схем
+    container_name: schema-registry       # фиксированное имя: curl localhost:8081
+    hostname: schema-registry             # имя узла внутри сети
+    networks: [srs]                       # общая сеть с брокером
+    depends_on: [kafka-sr]                # брокер должен подняться раньше
+    ports: ["8081:8081"]                  # HTTP API для клиентов с хоста
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry  # имя, которое реестр сообщает клиентам
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081  # где слушать HTTP API
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka-sr:9092  # брокер для топика _schemas
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 1  # один узел — одна реплика _schemas
+      SCHEMA_REGISTRY_KAFKASTORE_GROUP_ID: schema-registry  # группа служебного потребителя реестра
+
+networks:
+  srs:                                    # отдельная сеть стенда: имена kafka-sr и schema-registry резолвятся

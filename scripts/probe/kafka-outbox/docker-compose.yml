@@ -1,0 +1,38 @@
+# Стенд главы kf08: один брокер Kafka 3.9.1 (KRaft) и PostgreSQL 16 для таблицы outbox.
+# Запуск: docker compose -f scripts/probe/kafka-outbox/docker-compose.yml up -d
+# Порты: 29093 — Kafka для клиентов с хоста, 5433 — PostgreSQL.
+services:
+  kafka-outbox:                           # брокер Kafka 3.9.1 в режиме KRaft
+    image: apache/kafka:3.9.1             # тот же образ, что в остальных Kafka-главах
+    container_name: kafka-outbox          # фиксированное имя: docker exec kafka-outbox …
+    hostname: kafka-outbox                # имя узла внутри сети стенда
+    networks: [kfo]                       # общая сеть с PostgreSQL
+    ports: ["29093:29093"]                # внешний листенер для клиентов с хоста
+    environment:
+      KAFKA_NODE_ID: 1                    # номер узла в кворуме
+      KAFKA_PROCESS_ROLES: broker,controller  # узел и брокер, и контроллер
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29093  # что слушаем
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-outbox:9092,EXTERNAL://localhost:29093  # что сообщаем клиентам
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER  # листенер кворума контроллера
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-outbox:9093  # кворум из одного узла
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT  # без TLS
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL  # брокер говорит по INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1  # один узел — одна реплика служебных топиков
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1  # как и для __transaction_state
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1  # минимум один ISR
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0  # не ждать перед первым rebalance
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"  # топики создаём явно, как в главах
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw  # id кластера: образ ждёт CLUSTER_ID
+      KAFKA_CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw  # тот же id в виде конфига брокера
+
+  pg-outbox:                              # PostgreSQL 16 для таблиц outbox и orders
+    image: postgres:16                    # та же мажорная версия, что в SQL-разделе
+    container_name: pg-outbox             # фиксированное имя: docker exec pg-outbox psql …
+    networks: [kfo]                       # общая сеть стенда
+    environment:
+      POSTGRES_PASSWORD: postgres         # пароль пользователя postgres
+      POSTGRES_DB: shop                   # база shop
+    ports: ["5433:5432"]                  # порт наружу для Npgsql
+
+networks:
+  kfo:                                    # отдельная сеть стенда: kafka-outbox и pg-outbox резолвятся

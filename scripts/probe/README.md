@@ -1243,3 +1243,53 @@ scripts/probe/MassTransitProbe/run.sh                             # глава 9
 Перед опытами `MassTransitProbe/run.sh` сбрасывает брокер (`rabbitmqctl stop_app; reset; start_app`), поэтому
 запускать его поверх чужих очередей не стоит. Вывод прогонов копируется в главы mq07–mq09 дословно.
 
+
+## Kafka-главы kf07/kf08: Schema Registry, Outbox и KafkaFlow
+
+```bash
+docker compose -f scripts/probe/schema-registry/docker-compose.yml up -d   # kafka-sr (29092) + schema-registry (8081)
+scripts/probe/SchemaRegistryProbe/run.sh                                   # глава 7: JSON Schema, wire-формат, BACKWARD
+docker compose -f scripts/probe/kafka-outbox/docker-compose.yml up -d      # kafka-outbox (29093) + pg-outbox (5433)
+scripts/probe/KafkaOutboxProbe/run.sh                                      # глава 8: Transactional Outbox
+scripts/probe/KafkaFlowProbe/run.sh                                        # глава 8: KafkaFlow
+```
+
+Стенд `schema-registry/docker-compose.yml`: `apache/kafka:3.9.1` (KRaft, контейнер `kafka-sr`, порт 29092) и
+`confluentinc/cp-schema-registry:7.9.0` (`schema-registry`, порт 8081). Образ Schema Registry большой (~1,9 ГБ
+сжатых слоёв) — на медленном канале первый `docker pull` может идти долго; демон при этом докачивает слои
+повторным запуском. Проект `SchemaRegistryProbe` (Confluent.Kafka 2.16.0, Confluent.SchemaRegistry 2.16.0,
+Confluent.SchemaRegistry.Serdes.Json 2.16.0, Newtonsoft.Json 13.0.3):
+
+1. **Продюсер** `JsonSerializer<OrderCreatedV1>`: авторегистрация схемы (`subjects: orders-value`, схема `id=1`,
+   `version=1`, `type=Json`, `required: ["id","amount"]`, `additionalProperties: false`); HTTP API реестра:
+   `subjects ["orders-value"]`, `versions [1]`, `/config` → `{"compatibilityLevel":"BACKWARD"}`,
+   `/config/orders-value` → `40408` (свой уровень не настроен); `GetCompatibilityAsync("orders-value")` в .NET
+   кидает `SchemaRegistryException` с тем же кодом.
+2. **Потребитель** `JsonDeserializer<OrderCreatedV1>` (через `AsSyncOverAsync()` — синхронного адаптера требует
+   `SetValueDeserializer` в 2.16): `consume: key=order-1 id=order-1 amount=100 partition=1 offset=0`.
+3. **Wire-формат**: сырые байты значения — `00 00 00 00 01`, `magic=0x00 schemaId=1`, длина 34,
+   payload `{"id":"order-1","amount":100}`.
+4. **BACKWARD-совместимое изменение**: `OrderCreatedV2` с необязательным `note` — регистрируется как `id=2`,
+   `note` в `properties` типа `["null","string"]`, в `required` не входит; потребитель V2 с
+   `JsonDeserializerConfig { UseLatestVersion = true }` читает оба сообщения (`order-1 note=<null>`,
+   `order-2 note=rush`). Без `UseLatestVersion` на старом сообщении — `InvalidDataException: Schema validation
+   failed for properties: [#/note]`.
+5. **Ломающее изменение**: `OrderCreatedV3` без обязательного `amount` — `SchemaRegistryException`:
+   `Schema being registered is incompatible with an earlier schema for subject "orders-value"`, details
+   `PROPERTY_REMOVED_FROM_CLOSED_CONTENT_MODEL`, `#/properties/amount`, `oldSchemaVersion: 2`,
+   `compatibility: 'BACKWARD'`, `error code: 409`; версии остаются `[1,2]`.
+
+Стенд `kafka-outbox/docker-compose.yml`: `apache/kafka:3.9.1` (`kafka-outbox`, 29093, автосоздание топиков
+выключено) и `postgres:16` (`pg-outbox`, база `shop`, порт 5433). Проект `KafkaOutboxProbe` (Confluent.Kafka
+2.16.0, Npgsql 8.0.6): `enqueue` — заказы и строки outbox одной транзакцией (`orders=2 (id=1,2), outbox=3`,
+ключи `order-1, order-1, order-2`); `worker` — `SELECT … FOR UPDATE SKIP LOCKED LIMIT 10`, ключ = `aggregate_id`,
+публикация с `EnableIdempotence = true`, `sent_at` (`order-1` → partition 1 offsets 0 и 1, `order-2` → partition 0
+offset 0, `пачка=3`); `consume` — те же ключи, партиции и оффсеты. Проект `KafkaFlowProbe` (KafkaFlow 4.2.0,
+KafkaFlow.Extensions.Hosting 4.2.0, KafkaFlow.Microsoft.DependencyInjection 4.2.0, KafkaFlow.Serializer.JsonCore
+4.2.0, KafkaFlow.LogHandler.Console 4.2.0, KafkaFlow.Retry 4.0.0): `AddKafkaFlowHostedService`, продюсер с
+`JsonCoreSerializer`, потребитель с `JsonCoreDeserializer`, `RetrySimple(HandleAnyException().TryTimes(2),
+200 мс × 2)` и `IMessageHandler<OrderEvent>` — попытка 1 падает, `RetrySimpleMiddleware` пишет `AttemptNumber=1,
+WaitMilliseconds=200`, попытка 2 успешна, `Offsets committed` (Partition 1, Offset 0). Без hosted service
+(`AddKafka` без ручного `CreateKafkaBus().StartAsync()`) шина не стартует: публикация падает
+`ProduceException: Broker: Unknown topic or partition`, топик `CreateTopicIfNotExists` не создаётся.
+
