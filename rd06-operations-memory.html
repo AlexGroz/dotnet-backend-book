@@ -998,6 +998,102 @@ docker exec cl1 redis-cli -c -p 7000 mget '{user1}:a' '{user1}:b'
     <p>Для приложения главное правило не меняется: <strong>потеря Redis не должна быть потерей данных</strong>.
       Если после падения кэша сервис не поднимается — значит, в Redis лежит то, что там лежать не должно.</p>
 
+    <h3>Как подключить .NET к Sentinel, Cluster и Health Checks</h3>
+    <p>Стенды выше проверяли Sentinel и Cluster со стороны самого Redis, командой <code>redis-cli</code>. У приложения
+      на C# отправная точка другая: в <code>StackExchange.Redis</code> адреса и режим задают объектом
+      <code>ConfigurationOptions</code>, который передают в <code>ConnectionMultiplexer.Connect</code> (глава 2).
+      Одной строкой <code>localhost:6379</code> здесь не обойтись: адресов несколько, и клиенту нужно сказать, что
+      это за адреса.</p>
+    <p><strong>Sentinel.</strong> В <code>EndPoints</code> идут адреса самих Sentinel (порт 26379), а не мастера:
+      клиент спрашивает у Sentinel, кто сейчас мастер, и подключается уже к нему. Имя мастера — то же, что в строке
+      <code>sentinel monitor mymaster …</code> конфига Sentinel из стенда выше, — задаётся в <code>ServiceName</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using StackExchange.Redis;                                       // ConfigurationOptions и ConnectionMultiplexer
+
+// Program.cs — Sentinel: адреса самих Sentinel и имя мастера из их конфига
+var sentinel = new ConfigurationOptions                          // настройки подключения — объектом, а не строкой
+{
+    ServiceName = "mymaster",                                    // имя из строки sentinel monitor mymaster … в sentinel.conf
+    AbortOnConnectFail = false,                                  // не падать на старте, если Redis недоступен (глава 2)
+    ConnectTimeout = 1000                                        // таймаут установки соединения, мс
+};
+sentinel.EndPoints.Add("sentinel-1", 26379);                     // адрес самого Sentinel: порт 26379, а не 6379
+sentinel.EndPoints.Add("sentinel-2", 26379);                     // остальные Sentinel — на случай отказа первого
+sentinel.EndPoints.Add("sentinel-3", 26379);                     // в проде их три и больше, на разных машинах
+
+builder.Services.AddSingleton&lt;IConnectionMultiplexer&gt;(_ =&gt;       // один мультиплексор на процесс (глава 2)
+    ConnectionMultiplexer.Connect(sentinel));                    // адрес мастера Connect спросит у Sentinel сам</code></pre>
+    </div>
+    <p><strong>Cluster.</strong> Здесь <code>EndPoints</code> — адреса узлов, а <code>ServiceName</code> не задают:
+      мастеров в Cluster много, по одному на диапазон слотов. Три адреса в списке — запас на старте; проверено, что
+      хватает и одного: подключившись только к <code>127.0.0.1:7000</code>, мультиплексор возвращал в
+      <code>GetEndPoints()</code> все три узла, и <code>SET</code>/<code>GET</code> ключа, слот которого лежит на
+      другом узле, прошли. <code>AllowAdmin = true</code> нужен не записи и чтению, а health check-у из пакета — он
+      зовёт <code>CLUSTER INFO</code> (ловушка ниже).</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs — вариант для Cluster (тот же using StackExchange.Redis): адреса — узлы кластера
+var cluster = new ConfigurationOptions
+{
+    AbortOnConnectFail = false,                                  // не падать на старте, если узел ещё поднимается
+    ConnectTimeout = 1000,                                       // таймаут установки соединения, мс
+    AllowAdmin = true                                            // нужен health check-у: он зовёт CLUSTER INFO (ниже)
+};
+cluster.EndPoints.Add("redis-1", 7000);                          // любой узел Cluster: порты, как в стенде выше
+cluster.EndPoints.Add("redis-2", 7001);                          // второй — если первый на старте недоступен
+cluster.EndPoints.Add("redis-3", 7002);                          // третий; остальные узлы клиент найдёт сам
+
+builder.Services.AddSingleton&lt;IConnectionMultiplexer&gt;(_ =&gt;       // тот же один мультиплексор на процесс
+    ConnectionMultiplexer.Connect(cluster));                     // какой из двух объектов передать — выбор настройки</code></pre>
+    </div>
+
+    <p><strong>Health Check.</strong> В главе 2 сказано, что здоровье Redis проверяют отдельно, а не по таймаутам
+      пользовательских запросов. В ASP.NET Core проверку добавляет пакет <code>AspNetCore.HealthChecks.Redis</code>
+      (проект Xabaril): <code>AddRedis(...)</code> регистрирует её, <code>MapHealthChecks(...)</code> открывает по
+      HTTP. У <code>AddRedis</code> четыре перегрузки: строка подключения, фабрика строки, готовый
+      <code>IConnectionMultiplexer</code> и фабрика мультиплексора. Две первые дают проверке собственное соединение
+      (пакет держит его в статическом кэше по строке подключения), поэтому в приложении с Sentinel или Cluster берут
+      перегрузку с фабрикой — она возвращает уже созданный мультиплексор из DI. Для <code>HealthCheckOptions</code>
+      понадобится ещё <code>using Microsoft.AspNetCore.Diagnostics.HealthChecks;</code> — его ставят в начало файла,
+      рядом с <code>using StackExchange.Redis;</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs — health check по тому же мультиплексору, что и запросы приложения
+builder.Services.AddHealthChecks()                                // регистрация проверок здоровья ASP.NET Core
+    // AddRedis — из пакета AspNetCore.HealthChecks.Redis: фабрика берёт мультиплексор из DI,
+    // поэтому проверка не открывает второе соединение с Redis
+    .AddRedis(sp =&gt; sp.GetRequiredService&lt;IConnectionMultiplexer&gt;(), name: "redis", tags: ["ready"]);
+
+var app = builder.Build();                                        // приложение собрано
+
+app.MapHealthChecks("/health/ready", new HealthCheckOptions       // HTTP-эндпоинт для оркестратора
+{
+    Predicate = r =&gt; r.Tags.Contains("ready")                     // только проверки зависимостей (.NET-книга, глава 29)
+});</code></pre>
+    </div>
+    <p>Проверено запуском на тех же стендах (<code>StackExchange.Redis</code> 3.4.35,
+      <code>AspNetCore.HealthChecks.Redis</code> 8.0.1, .NET 8): подключение к Sentinel с
+      <code>ServiceName = "mymaster"</code> и одним адресом Sentinel отвечает на <code>PING</code>; через 6 секунд
+      после <code>docker stop m1</code>, когда Sentinel выбрал мастером реплику, тот же мультиплексор снова
+      отвечал на <code>PING</code> (200). Cluster, указанный одним адресом <code>127.0.0.1:7000</code>, нашёл
+      остальные узлы — <code>GetEndPoints()</code> вернул <code>127.0.0.1:7000</code>, <code>:7001</code> и
+      <code>:7002</code>; <code>/health/ready</code> отдавал <code>Healthy</code> (200), пока Redis отвечал.</p>
+
+    <div class="box note">
+      <span class="t">Две ловушки health check-а: Cluster и реплики Sentinel</span>
+      <p><strong>Cluster требует <code>AllowAdmin = true</code>.</strong> Для Cluster-узла проверка из пакета
+        выполняет <code>CLUSTER INFO</code> и ждёт в ответе <code>cluster_state:ok</code>. В StackExchange.Redis 3.x
+        административные команды по умолчанию запрещены (<code>AllowAdmin</code> — «indicates whether admin
+        operations should be allowed»): без него проверка падает с
+        <code>RedisCommandException: This operation is not available unless admin mode is enabled: CLUSTER</code>,
+        и <code>/health/ready</code> отвечает 503 при живом кластере. С <code>AllowAdmin = true</code> тот же стенд
+        отдаёт <code>Healthy</code> (200), а после <code>docker stop cl1</code> — <code>Unhealthy</code> (503).
+        <code>AllowAdmin</code> открывает клиенту административные команды вообще, а не только <code>CLUSTER INFO</code>.</p>
+      <p><strong>Sentinel-подключение проверяет и реплики.</strong> Проверка идёт по всем адресам
+        <code>GetEndPoints(configuredOnly: true)</code> — у Sentinel-подключения сюда попадают мастер <em>и</em>
+        реплики — и для каждого делает <code>PING</code>. В прогоне остановленная реплика (бывший мастер) сделала
+        <code>/health/ready</code> = 503, хотя мастер был жив; вернули реплику — снова 200. Если такое поведение не
+        подходит, проверку пишут свою — интерфейсом <code>IHealthCheck</code>.</p>
+    </div>
+
     <div class="box warn">
       <span class="t">Типичные ошибки эксплуатации</span>
       <ul>
