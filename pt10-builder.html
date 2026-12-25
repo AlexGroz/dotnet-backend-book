@@ -153,7 +153,8 @@ public sealed class OrderBuilder                             // Fluent Builder: 
     <h2>Классический Builder: директор и порядок шагов</h2>
     <p>В GoF у паттерна два участника: строитель, который умеет собирать детали, и <strong>директор</strong> —
       он знает, <em>в каком порядке</em> их вызывать. Директор отделяет сценарий сборки от конкретного формата:
-      один и тот же сценарий даёт HTML или простой текст.</p>
+      один и тот же сценарий даёт HTML или простой текст. Рецептов у директора может быть несколько — например,
+      полный отчёт и короткий, без подвала; клиент не повторяет эту цепочку шагов у себя.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">interface IReportBuilder                                     // абстрактный строитель: шаги сборки
 {
@@ -174,6 +175,13 @@ sealed class ReportDirector                                  // директор
         _builder.Footer("2024");                             // и в конце подвал
         return _builder.Build();                             // готовый результат
     }
+
+    public string BuildShortReport()                         // второй рецепт: короткий отчёт — только Title и Body
+    {
+        _builder.Title("Отчёт");                             // тот же заголовок
+        _builder.Body("Продажи выросли");                    // то же тело
+        return _builder.Build();                             // подвал не вызывался — в отчёте его нет
+    }
 }</code></pre>
     </div>
     <p>Конкретных строителей два — <code>HtmlReportBuilder</code> (оборачивает детали в теги) и
@@ -181,13 +189,18 @@ sealed class ReportDirector                                  // директор
       прогон:</p>
     <div class="codewrap">
       <pre><code class="language-text">ok   | директор задаёт порядок шагов, а не клиент | &lt;h1&gt;Отчёт&lt;/h1&gt;&lt;p&gt;Продажи выросли&lt;/p&gt;&lt;footer&gt;2024&lt;/footer&gt;
-ok   | директор не знает конкретный Builder: тот же сценарий, другой формат | Отчёт / Продажи выросли / 2024</code></pre>
+ok   | директор не знает конкретный Builder: тот же сценарий, другой формат | Отчёт / Продажи выросли / 2024
+ok   | директор хранит несколько рецептов: BuildShortReport() без подвала | &lt;h1&gt;Отчёт&lt;/h1&gt;&lt;p&gt;Продажи выросли&lt;/p&gt;</code></pre>
     </div>
     <ul>
       <li><strong>Первая строка</strong> — <code>ReportDirector(new HtmlReportBuilder()).Build()</code>: директор
         вызвал шаги в порядке <code>Title → Body → Footer</code>, а склейку сделал конкретный строитель.</li>
       <li><strong>Вторая строка</strong> — тот же директор с <code>TextReportBuilder</code>: сценарий не изменился,
         формат другой. В этом и смысл директора — <strong>порядок шагов задаёт не клиент</strong>.</li>
+      <li><strong>Третья строка</strong> — <code>ReportDirector(new HtmlReportBuilder()).BuildShortReport()</code>:
+        второй готовый «рецепт» того же директора — только <code>Title → Body</code>, без подвала. Рецепты (состав
+        и порядок шагов) живут в директоре и работают с любым строителем — клиенту не нужно повторять цепочку
+        шагов у себя.</li>
     </ul>
     <div class="box note">
       <span class="t">Где директор остаётся в .NET, а где его нет</span>
@@ -266,7 +279,7 @@ ok   | время: Fluent Builder медленнее конструктора, �
     <p>В главе строитель собирал заказ. В проекте на том же приёме держится вся инициализация: конфигурация,
       хост, модель EF Core и правила валидации. Ниже четыре уровня (эти четыре Builder’а в проде) и отдельный
       блок «Правила и детали продакшена» — про порядок шагов и границу сборки. Метаданные и числа — из прогона
-      стендом <code>dotnet run --project scripts/probe/BuilderProbe</code> (25 проверок, расхождений нет) на
+      стендом <code>dotnet run --project scripts/probe/BuilderProbe</code> (26 проверок, расхождений нет) на
       .NET 8, Microsoft.EntityFrameworkCore.Sqlite 8.0.13 и FluentValidation 12.2.0; боевой код приложения
       добавлен в каждый уровень и в блок правил и проверен отдельно (сказано в конце раздела).</p>
 

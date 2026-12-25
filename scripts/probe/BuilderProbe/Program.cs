@@ -30,6 +30,11 @@ Check("директор не знает конкретный Builder: тот ж�
     text == "Отчёт\nПродажи выросли\n2024",            // ожидаемый простой текст
     text.Replace("\n", " / "));                        // факт в одну строку
 
+var shortHtml = new ReportDirector(new HtmlReportBuilder()).BuildShortReport(); // второй рецепт директора: без подвала
+Check("директор хранит несколько рецептов: BuildShortReport() без подвала", // состав и порядок шагов — у директора
+    shortHtml == "<h1>Отчёт</h1><p>Продажи выросли</p>" && shortHtml != html, // Title и Body, Footer не вызывался
+    shortHtml);                                        // фактическая строка
+
 Console.WriteLine("== Fluent Builder: дефолты, точечная настройка, валидация ==");
 
 var defaults = new OrderBuilder().Build();                        // все поля — из дефолтов билдера
@@ -207,6 +212,13 @@ sealed class ReportDirector                                  // директор
         _builder.Body("Продажи выросли");                    // затем тело
         _builder.Footer("2024");                             // и в конце подвал
         return _builder.Build();                             // готовый результат
+    }
+
+    public string BuildShortReport()                         // второй рецепт: короткий отчёт — только Title и Body
+    {
+        _builder.Title("Отчёт");                             // тот же заголовок
+        _builder.Body("Продажи выросли");                    // то же тело
+        return _builder.Build();                             // подвал не вызывался — в отчёте его нет
     }
 }
 

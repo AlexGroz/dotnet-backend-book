@@ -763,12 +763,14 @@ Microsoft.Extensions.DependencyInjection 8.0.1 и MediatR 12.4.1. Один сц�
 bash scripts/probe/BuilderProbe/run.sh
 ```
 
-Двадцать пять проверок, глава 10 раздела «Паттерны» («Строитель»), .NET 8,
+Двадцать шесть проверок, глава 10 раздела «Паттерны» («Строитель»), .NET 8,
 Microsoft.EntityFrameworkCore.Sqlite 8.0.13 и FluentValidation 12.2.0:
 
 1. **Классический Builder с директором** — один `ReportDirector` с `HtmlReportBuilder` даёт
    `<h1>Отчёт</h1><p>Продажи выросли</p><footer>2024</footer>`, с `TextReportBuilder` —
-   `Отчёт / Продажи выросли / 2024`: порядок шагов задаёт директор, а не клиент.
+   `Отчёт / Продажи выросли / 2024`: порядок шагов задаёт директор, а не клиент; второй рецепт того же
+   директора — `BuildShortReport()` (только `Title → Body`, без подвала) — даёт
+   `<h1>Отчёт</h1><p>Продажи выросли</p>`.
 2. **Fluent Builder и Test Data Builder** — `new OrderBuilder().Build()` без шагов даёт валидный заказ
    (`id=1 customer=Анна status=new total=100`); три шага `With…` меняют только указанные поля
    (`total=1500 status=paid paid=True customer=Анна`); `WithTotal(-5m).Build()` бросает
