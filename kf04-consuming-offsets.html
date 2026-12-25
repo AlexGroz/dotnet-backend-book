@@ -219,6 +219,101 @@ docker exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9
         идентификатор в БД, как в книге про RabbitMQ (глава 3).</p>
     </div>
 
+    <h2>Consumer в BackgroundService и битые сообщения (DLQ)</h2>
+    <p>Примеры выше — консольные: окно ожидания и <code>Close()</code> в конце. В ASP.NET Core consumer живёт
+      в <code>BackgroundService</code>: <code>IConsumer</code> и <code>IProducer</code> для DLQ регистрируются
+      в DI как singleton (глава 3), а служба запускается через <code>AddHostedService&lt;OrdersWorker&gt;()</code>.
+      Здесь важны две вещи. <code>Consume(ct)</code> — синхронный блокирующий вызов: он занимает поток, пока не
+      придёт сообщение или не отменят токен; при отмене бросает <code>OperationCanceledException</code>
+      (документация: «Blocks until a consume result is available or the operation has been cancelled»). Без
+      <code>await Task.Yield()</code> первый же <code>Consume</code> выполняется прямо в вызове
+      <code>StartAsync</code>, который запускает службу, и старт приложения ждёт первого сообщения: в прогоне
+      <code>StartAsync</code> без <code>Task.Yield</code> вернулся только после отмены ожидания через 2 с
+      (2017 мс), а с <code>Task.Yield</code> — через 39 мс. <code>Close()</code> — в <code>finally</code>:
+      корректный выход из группы сразу запускает ребаланс остальных участников. Ниже — скелет такой службы:</p>
+
+
+    <div class="codewrap">
+      <pre><code class="language-csharp">using System.Text;                                      // Encoding.UTF8 — значения заголовков DLQ
+using System.Text.Json;                                 // JsonSerializer — разбор тела сообщения
+using Confluent.Kafka;                                  // IConsumer, IProducer, ConsumeResult, Header
+using Microsoft.Extensions.Hosting;                      // BackgroundService — фоновая служба
+
+public sealed class OrdersWorker(IConsumer&lt;string, string&gt; consumer, IProducer&lt;string, string&gt; dlq)  // оба — singleton из DI
+    : BackgroundService                             // фоновая служба: живёт всё время работы приложения
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)   // вызывает хост при старте
+    {
+        await Task.Yield();                             // отпустить старт: дальше поток занят блокирующим Consume
+        consumer.Subscribe("orders");                   // подписка на все партиции топика
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)   // работаем, пока приложение не останавливают
+            {
+                ConsumeResult&lt;string, string&gt; cr;     // сюда ляжет прочитанное сообщение
+                try
+                {
+                    cr = consumer.Consume(stoppingToken);   // блокирующий вызов; отмена → OperationCanceledException
+                }
+                catch (OperationCanceledException)          // штатная остановка приложения
+                {
+                    break;                                  // выходим из цикла; Close() — в finally
+                }
+                try
+                {
+                    Process(cr);                        // разбор и валидация сообщения
+                    consumer.Commit(cr);                // обработали — сдвигаем оффсет группы
+                }
+                catch (Exception ex)                    // сообщение, на котором обработка падает всегда
+                {
+                    await SendToDlqAsync(cr, ex, stoppingToken); // перекладываем в топик orders-dlq
+                    consumer.Commit(cr);                // и только потом коммит: иначе застрянем на нём навсегда
+                }
+            }
+        }
+        finally
+        {
+            consumer.Close();                           // выйти из группы: остальные сразу узнают о ребалансе
+        }
+    }
+
+    private static void Process(ConsumeResult&lt;string, string&gt; cr)   // пример обработки: разбор JSON
+    {
+        _ = JsonSerializer.Deserialize&lt;Order&gt;(cr.Message.Value, new JsonSerializerOptions(JsonSerializerDefaults.Web)) // "not-json" бросит JsonException
+            ?? throw new InvalidOperationException("пустое тело");  // null — тоже битое сообщение
+    }
+
+    private Task&lt;DeliveryResult&lt;string, string&gt;&gt; SendToDlqAsync(   // пересылка битого сообщения
+        ConsumeResult&lt;string, string&gt; cr, Exception ex, CancellationToken ct)
+        =&gt; dlq.ProduceAsync("orders-dlq", new Message&lt;string, string&gt;   // топик рядом с основным: orders-dlq
+        {
+            Key = cr.Message.Key,                      // ключ сохраняем: видно, в какую партицию шло сообщение
+            Value = cr.Message.Value,                  // тело как пришло — разбираться с ним будут отдельно
+            Headers = new Headers                      // заголовки: откуда и почему
+            {
+                new Header("x-origin-topic", Encoding.UTF8.GetBytes(cr.Topic)),   // исходный топик
+                new Header("x-error", Encoding.UTF8.GetBytes(ex.Message)),        // текст ошибки
+            },
+        }, ct);                                        // ждём отчёт о доставке, как в главе 3
+}
+
+public record Order(int Id);                           // контракт сообщения: {"id":1}</code></pre>
+    </div>
+    <p><strong>Битые сообщения.</strong> Встроенного DLQ в Kafka нет: его собирают из обычного топика — по
+      соглашению это имя основного топика плюс <code>-dlq</code> (<code>orders</code> →
+      <code>orders-dlq</code>). Если обработчик всегда падает на одном сообщении (не разобрался JSON, не прошла
+      валидация), а оффсет не коммитится, consumer будет возвращаться к нему бесконечно и вся партиция встанет.
+      Поэтому такое сообщение перекладывают в <code>orders-dlq</code> (в заголовках — исходный топик и текст
+      ошибки) и только после этого вызывают <code>Commit(cr)</code>: если запись в DLQ не удалась, коммита нет и
+      сообщение придёт снова — это лучше, чем потерять его. Разбирают DLQ отдельной группой и вручную, а не в
+      основном потоке.</p>
+    <p>Проверено на стенде из трёх брокеров. Сообщение с ключом <code>dlq-bad</code> и телом
+      <code>not-json</code> попало в <code>orders-dlq</code> (партиция 0, оффсет 0) с заголовками
+      <code>x-origin-topic: orders</code> и <code>x-error: 'not-json' is an invalid JSON literal…</code>;
+      следом в той же партиции обработалось и закоммитилось следующее сообщение (<code>{"id":2}</code>), в группе
+      <code>CURRENT-OFFSET = 2</code>, <code>LAG = 0</code>. При остановке <code>Consume(ct)</code> бросил
+      <code>OperationCanceledException</code>, служба вызвала <code>Close()</code>, <code>StopAsync</code> занял
+      71 мс.</p>
 
     <h2>LAG: насколько группа отстала</h2>
     <p>Главная метрика consumer'а — <strong>lag</strong>: сколько записей в партиции ещё не прочитано группой.

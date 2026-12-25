@@ -111,6 +111,34 @@ delivered: key=order-3 partition=2 offset=0</code></pre>
     <p>Три разных партиции и оффсет 0 в каждой — потому что ключи разные, а топик новый (глава 2). Если запустить
       программу ещё раз, те же ключи попадут в те же партиции, а оффсеты станут 1, 1, 1: ключ определяет журнал,
       а оффсет — место в нём.</p>
+    <div class="box note">
+      <span class="t">Producer в ASP.NET Core: один на процесс</span>
+      <p><code>IProducer&lt;TKey, TValue&gt;</code> потокобезопасен: документация librdkafka (раздел
+        «Threads and callbacks») говорит, что «the API is completely thread-safe and the calling application may
+        call any of the API functions from any of its own threads at any time». Поэтому в ASP.NET Core producer
+        регистрируют в DI как singleton, а не создают на каждый запрос: соединение с брокером и очередь
+        батчинга у приложения одни. Перед остановкой вызывают <code>Flush</code> — он досылает то, что ещё
+        висит в очереди клиента:</p>
+      <div class="codewrap">
+        <pre><code class="language-csharp">using Confluent.Kafka;                                             // IProducer, ProducerBuilder
+
+// Program.cs — один producer на процесс: потокобезопасен, поэтому Singleton, а не «на каждый запрос»
+builder.Services.AddSingleton&lt;IProducer&lt;string, string&gt;&gt;(_ =&gt;        // фабрика DI вызовется один раз
+    new ProducerBuilder&lt;string, string&gt;(config).Build());               // config — тот же ProducerConfig
+app.Lifetime.ApplicationStopping.Register(() =&gt;                     // хук на остановку приложения
+    app.Services.GetRequiredService&lt;IProducer&lt;string, string&gt;&gt;()          // тот же экземпляр из DI
+        .Flush(TimeSpan.FromSeconds(5)));                             // досылаем очередь клиента, ждём до 5 с</code></pre>
+      </div>
+      <p>В прогоне: фабрика DI вызвана один раз (экземпляр один и тот же), шесть параллельных задач отправили
+        сообщения через этот один producer, а <code>Flush</code> на остановке вернул <code>0</code>.</p>
+      <p>Для типизированных контрактов в проде вместо ручного JSON ставят сериализатор через
+        <code>SetValueSerializer</code>: у <code>ProducerBuilder</code> две перегрузки — под синхронный
+        <code>ISerializer&lt;T&gt;</code> и под асинхронный <code>IAsyncSerializer&lt;T&gt;</code>. Готовые
+        сериализаторы даёт Schema Registry: пакеты <code>Confluent.SchemaRegistry.Serdes.Avro</code>,
+        <code>…Serdes.Protobuf</code>, <code>…Serdes.Json</code> (все версии 2.16.0). Схема сообщения хранится
+        в реестре, а у Avro-сериализатора запись в Kafka начинается с magic byte (1 байт) и 4 байт
+        идентификатора схемы, дальше идут данные.</p>
+    </div>
     <p>Что лежит в отчёте о доставке (<code>DeliveryResult&lt;TKey, TValue&gt;</code>):</p>
     <table>
       <thead><tr><th>Поле</th><th>Что означает</th></tr></thead>
