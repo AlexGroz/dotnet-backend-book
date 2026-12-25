@@ -182,6 +182,24 @@ sealed class ReportDirector                                  // директор
         _builder.Body("Продажи выросли");                    // то же тело
         return _builder.Build();                             // подвал не вызывался — в отчёте его нет
     }
+}
+
+sealed class HtmlReportBuilder : IReportBuilder             // конкретный строитель: HTML
+{
+    private string _title = "", _body = "", _footer = "";    // три детали, собранные по шагам
+    public void Title(string v) =&gt; _title = $"&lt;h1&gt;{v}&lt;/h1&gt;"; // заголовок в теге h1
+    public void Body(string v) =&gt; _body = $"&lt;p&gt;{v}&lt;/p&gt;";     // тело в теге p
+    public void Footer(string v) =&gt; _footer = $"&lt;footer&gt;{v}&lt;/footer&gt;"; // подвал в теге footer
+    public string Build() =&gt; _title + _body + _footer;       // склейка в HTML
+}
+
+sealed class TextReportBuilder : IReportBuilder             // второй строитель: простой текст
+{
+    private string _title = "", _body = "", _footer = "";    // те же три детали
+    public void Title(string v) =&gt; _title = v;               // без разметки
+    public void Body(string v) =&gt; _body = v;                 // без разметки
+    public void Footer(string v) =&gt; _footer = v;             // без разметки
+    public string Build() =&gt; $"{_title}\n{_body}\n{_footer}"; // склейка через перевод строки
 }</code></pre>
     </div>
     <p>Конкретных строителей два — <code>HtmlReportBuilder</code> (оборачивает детали в теги) и
