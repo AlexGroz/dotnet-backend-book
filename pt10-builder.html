@@ -200,7 +200,12 @@ sealed class TextReportBuilder : IReportBuilder             // второй ст
     public void Body(string v) =&gt; _parts.Add(v);             // без разметки
     public void Footer(string v) =&gt; _parts.Add(v);           // без разметки
     public string Build() =&gt; string.Join("\n", _parts);      // склейка через перевод строки
-}</code></pre>
+}
+
+// клиентский код: создаём директора с нужным строителем и запускаем его рецепт
+var html = new ReportDirector(new HtmlReportBuilder()).Build();             // первый рецепт: полный отчёт в HTML
+var text = new ReportDirector(new TextReportBuilder()).Build();             // тот же рецепт, другой формат — простой текст
+var shortHtml = new ReportDirector(new HtmlReportBuilder()).BuildShortReport(); // второй рецепт: короткий отчёт без подвала</code></pre>
     </div>
     <p>Конкретных строителей два — <code>HtmlReportBuilder</code> (оборачивает детали в теги) и
       <code>TextReportBuilder</code> (склеивает переводом строки). Директор их не различает, что и показывает
@@ -211,11 +216,12 @@ ok   | директор не знает конкретный Builder: тот ж�
 ok   | директор хранит несколько рецептов: BuildShortReport() без подвала | &lt;h1&gt;Отчёт&lt;/h1&gt;&lt;p&gt;Продажи выросли&lt;/p&gt;</code></pre>
     </div>
     <ul>
-      <li><strong>Первая строка</strong> — <code>ReportDirector(new HtmlReportBuilder()).Build()</code>: директор
-        вызвал шаги в порядке <code>Title → Body → Footer</code>, а склейку сделал конкретный строитель.</li>
-      <li><strong>Вторая строка</strong> — тот же директор с <code>TextReportBuilder</code>: сценарий не изменился,
-        формат другой. В этом и смысл директора — <strong>порядок шагов задаёт не клиент</strong>.</li>
-      <li><strong>Третья строка</strong> — <code>ReportDirector(new HtmlReportBuilder()).BuildShortReport()</code>:
+      <li><strong>Первая строка</strong> — <code>new ReportDirector(new HtmlReportBuilder()).Build()</code>:
+        директор вызвал шаги в порядке <code>Title → Body → Footer</code>, а склейку сделал конкретный строитель.</li>
+      <li><strong>Вторая строка</strong> — <code>new ReportDirector(new TextReportBuilder()).Build()</code>: тот же
+        директор, другой строитель — сценарий не изменился, формат другой. В этом и смысл директора —
+        <strong>порядок шагов задаёт не клиент</strong>.</li>
+      <li><strong>Третья строка</strong> — <code>new ReportDirector(new HtmlReportBuilder()).BuildShortReport()</code>:
         второй готовый «рецепт» того же директора — только <code>Title → Body</code>, без подвала. Рецепты (состав
         и порядок шагов) живут в директоре и работают с любым строителем — клиенту не нужно повторять цепочку
         шагов у себя.</li>
