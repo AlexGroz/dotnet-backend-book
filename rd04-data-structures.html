@@ -227,10 +227,16 @@ Console.WriteLine($"q: {string.Join(", ", await db.ListRangeAsync("q"))}");
 // LPUSH q task-0 — тот же список, но с ДРУГОГО конца (левого): элемент встал первым
 await db.ListLeftPushAsync("q", "task-0");
 Console.WriteLine($"after lpush task-0: {string.Join(", ", await db.ListRangeAsync("q"))}");
-// after lpush task-0: task-0, task-2, task-3, task-4, task-5</code></pre>
+// after lpush task-0: task-0, task-2, task-3, task-4, task-5
+
+// LPUSH q task-6 task-7 — пачкой с ЛЕВОГО конца: каждый следующий элемент встаёт в начало,
+// поэтому в списке они окажутся в ОБРАТНОМ порядке — сначала task-7, за ним task-6
+var lenAfterLeft = await db.ListLeftPushAsync("q", new RedisValue[] { "task-6", "task-7" });
+Console.WriteLine($"after lpush task-6 task-7 (len {lenAfterLeft}): {string.Join(", ", await db.ListRangeAsync("q"))}");  // task-7 первым
+// after lpush task-6 task-7 (len 7): task-7, task-6, task-0, task-2, task-3, task-4, task-5</code></pre>
     </div>
-    <p>Итого добавить элемент можно тремя способами — это <code>RPUSH</code> с одним значением, <code>RPUSH</code>
-      с массивом и <code>LPUSH</code> с другого конца:</p>
+    <p>Итого добавить элемент можно четырьмя способами — по одному и пачкой с правого конца
+      (<code>RPUSH</code>) и с левого (<code>LPUSH</code>):</p>
     <table>
       <thead><tr><th>C#</th><th>Команда</th><th>Результат</th></tr></thead>
       <tbody>
@@ -241,13 +247,19 @@ Console.WriteLine($"after lpush task-0: {string.Join(", ", await db.ListRangeAsy
           <code>4</code></td></tr>
         <tr><td><code>ListLeftPushAsync("q", "task-0")</code></td><td><code>LPUSH q task-0</code></td>
           <td>в левый конец — элемент становится первым</td></tr>
+        <tr><td><code>ListLeftPushAsync("q", new RedisValue[] { … })</code></td>
+          <td><code>LPUSH q task-6 task-7</code></td><td>несколько элементов одной командой; каждый
+          следующий встаёт первым, поэтому в списке они в обратном порядке:
+          <code>task-7, task-6, task-0, …</code>, длина <code>7</code></td></tr>
       </tbody>
     </table>
     <p>Массива в параметрах «через запятую» у метода нет: пачка передаётся именно <code>RedisValue[]</code>.
       Зато обратно метод возвращает <code>long</code> — новую длину списка, поэтому <code>LLEN</code> после
       вставки вызывать не нужно. И обратите внимание на порядок: <code>RPUSH</code> добавляет в конец, а
       <code>LPOP</code> забирает из начала — это и есть очередь «первым пришёл, первым ушёл» из первой части
-      примера.</p>
+      примера. У <code>LPUSH</code> с массивом порядок обратный: <code>LPUSH q task-6 task-7</code> кладёт
+      <code>task-6</code>, а следом <code>task-7</code> — и первым в списке оказывается <code>task-7</code>
+      (в прогоне: <code>task-7, task-6, task-0, task-2, task-3, task-4, task-5</code>).</p>
     <p>Блокирующий вариант в Redis — команда <code>BLPOP</code>. Тонкость, которая ломает половину примеров из
       интернета: <strong>в <code>StackExchange.Redis</code> 2.8 у <code>IDatabase</code> нет типизированного
       <code>ListLeftPop(key, timeout)</code></strong> — есть только неблокирующий вариант и вариант с

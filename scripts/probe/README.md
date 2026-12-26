@@ -1186,29 +1186,33 @@ bash scripts/probe/MsCaseProbe/run.sh
 (в стенде — пошаговая модель очереди).
 
 
-## Redis-главы: пайплайны, транзакции, Pub/Sub и RedLock.net
+## Redis-главы: списки, пайплайны, транзакции, Pub/Sub и RedLock.net
 
 ```bash
 docker compose -f scripts/probe/redis/docker-compose.yml up -d   # rds (6379) и rl1–rl3 (7010–7012)
-scripts/probe/RedisProbe/run.sh                                  # прогнать четыре опыта
+scripts/probe/RedisProbe/run.sh                                  # прогнать пять опытов
 ```
 
-Стенд `redis/docker-compose.yml`: один `redis:7.4.12` на 6379 (контейнер `rds`) для главы 8 и три независимых
+Стенд `redis/docker-compose.yml`: один `redis:7.4.12` на 6379 (контейнер `rds`) для глав 4 и 8 и три независимых
 `redis:7.4.12` на 7010–7012 (`rl1`, `rl2`, `rl3`) для кворума Redlock из главы 7. Проект — `RedisProbe`
 (StackExchange.Redis 2.8.58, RedLock.net 2.3.2, Microsoft.Extensions.Caching.Memory 8.0.1):
 
-1. **Пайплайны** — 500 `StringSetAsync` по одной против 500 через `db.CreateBatch()`: 71–75 мс против 1–6 мс
+1. **Списки (глава 4)** — `RPUSH`/`LPUSH` одним значением и массивом: `RPUSH` пачкой дописывает в конец в
+   порядке аргументов (`task-4, task-5`), а `LPUSH` пачкой кладёт каждый следующий элемент в начало, поэтому в
+   списке обратный порядок — `after lpush task-6 task-7 (len 7): task-7, task-6, task-0, task-2, task-3, task-4,
+   task-5`.
+2. **Пайплайны** — 500 `StringSetAsync` по одной против 500 через `db.CreateBatch()`: 71–75 мс против 1–6 мс
    (три прогона), `tasks[0].Result = True`.
-2. **Транзакции** — `CreateTransaction()` с `Condition.StringEqual`: `executed=True/90/True`, затем
+3. **Транзакции** — `CreateTransaction()` с `Condition.StringEqual`: `executed=True/90/True`, затем
    `executed=False` и `TaskCanceledException` в задаче невыполненной команды, затем `True/80`; ошибка выполнения
    внутри `MULTI` (`INCR` по строке) не откатывает остальные команды (`tx:a=abc`, `tx:b=2`), а ошибка до `EXEC`
    даёт `EXECABORT`.
-3. **Двухуровневый кэш** — две реплики с `MemoryCache` поверх Redis: `Publish` получают 2 подписчика, после
+4. **Двухуровневый кэш** — две реплики с `MemoryCache` поверх Redis: `Publish` получают 2 подписчика, после
    инвалидации обе читают `price=200` из Redis, третье чтение — `L1 hit`.
-4. **RedLock.net** — лок на трёх узлах (ключ `redlock:job:nightly`), вторая реплика лок не берёт; после 3,5 с
+5. **RedLock.net** — лок на трёх узлах (ключ `redlock:job:nightly`), вторая реплика лок не берёт; после 3,5 с
    при TTL 2 с ключ продлён (осталось 1,948 с), третья реплика лок не получила; после `Dispose` ключа нет.
 
-Вывод прогона копируется в главы rd07 и rd08 дословно.
+Вывод прогона копируется в главы rd04, rd07 и rd08 дословно.
 
 ## RabbitMQ-главы: shovel, диагностика, Outbox и MassTransit
 

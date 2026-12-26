@@ -23,6 +23,9 @@ echo "== MULTI/EXEC глазами redis-cli =="
 printf 'MULTI\nSET tx:raw abc\nINCR tx:raw\nSET tx:raw2 yes\nEXEC\nGET tx:raw\nGET tx:raw2\n' \
     | docker exec -i rds redis-cli                       # сырой протокол транзакции с ошибкой внутри
 
+echo "== списки: LPUSH/RPUSH одним значением и массивом (глава 4) =="
+dotnet run --project "$PROBE" -- lists                   # порядок элементов при LPUSH пачкой
+
 echo "== двухуровневый кэш: L1 MemoryCache + L2 Redis + Pub/Sub =="
 dotnet run --project "$PROBE" -- pubsub                 # инвалидация L1 на всех репликах
 

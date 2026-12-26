@@ -175,3 +175,22 @@ if (mode == "redlock")                                 // опыт: RedLock.net 
     Console.WriteLine($"после Dispose: ключ есть={await rl1Db.KeyExistsAsync("redlock:job:nightly")}");  // ключа нет
     return;
 }
+
+if (mode == "lists")                                   // опыт: LPUSH/RPUSH одним значением и массивом (глава 4)
+{
+    await using var mux = await ConnectionMultiplexer.ConnectAsync(Redis);  // одно соединение
+    var db = mux.GetDatabase(4);                       // БД 4: отдельная от других опытов
+    await db.KeyDeleteAsync("q");                      // DEL q — чистим ключ от прошлых запусков
+    await db.ListRightPushAsync("q", new RedisValue[] { "task-1", "task-2" });  // RPUSH q task-1 task-2
+    Console.WriteLine($"lpop:   {await db.ListLeftPopAsync("q")}");      // LPOP q — первый с левого конца
+    Console.WriteLine($"length: {await db.ListLengthAsync("q")}");       // LLEN q — сколько осталось
+    var lenAfter = await db.ListRightPushAsync("q", "task-3");          // RPUSH q task-3 одним значением
+    Console.WriteLine($"pushed task-3, length: {lenAfter}");            // новая длина списка
+    await db.ListRightPushAsync("q", new RedisValue[] { "task-4", "task-5" });  // RPUSH пачкой
+    Console.WriteLine($"q: {string.Join(", ", await db.ListRangeAsync("q"))}");  // LRANGE q 0 -1
+    await db.ListLeftPushAsync("q", "task-0");                          // LPUSH q task-0 — в левый конец
+    Console.WriteLine($"after lpush task-0: {string.Join(", ", await db.ListRangeAsync("q"))}");
+    var lenAfterLeft = await db.ListLeftPushAsync("q", new RedisValue[] { "task-6", "task-7" });  // LPUSH пачкой
+    Console.WriteLine($"after lpush task-6 task-7 (len {lenAfterLeft}): {string.Join(", ", await db.ListRangeAsync("q"))}");
+    return;
+}
