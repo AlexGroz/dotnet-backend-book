@@ -194,3 +194,20 @@ if (mode == "lists")                                   // опыт: LPUSH/RPUSH 
     Console.WriteLine($"after lpush task-6 task-7 (len {lenAfterLeft}): {string.Join(", ", await db.ListRangeAsync("q"))}");
     return;
 }
+
+if (mode == "sets")                                    // опыт: SADD одним элементом (bool) и массивом (long), глава 4
+{
+    await using var mux = await ConnectionMultiplexer.ConnectAsync(Redis);  // одно соединение
+    var db = mux.GetDatabase(4);                       // БД 4: отдельная от других опытов
+    await db.KeyDeleteAsync("tags:post:1");            // DEL — начинаем с чистого ключа
+    bool addedNew = await db.SetAddAsync("tags:post:1", "redis");       // SADD одним элементом → bool
+    Console.WriteLine($"added redis: {addedNew}");     // True — элемента ещё не было
+    long addedByArray = await db.SetAddAsync("tags:post:1", new RedisValue[] { "redis", "cache", "dotnet" });
+    Console.WriteLine($"array added: {addedByArray}"); // 2: redis уже есть, добавились cache и dotnet
+    bool addedAgain = await db.SetAddAsync("tags:post:1", "redis");     // повтор того же элемента → False
+    Console.WriteLine($"added redis again: {addedAgain}");              // False — множество не изменилось
+    Console.WriteLine($"contains redis: {await db.SetContainsAsync("tags:post:1", "redis")}");  // True
+    Console.WriteLine($"contains cobol: {await db.SetContainsAsync("tags:post:1", "cobol")}");  // False
+    Console.WriteLine($"length:         {await db.SetLengthAsync("tags:post:1")}");              // 3
+    return;
+}

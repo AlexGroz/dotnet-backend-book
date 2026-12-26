@@ -292,9 +292,22 @@ Console.WriteLine($"blpop: {blpop} after {sw.ElapsedMilliseconds} ms");
     <div class="codewrap">
       <pre><code class="language-csharp">await db.KeyDeleteAsync("tags:post:1");      // DEL — начинаем с чистого ключа
 
-// SADD tags:post:1 redis cache dotnet — три элемента одной командой;
-// дубликаты игнорируются, поэтому повторный SADD ничего не изменит
-await db.SetAddAsync("tags:post:1", new RedisValue[] { "redis", "cache", "dotnet" });
+// SADD tags:post:1 redis — один элемент (перегрузка с RedisValue) возвращает bool:
+// True — элемент добавлен, False — такой уже был
+bool addedNew = await db.SetAddAsync("tags:post:1", "redis");
+Console.WriteLine($"added redis: {addedNew}");           // True — элемент добавлен
+// added redis: True
+
+// SADD tags:post:1 redis cache dotnet — три аргумента одной командой (перегрузка с RedisValue[]):
+// возвращает long — сколько новых элементов реально добавилось; дубликаты игнорируются
+long addedByArray = await db.SetAddAsync("tags:post:1", new RedisValue[] { "redis", "cache", "dotnet" });
+Console.WriteLine($"array added: {addedByArray}");       // 2: redis уже был, добавлены cache и dotnet
+// array added: 2
+
+// SADD tags:post:1 redis — тот же элемент ещё раз: он уже в множестве, поэтому False
+bool addedAgain = await db.SetAddAsync("tags:post:1", "redis");
+Console.WriteLine($"added redis again: {addedAgain}");   // False — элемент уже был в множестве
+// added redis again: False
 
 // SISMEMBER tags:post:1 redis — «есть ли элемент»: True или False
 Console.WriteLine($"contains redis: {await db.SetContainsAsync("tags:post:1", "redis")}");
@@ -306,6 +319,12 @@ Console.WriteLine($"contains cobol: {await db.SetContainsAsync("tags:post:1", "c
 Console.WriteLine($"length:         {await db.SetLengthAsync("tags:post:1")}");
 // length:         3</code></pre>
     </div>
+    <p>Возвращаемое значение <code>SetAddAsync</code> зависит от перегрузки: с одним элементом это
+      <code>bool</code> — <code>True</code>, если элемент добавлен, и <code>False</code>, если он уже был
+      (в прогоне: <code>added redis: True</code>, затем <code>added redis again: False</code>); с массивом
+      <code>RedisValue[]</code> — <code>long</code>, сколько новых элементов реально добавилось
+      (<code>array added: 2</code>: <code>redis</code> уже был, добавились <code>cache</code> и
+      <code>dotnet</code>).</p>
     <p>Строки с капсом в комментариях выше — это <strong>имена команд Redis</strong>, которые вызываются
       за каждым методом (<code>SET</code>, <code>GET</code>, <code>INCR</code>, <code>HSET</code>,
       <code>SADD</code>, <code>SMEMBERS</code>). Полезно уметь читать обе записи: в <code>redis-cli</code>,
