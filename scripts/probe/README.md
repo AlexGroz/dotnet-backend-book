@@ -1293,3 +1293,15 @@ WaitMilliseconds=200`, попытка 2 успешна, `Offsets committed` (Par
 (`AddKafka` без ручного `CreateKafkaBus().StartAsync()`) шина не стартует: публикация падает
 `ProduceException: Broker: Unknown topic or partition`, топик `CreateTopicIfNotExists` не создаётся.
 
+
+## MediatorEndpointProbe: эндпоинт с параметром ISender (глава pt11)
+
+```bash
+scripts/probe/MediatorEndpointProbe/run.sh
+```
+
+Маленький стенд (MediatR 12.4.1 + `Microsoft.AspNetCore.App`, NuGet-хостов не поднимает): проверяет фрагмент
+«Разминка» главы pt11 — эндпоинт Minimal API объявляет `ISender` параметром, а `AddMediatR` регистрирует медиатора
+в DI. Прогон: `POST /orders?total=1000` → `200`, тело `1`, в `OrderStore` сумма `900.0` (обработчик применил скидку
+×0.9). Стенд вынесен отдельно, потому что число проверок `MediatorProbe` (17) цитируется в главах pt06 и pt08.
+

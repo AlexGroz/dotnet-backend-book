@@ -54,8 +54,9 @@ public sealed class CreateOrderHandler : IRequestHandler&lt;CreateOrderCommand, 
         =&gt; Task.FromResult(_store.Create(Math.Round(request.Total * 0.9m, 2))); // скидка ×0.9 и новая строка
 }
 
-// вызов из контроллера или endpoint:
-var id = await sender.Send(new CreateOrderCommand(1000m));   // медиатор сам найдёт CreateOrderHandler</code></pre>
+// endpoint в Program.cs: ISender не создают вручную — его подставляет контейнер DI
+app.MapPost("/orders", async (decimal total, ISender sender, CancellationToken ct) =&gt; // ISender приходит параметром
+    Results.Ok(await sender.Send(new CreateOrderCommand(total), ct)));   // медиатор сам найдёт CreateOrderHandler</code></pre>
     </div>
     <p>Четыре шага без единого <code>new CreateOrderHandler</code> в вызывающем коде:</p>
     <ol>
@@ -64,7 +65,11 @@ var id = await sender.Send(new CreateOrderCommand(1000m));   // медиатор
       <li><strong>Обработчик</strong> — класс, который умеет выполнить эту команду
         (<code>IRequestHandler&lt;CreateOrderCommand, int&gt;</code>). Один класс на одну операцию.</li>
       <li><strong>Медиатор</strong> — <code>ISender</code>: получает объект команды и находит её обработчика. Это
-        второй паттерн — «Медиатор»: вызывающий знает только «отправь запрос», а не «вызови конкретный класс».</li>
+        второй паттерн — «Медиатор»: вызывающий знает только «отправь запрос», а не «вызови конкретный класс».
+        В эндпоинте <code>ISender</code> объявлен параметром, а в контейнере его регистрирует
+        <code>AddMediatR(…)</code> — руками медиатор не создают. Проверено запуском (стенд
+        <code>scripts/probe/MediatorEndpointProbe</code>): <code>POST /orders?total=1000</code> вернул
+        <code>200</code> и <code>id=1</code>, в хранилище легло <code>900.0</code> (скидка ×0.9).</li>
       <li><strong>Запрос</strong> — то же самое для чтения: <code>GetTotalQuery</code> и его обработчик ничего не
         меняют.</li>
     </ol>
