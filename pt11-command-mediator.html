@@ -502,17 +502,19 @@ public sealed class OrderTotalHandler(ShopDb db) : IRequestHandler&lt;OrderTotal
 │     │  ├─ CreateMiniOrderHandler.cs      ← её обработчик
 │     │  ├─ MiniTotal.cs                   ← запрос-объект
 │     │  └─ MiniTotalHandler.cs            ← его обработчик
-│     └─ Cqrs/
-│        ├─ CreateOrderCommand.cs          ← команда MediatR (уровень 2)
-│        ├─ CreateOrderHandler.cs          ← пишет в OrderStore, публикует OrderCreated
-│        ├─ GetTotalQuery.cs               ← запрос MediatR
-│        ├─ GetTotalHandler.cs             ← только читает
+│     ├─ Commands/                         ← команды (CQRS): создают и меняют состояние
+│     │  ├─ CreateOrderCommand.cs          ← команда MediatR (уровень 2)
+│     │  ├─ CreateOrderHandler.cs          ← пишет в OrderStore, публикует OrderCreated
+│     │  ├─ PlaceOrderCommand.cs           ← команда записи (EF Core)
+│     │  └─ PlaceOrderHandler.cs           ← Add + SaveChangesAsync + ILogger
+│     ├─ Queries/                          ← запросы (CQRS): только чтение
+│     │  ├─ GetTotalQuery.cs               ← запрос MediatR
+│     │  ├─ GetTotalHandler.cs             ← только читает
+│     │  ├─ OrderTotalQuery.cs             ← запрос чтения (EF Core)
+│     │  └─ OrderTotalHandler.cs           ← AsNoTracking + Select + FirstAsync
+│     └─ EventHandlers/                    ← обработчики событий (CQRS, INotification)
 │        ├─ OrderCreated.cs                ← событие (INotification)
-│        ├─ EmailOnOrderCreated.cs         ← подписчик события
-│        ├─ PlaceOrderCommand.cs           ← команда записи (CQRS, EF Core)
-│        ├─ PlaceOrderHandler.cs           ← Add + SaveChangesAsync + ILogger
-│        ├─ OrderTotalQuery.cs             ← запрос чтения (EF Core)
-│        └─ OrderTotalHandler.cs           ← AsNoTracking + Select + FirstAsync
+│        └─ EmailOnOrderCreated.cs         ← подписчик события
 └─ Infrastructure/
    └─ Data/
       ├─ ShopDb.cs                         ← EF-контекст
