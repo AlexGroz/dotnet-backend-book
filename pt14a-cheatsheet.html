@@ -305,11 +305,18 @@ public sealed record OrderTotalQuery(int OrderId) : IRequest&lt;decimal&gt;;   /
     <h2>Прокси · <a href="pt12-proxy.html">глава 12</a></h2>
     <p><strong>Когда брать:</strong> когда нужен контроль доступа к реальному объекту за тем же интерфейсом:
       кэш, права, ленивое создание — обёртка вправе вообще не вызывать реальный объект. <strong>Цена и
-      ловушка:</strong> <code>DispatchProxy</code> — 64 Б на вызов (≈58.5 мс на 200 000), Castle — 144 Б
-      (≈47.5 мс) против ≈4.3 мс и 0 Б у прямого вызова; прокси не ставят в горячий цикл; ленивый EF-прокси прячет
-      запрос — в списках пишут <code>Include</code>.</p>
+      ловушка:</strong> свой кэш-прокси — 0 Б на вызов (≈20.4 мс на 200 000), <code>DispatchProxy</code> — 64 Б
+      на вызов (≈58.5 мс), Castle — 144 Б (≈47.5 мс) против ≈4.3 мс и 0 Б у прямого вызова; прокси не ставят
+      в горячий цикл; ленивый EF-прокси прячет запрос — в списках пишут <code>Include</code>.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Уровень 1: DispatchProxy — прокси-тип генерируется в рантайме
+      <pre><code class="language-csharp">// Уровень 0: свой прокси-класс через DI (0 Б на вызов)
+builder.Services.AddSingleton&lt;IPriceCatalog&gt;(sp =&gt;                // прокси-синглтон: кэш один на всех
+    new CachingPriceProxy(                                       // тот самый класс из первой половины главы
+        sp.GetRequiredService&lt;RealPriceCatalog&gt;(),                 // реальный сервис внутрь прокси
+        () =&gt; DateTimeOffset.UtcNow,                             // часы: в тестах — управляемые
+        TimeSpan.FromMinutes(1)));                               // TTL кэша
+
+// Уровень 1: DispatchProxy — прокси-тип генерируется в рантайме
 public class CachingDispatchProxy : DispatchProxy                  // перехватчик: наследник DispatchProxy из BCL
 builder.Services.AddScoped&lt;IPriceCatalog&gt;(sp =&gt;                   // наружу отдаём прокси
     CachingDispatchProxy.Wrap(sp.GetRequiredService&lt;RealPriceCatalog&gt;())); // прокси вместо реального
