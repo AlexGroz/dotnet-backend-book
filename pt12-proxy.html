@@ -293,14 +293,58 @@ services.AddSingleton&lt;IPriceCatalog&gt;(sp =&gt; new CachingPriceProxy( // п
     </div>
 
     <h2>Как это выглядит в реальном проде</h2>
-    <p>Свой прокси-класс — понятная школа, но в рабочем коде чаще встречаются прокси, которые создаёт
-      рантайм: <code>System.Reflection.DispatchProxy</code> из BCL, Castle DynamicProxy и прокси-сущности
-      EF Core для ленивой загрузки. Ниже три уровня (реальные способы: эти три генератора прокси) и отдельный
-      блок «Правила и детали продакшена» — про скрытые запросы ленивых прокси. Числа и поведение — из прогона
-      стендом <code>bash scripts/probe/ProxyProbe/run.sh</code> (27 проверок, расхождений нет) на .NET 8,
-      Castle.Core 5.1.1, Microsoft.EntityFrameworkCore.Sqlite и Microsoft.EntityFrameworkCore.Proxies 8.0.13;
-      боевой код приложения добавлен в каждый уровень и в блок правил и проверен отдельно (сказано в конце
-      раздела).</p>
+    <p>Прокси в рабочем коде — не обязательно «магия рантайма». Начинается всё с обычного класса-заместителя из
+      первой половины главы: для интерфейса с одним–тремя методами ручной прокси, зарегистрированный в DI, —
+      основной способ в проде и самый дешёвый из прокси: он ничего не генерирует в рантайме и не аллоцирует на
+      вызов (<code>0 Б</code> против 64 Б у <code>DispatchProxy</code> и 144 Б у Castle). Когда методов много или
+      проксировать нужно десятки типов, в ход идут генераторы:
+      <code>System.Reflection.DispatchProxy</code> из BCL, Castle DynamicProxy и прокси-сущности EF Core для
+      ленивой загрузки. Ниже четыре уровня (уровень 0 — свой прокси-класс через DI, дальше три генератора
+      прокси) и отдельный блок «Правила и детали продакшена» — про скрытые запросы ленивых прокси. Числа и
+      поведение — из прогона стендом <code>bash scripts/probe/ProxyProbe/run.sh</code> (27 проверок, расхождений
+      нет) на .NET 8, Castle.Core 5.1.1, Microsoft.EntityFrameworkCore.Sqlite и
+      Microsoft.EntityFrameworkCore.Proxies 8.0.13; боевой код приложения добавлен в каждый уровень и в блок
+      правил и проверен отдельно (сказано в конце раздела).</p>
+
+    <h3>Уровень 0: свой прокси-класс через DI (0 Б на вызов)</h3>
+    <p>Если интерфейс короткий — один–три метода, — отдельный прокси-класс пишут руками: это тот самый
+      <code>CachingPriceProxy</code> из первой половины главы. Он не генерирует типов в рантайме, не упаковывает
+      аргументы в массив и не аллоцирует на вызов (замер — в разделе «Чем за это платишь»: <code>0 Б</code> за
+      200 000 попаданий). В контейнере это одна строка регистрации, а потребитель — обычный класс с интерфейсом
+      в конструкторе:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: ручной прокси-класс живёт в контейнере — потребитель видит только интерфейс
+builder.Services.AddSingleton&lt;RealPriceCatalog&gt;();                 // реальный сервис — один на приложение
+builder.Services.AddSingleton&lt;IPriceCatalog&gt;(sp =&gt;                // прокси-синглтон: кэш один на всех
+    new CachingPriceProxy(                                       // тот самый класс из первой половины главы
+        sp.GetRequiredService&lt;RealPriceCatalog&gt;(),                 // реальный сервис внутрь прокси
+        () =&gt; DateTimeOffset.UtcNow,                             // часы: в тестах — управляемые
+        TimeSpan.FromMinutes(1)));                               // TTL кэша
+
+public sealed class PriceEndpoint(IPriceCatalog catalog, ILogger&lt;PriceEndpoint&gt; logger) // потребитель про прокси не знает
+{
+    public decimal Get(string sku)                                 // метод, который зовёт эндпоинт
+    {
+        var price = catalog.GetPrice(sku);                         // вызов идёт в CachingPriceProxy, а не в реальный сервис
+        logger.LogInformation("Цена {Sku}: {Price}", sku, price);   // что вернулось — в лог
+        return price;                                              // эндпоинт отдаёт цену
+    }
+}
+
+app.MapGet("/price/{sku}", (string sku, PriceEndpoint endpoint) =&gt; endpoint.Get(sku)); // эндпоинт</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: ручной прокси из DI — та же цена и 0 Б аллокаций</span>
+      <ul>
+        <li><strong>Один прокси и один кэш на приложение:</strong> два резолва <code>IPriceCatalog</code> дали
+          тот же экземпляр (<code>same-instance=True</code>).</li>
+        <li><strong>Потребитель из контейнера:</strong> <code>PriceEndpoint</code> получил
+          <code>CachingPriceProxy</code> и вернул <code>price=1990/1990 calls=1</code> — второй вызов обслужен из
+          кэша, реальный сервис вызван один раз.</li>
+        <li><strong>Аллокации:</strong> 200 000 попаданий в кэш через прокси из DI — <code>0 Б</code> (в «Чем за
+          это платишь» тот же замер рядом с <code>DispatchProxy</code> — 64 Б на вызов и Castle — 144 Б).</li>
+      </ul>
+    </div>
 
     <h3>Уровень 1: <code>DispatchProxy</code> — прокси-тип генерируется в рантайме</h3>
     <p>Вместо ручного класса-обёртки можно описать только <em>перехватчик</em>: вызовы метода интерфейса
@@ -550,11 +594,12 @@ public sealed class AuthorHandler(LibraryDb db, ILogger&lt;AuthorHandler&gt; log
       <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
     <div class="codewrap">
       <pre><code class="language-text">src/Shop.Api/
-├─ Program.cs                              ← только регистрации: AddScoped&lt;IPriceCatalog&gt;(sp =&gt; …Wrap(…)), AddSingleton&lt;ProxyGenerator&gt;(), AddDbContext&lt;LibraryDb&gt;(…UseLazyLoadingProxies())
+├─ Program.cs                              ← только регистрации: AddSingleton&lt;IPriceCatalog&gt;(sp =&gt; new CachingPriceProxy(…)), AddScoped&lt;IPriceCatalog&gt;(sp =&gt; …Wrap(…)), AddSingleton&lt;ProxyGenerator&gt;(), AddDbContext&lt;LibraryDb&gt;(…UseLazyLoadingProxies())
 ├─ Application/
 │  ├─ Pricing/
 │  │  ├─ IPriceCatalog.cs                  ← контракт: цена по артикулу
 │  │  ├─ RealPriceCatalog.cs               ← реальный сервис
+│  │  ├─ CachingPriceProxy.cs              ← ручной прокси-класс (уровень 0)
 │  │  ├─ CachingDispatchProxy.cs           ← перехватчик DispatchProxy (уровень 1)
 │  │  ├─ CachingInterceptor.cs             ← перехватчик Castle (уровень 2)
 │  │  ├─ VirtualCatalog.cs                 ← класс для CreateClassProxy
@@ -574,10 +619,12 @@ public sealed class AuthorHandler(LibraryDb db, ILogger&lt;AuthorHandler&gt; log
         <code>AuthorHandler</code>) в <code>ProxyProbe</code> не прогонялся: стенд проверяет механику
         (<code>DispatchProxy</code>, Castle, прокси-сущности EF). Версии те же — Castle.Core 5.1.1, EF Core
         Sqlite и EF Core Proxies 8.0.13. Код примеров проверен компиляцией и прогоном вне репозитория:
-        прокси из контейнера дал <code>1990/1990</code> при <code>calls=1</code> (типы
-        <code>generatedProxy_1</code> и <code>IPriceCatalogProxy</code> соответственно); контекст с
-        <code>UseLazyLoadingProxies()</code> вернул <code>AuthorProxy</code>, и <code>Books.Count</code> без
-        <code>Include</code> оказался <code>2</code>.</p>
+        ручной прокси из DI (уровень 0) дал <code>same-instance=True</code>, <code>1990/1990</code> при
+        <code>calls=1</code> и <code>0 Б</code> за 200 000 вызовов; прокси-генераторы из контейнера дали
+        <code>1990/1990</code> при <code>calls=1</code> (типы <code>generatedProxy_1</code> и
+        <code>IPriceCatalogProxy</code> соответственно); контекст с <code>UseLazyLoadingProxies()</code> вернул
+        <code>AuthorProxy</code>, и <code>Books.Count</code> без <code>Include</code> оказался
+        <code>2</code>.</p>
     </div>
 
     <h3>Чем за это платишь</h3>
