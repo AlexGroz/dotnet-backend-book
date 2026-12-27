@@ -346,6 +346,15 @@ app.MapGet("/price/{sku}", (string sku, PriceEndpoint endpoint) =&gt; endpoint.G
       </ul>
     </div>
 
+    <p>Почему в проде из трёх ручных классов первой половины главы остаётся в основном
+      <code>CachingPriceProxy</code>: для ленивой инициализации в BCL уже есть <code>Lazy&lt;T&gt;</code>
+      (<code>new Lazy&lt;IPriceCatalog&gt;(…)</code>), а права в HTTP-запросах проверяют middleware,
+      <code>[Authorize]</code> или фильтры эндпоинтов. Ручной защитный прокси
+      (<code>ProtectionPriceProxy</code>) оправдан только вне HTTP-конвейера — в
+      <code>BackgroundService</code>, обработчиках очередей или консольных утилитах, где нет ни middleware,
+      ни <code>[Authorize]</code>. <code>LazyPriceProxy</code> из первой половины главы — это тот же
+      <code>Lazy&lt;T&gt;</code>, только написанный руками: в проде берут готовый класс из BCL.</p>
+
     <h3>Уровень 1: <code>DispatchProxy</code> — прокси-тип генерируется в рантайме</h3>
     <p>Вместо ручного класса-обёртки можно описать только <em>перехватчик</em>: вызовы метода интерфейса
       попадают в <code>Invoke</code>, где видно <code>MethodInfo</code> и аргументы. Тип-прокси рантайм
