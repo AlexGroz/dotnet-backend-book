@@ -361,13 +361,41 @@ builder.Services.AddScoped&lt;OrderService&gt;();</code></pre>
       «достать что надо по ходу».</p>
 
     <h2>Как это выглядит в реальном проде</h2>
-    <p>В главе интерфейс репозитория написан руками: <code>IOrderRepository</code> с двумя методами. В проектах
-      эту границу часто строят на библиотеке <strong>Ardalis.Specification</strong>: запрос становится классом с
-      именем, а репозиторий — типовым, без <code>IQueryable</code> наружу. Ниже два уровня (Specification как класс
-      запроса и библиотечный Generic Repository) и отдельный блок «Правила и детали продакшена» — про время жизни
-      <code>DbContext</code> и границы единицы работы. SQL и числа — из прогона стендом
-      <code>SpecificationProbe</code> на EF Core 8 + SQLite, а боевой код сценариев проверен отдельно (об этом
-      сказано в конце раздела).</p>
+    <p>В главе интерфейс репозитория написан руками: <code>IOrderRepository</code> с двумя методами — это
+      уровень 0. В проектах эту границу часто строят на библиотеке <strong>Ardalis.Specification</strong>: запрос
+      становится классом с именем, а репозиторий — типовым, без <code>IQueryable</code> наружу (уровни 1–2).
+      Ниже три уровня (ручной репозиторий, Specification как класс запроса и библиотечный Generic Repository) и
+      отдельный блок «Правила и детали продакшена» — про время жизни <code>DbContext</code> и границы единицы
+      работы. SQL и числа — из прогона стендом <code>SpecificationProbe</code> на EF Core 8 + SQLite, а боевой
+      код сценариев проверен отдельно (об этом сказано в конце раздела).</p>
+
+    <h3>Уровень 0: руками — <code>IOrderRepository</code>, <code>IUnitOfWork</code> и scoped <code>DbContext</code></h3>
+    <p>Базовый прод-случай — ручной репозиторий из первой половины главы: интерфейс с методами под сценарии,
+      реализация на EF Core, отдельный <code>IUnitOfWork</code> и <code>DbContext</code> — всё scoped. В проекте
+      это строки регистрации в <code>Program.cs</code> и обработчик, который знает только интерфейсы:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs: ручной репозиторий, единица работы и сценарий — scoped, как и DbContext
+builder.Services.AddScoped&lt;IOrderRepository, EfOrderRepository&gt;();      // порт → реализация: запросы живут в EfOrderRepository
+builder.Services.AddScoped&lt;IUnitOfWork, EfUnitOfWork&gt;();                // единица работы: один SaveChangesAsync на сценарий
+builder.Services.AddScoped&lt;PayOrderHandler&gt;();                          // сценарий целиком
+builder.Services.AddDbContext&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs));    // DbContext тоже scoped — иначе «разные транзакции» и гонки
+
+public sealed class PayOrderHandler(IOrderRepository orders, IUnitOfWork uow) // сценарий: оплатить заказ (класс из раздела «Идея»)
+{
+    public async Task HandleAsync(Guid id, CancellationToken ct)              // оркестрация, без единого SQL
+    {
+        var order = await orders.GetAsync(id, ct) ?? throw new NotFoundException(id); // нет заказа — исключение
+        order.MarkAsPaid();                                                   // бизнес-правило внутри сущности
+        await uow.SaveChangesAsync(ct);                                       // одна транзакция, одна точка сохранения
+    }
+}</code></pre>
+    </div>
+    <p>Время жизни — часть контракта: <code>AddScoped</code> у репозитория, единицы работы и контекста. Если
+      кто-то из них станет <code>singleton</code>, изменения перестанут быть атомарными (раздел «Как это выглядит
+      в DI» выше). В прогоне на SQLite из первой половины главы видно, что после <code>MarkAsPaid()</code> и
+      <code>SaveChangesAsync</code> EF отправляет <code>UPDATE</code>. Вне репозитория этот уровень проверен
+      компиляцией и коротким прогоном: из одного scope резолвятся <code>PayOrderHandler</code>,
+      <code>EfOrderRepository</code> и <code>EfUnitOfWork</code>.</p>
 
     <h3>Уровень 1: запрос как класс</h3>
     <p>Здесь в игру вступает третий самостоятельный паттерн — <strong>Specification (Спецификация)</strong>: он
@@ -583,16 +611,18 @@ public sealed class CreateOrderHandler(IRepositoryBase&lt;Order&gt; orders)     
       <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
     <div class="codewrap">
       <pre><code class="language-text">src/Shop.Api/
-├─ Program.cs                              ← только регистрации: AddDbContext&lt;ShopDb&gt;(), AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;(), сценарии
+├─ Program.cs                              ← только регистрации: AddDbContext&lt;ShopDb&gt;(), AddScoped&lt;IOrderRepository, EfOrderRepository&gt;(), AddScoped&lt;IUnitOfWork, EfUnitOfWork&gt;(), AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;(), сценарии
 ├─ Application/
 │  └─ Orders/
 │     ├─ Specifications/
 │     │  └─ OverdueOrdersSpec.cs           ← именованный запрос (Ardalis.Specification)
 │     ├─ OverdueOrdersQuery.cs             ← чтение: ListAsync(spec) + ILogger
 │     ├─ CreateOrderHandler.cs             ← запись: AddAsync + SaveChangesAsync
-│     └─ PayOrderHandler.cs                ← оплата: GetByIdAsync + SaveChangesAsync + ILogger
+│     └─ PayOrderHandler.cs                ← оплата: уровень 0 — HandleAsync, уровень 2 — GetByIdAsync + SaveChangesAsync + ILogger
 └─ Infrastructure/
    └─ Orders/
+      ├─ EfOrderRepository.cs              ← ручной репозиторий на EF Core (уровень 0)
+      ├─ EfUnitOfWork.cs                   ← ручная единица работы: SaveChangesAsync (уровень 0)
       ├─ OrderRepository.cs                ← RepositoryBase&lt;Order&gt; (наследник библиотечного)
       └─ ShopDb.cs                         ← контекст EF (scoped)</code></pre>
     </div>
@@ -601,11 +631,15 @@ public sealed class CreateOrderHandler(IRepositoryBase&lt;Order&gt; orders)     
       <p>Боевой код уровней и правил (<code>OverdueOrdersQuery</code>, <code>PayOrderHandler</code>,
         <code>CreateOrderHandler</code>, регистрация в <code>Program.cs</code>) в
         <code>SpecificationProbe</code> не прогонялся: стенд проверяет API библиотеки и SQL, а не сценарии
-        приложения. Версии — Ardalis.Specification 9.1.0 и EF Core 8.0.13 (те же, что в стенде). Код
-        примеров проверен компиляцией и прогоном вне репозитория: просроченные заказы клиента вернулись
-        с сортировкой по сумме (<code>50, 100</code>), оплата через <code>GetByIdAsync</code> +
-        <code>SaveChangesAsync</code> сменила статус на <code>Paid</code>, создание заказа добавило строку
-        в таблицу.</p>
+        приложения. Уровень 0 — ручной репозиторий из первой половины главы; его проверки на SQLite
+        (<code>UPDATE</code> после <code>MarkAsPaid()</code> и <code>SaveChangesAsync</code>) описаны там, в
+        <code>SpecificationProbe</code> его нет. Вне репозитория он проверен компиляцией и коротким прогоном:
+        регистрации из <code>Program.cs</code> резолвятся (<code>PayOrderHandler</code>,
+        <code>EfOrderRepository</code>, <code>EfUnitOfWork</code>). Версии — Ardalis.Specification 9.1.0 и EF Core
+        8.0.13 (те же, что в стенде). Код примеров проверен компиляцией и прогоном вне репозитория: просроченные
+        заказы клиента вернулись с сортировкой по сумме (<code>50, 100</code>), оплата через
+        <code>GetByIdAsync</code> + <code>SaveChangesAsync</code> сменила статус на <code>Paid</code>, создание
+        заказа добавило строку в таблицу.</p>
     </div>
 
     <h3>Чем за это платишь</h3>

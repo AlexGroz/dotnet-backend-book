@@ -268,10 +268,10 @@ builder.Services.AddHttpClient("payments", c =&gt;
 // шаг 3: фабрика пришла из контейнера, имя — то же самое
 public sealed class PaymentClient(IHttpClientFactory factory)
 {
-    public Task&lt;HttpResponseMessage&gt; GetAsync(Guid id, CancellationToken ct)           // здесь отдаём «сырой» ответ
+    public async Task&lt;HttpResponseMessage&gt; GetAsync(Guid id, CancellationToken ct)      // здесь отдаём «сырой» ответ
     {
         using var client = factory.CreateClient("payments");   // BaseAddress уже настроен
-        return client.GetAsync($"/payments/{id}", ct);                                       // BaseAddress уже настроен
+        return await client.GetAsync($"/payments/{id}", ct);   // await до выхода из using: иначе клиент освободится до ответа
     }
 }</code></pre>
     </div>
@@ -546,10 +546,66 @@ public sealed class NotificationFactory(IEnumerable&lt;INotificationSender&gt; s
 
     <h2>Как это выглядит в реальном проде</h2>
     <p>В главе уже разобраны две платформенные фабрики — <code>IHttpClientFactory</code> и
-      <code>IDbContextFactory&lt;T&gt;</code>. Но в проекте остаётся третий случай: своя фабрика там, где
-      контейнер не умеет то, что нужно. Ниже два уровня (реальные способы её собрать) и отдельный блок
-      «Правила и детали продакшена» — правило про scoped-зависимость в singleton’ах. Все числа — из прогона
-      <code>dotnet run --project scripts/probe/DiProbe</code> (33 проверки, расхождений нет).</p>
+      <code>IDbContextFactory&lt;T&gt;</code>; ниже они собраны как нулевой уровень — это реальный прод-способ
+      для HTTP-клиентов и фоновых воркеров. В проекте остаётся и третий случай: своя фабрика там, где контейнер
+      не умеет то, что нужно, — два способа её собрать (уровни 1–2) и отдельный блок «Правила и детали
+      продакшена» — правило про scoped-зависимость в singleton’ах. Числа стенда — из прогона
+      <code>dotnet run --project scripts/probe/DiProbe</code> (33 проверки, расхождений нет); боевой код примеров
+      проверен отдельно (сказано в конце раздела).</p>
+
+    <h3>Уровень 0. Платформа: <code>IHttpClientFactory</code> и <code>IDbContextFactory&lt;T&gt;</code> — фабрики уже в контейнере</h3>
+    <p>Самый частый прод-случай — не своя фабрика, а две платформенные: <code>IHttpClientFactory</code> для
+      HTTP-клиентов и <code>IDbContextFactory&lt;T&gt;</code> для контекста EF. Класс-фабрику писать не нужно:
+      её регистрирует одна строка в <code>Program.cs</code>, а потребитель получает фабрику конструктором и сам
+      решает, когда создавать объект.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using Microsoft.Extensions.DependencyInjection; // пакеты Microsoft.Extensions.Http (AddHttpClient) и Microsoft.EntityFrameworkCore (AddDbContextFactory)
+
+// Program.cs: платформенные фабрики — по одной строке регистрации
+builder.Services.AddHttpClient("payments", c =&gt;               // именованный клиент: имя — ключ, по которому его выдадут
+{
+    c.BaseAddress = new Uri("https://payments.example.com");   // куда ходим
+    c.Timeout = TimeSpan.FromSeconds(5);                       // сколько ждём
+});                                                           // AddHttpClient() сам кладёт IHttpClientFactory (Singleton) и HttpClient (Transient)
+builder.Services.AddDbContextFactory&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs)); // фабрика контекста: новый контекст на операцию
+
+public sealed class PaymentClient(IHttpClientFactory factory)  // потребитель: фабрика пришла конструктором
+{
+    public async Task&lt;HttpResponseMessage&gt; GetAsync(Guid id, CancellationToken ct) // «сырой» ответ — как в главе
+    {
+        using var client = factory.CreateClient("payments");   // клиент по имени "payments", с его настройками
+        return await client.GetAsync($"/payments/{id}", ct);   // await до выхода из using — иначе клиент освободится до ответа
+    }
+}
+
+public sealed class OutboxWorker(IDbContextFactory&lt;AppDbContext&gt; factory) : BackgroundService // singleton-воркер получает фабрику, а не scoped-контекст
+{
+    protected override async Task ExecuteAsync(CancellationToken ct)                         // главный цикл воркера
+    {
+        while (!ct.IsCancellationRequested)                                                  // пока приложение не остановили
+        {
+            await using var db = await factory.CreateDbContextAsync(ct);                    // свежий контекст на каждую итерацию
+            var batch = await db.Outbox                                                      // читаем пачку «новых» записей
+                .Where(x =&gt; x.Status == "new")                                            // только необработанные
+                .Take(100)                                                                   // не больше сотни за раз
+                .ToListAsync(ct);                                                            // запрос выполняется здесь
+            // обработка пачки опущена — она не про фабрику
+            await db.SaveChangesAsync(ct);                                                   // сохраняем одной транзакцией
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);                                   // пауза до следующей итерации
+        }
+    }
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Прогон: одна строка <code>AddHttpClient()</code> — две регистрации</span>
+      <p>Это уже проверено в «Аварии №1»: на пустом <code>ServiceCollection</code> после <code>AddHttpClient()</code>
+        в контейнере <code>IHttpClientFactory</code> (<code>Lifetime=Singleton</code>, реализация
+        <code>DefaultHttpClientFactory</code>) и <code>HttpClient</code> (<code>Lifetime=Transient</code>); без
+        <code>AddHttpClient()</code> — <code>InvalidOperationException: No service for type
+        'System.Net.Http.IHttpClientFactory' has been registered.</code> <code>IDbContextFactory&lt;T&gt;</code>
+        регистрируется как singleton и контекст не хранит — каждый <code>CreateDbContextAsync()</code> создаёт
+        новый экземпляр. Отдельных проверок у уровня 0 нет: это код из «Аварии №1» и «Аварии №2».</p>
+    </div>
 
     <h3>Уровень 1. Руками: фабричный делегат в регистрации</h3>
     <p>Первое, что приходит в голову, — попросить у контейнера <code>Func&lt;T&gt;</code>: «дай мне функцию,
@@ -638,7 +694,7 @@ public sealed class ReportServiceAutofac(Func&lt;ReportBuilder&gt; newBuilder, L
       <code>AddTransient</code> в уровне 1), а не надеются на слово «фабрика».</p>
 
     <h3>Правила и детали продакшена</h3>
-    <p>Это уже не способ собрать фабрику, а обязательное правило поверх обоих способов: о времени жизни
+    <p>Это уже не способ собрать фабрику, а обязательное правило поверх уровней: о времени жизни
       scoped-зависимостей в singleton’ах. Оно понадобится, как только фабрика из уровня 1 встретится с
       <code>BackgroundService</code> или другим долгоживущим сервисом.</p>
 
@@ -689,23 +745,36 @@ public sealed class OrderCleanupWorker(IServiceScopeFactory scopeFactory, ILogge
       <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
     <div class="codewrap">
       <pre><code class="language-text">src/Shop.Api/
-├─ Program.cs                              ← только регистрации: AddTransient&lt;ReportBuilder&gt;(), AddScoped&lt;Func&lt;ReportBuilder&gt;&gt;(…), AddHostedService&lt;OrderCleanupWorker&gt;(), Autofac-контейнер
+├─ Program.cs                              ← только регистрации: AddHttpClient("payments", …), AddDbContextFactory&lt;AppDbContext&gt;(…), AddTransient&lt;ReportBuilder&gt;(), AddScoped&lt;Func&lt;ReportBuilder&gt;&gt;(…), AddHostedService&lt;OrderCleanupWorker&gt;(), Autofac-контейнер
 ├─ Application/
+│  ├─ Payments/
+│  │  └─ PaymentClient.cs                  ← потребитель IHttpClientFactory (уровень 0)
 │  └─ Reports/
 │     ├─ ReportBuilder.cs                  ← что создаёт фабрика
 │     ├─ ReportService.cs                  ← принимает Func&lt;ReportBuilder&gt; + ILogger
 │     └─ ReportServiceAutofac.cs           ← принимает Func&lt;&gt; и Lazy&lt;&gt; (вариант Autofac)
 └─ Infrastructure/
+   ├─ Outbox/
+   │  └─ OutboxWorker.cs                   ← потребитель IDbContextFactory (уровень 0)
    └─ Orders/
       ├─ OrderCleanupProcessor.cs          ← scoped-зависимость (держит ShopDb)
       └─ OrderCleanupWorker.cs             ← BackgroundService: scope на каждую итерацию</code></pre>
     </div>
     <div class="box note">
       <span class="t">Эти примеры — не из прогона стенда</span>
-      <p>Прод-код уровней и правил (<code>ReportService</code>, <code>OrderCleanupWorker</code>, настройка Autofac
-        в <code>Program.cs</code>) в <code>DiProbe</code> не прогонялся: стенд проверяет сам контейнер
-        (<code>Func&lt;T&gt;</code>, scope, вывод типов Autofac), а не хостовую обвязку. Код примеров
-        проверен компиляцией и коротким прогоном вне репозитория: два вызова
+      <p>Прод-код уровней и правил (<code>PaymentClient</code>, <code>OutboxWorker</code>, <code>ReportService</code>,
+        <code>OrderCleanupWorker</code>, настройка Autofac в <code>Program.cs</code>) в <code>DiProbe</code> не
+        прогонялся: стенд проверяет сам контейнер (<code>Func&lt;T&gt;</code>, scope, вывод типов Autofac), а не
+        хостовую обвязку. Уровень 0 проверен компиляцией и коротким прогоном вне репозитория:
+        <code>PaymentClient</code> через именованный клиент получил ответ <code>200</code>; два резолва
+        <code>IDbContextFactory&lt;AppDbContext&gt;</code> дали один и тот же экземпляр
+        (<code>factory-singleton=True</code>), а два <code>CreateDbContextAsync()</code> — разные контексты
+        (<code>new-context=True</code>). Там же подтвердилось, что <code>return client.GetAsync(...)</code> без
+        <code>await</code> внутри <code>using</code> освобождает клиент до ответа и запрос падает с
+        <code>TaskCanceledException</code>, — поэтому в примерах выше стоит <code>return await</code>. Факты про
+        <code>AddHttpClient()</code> — из «Аварии №1» (после <code>AddHttpClient()</code> в контейнере
+        <code>IHttpClientFactory</code> — Singleton, <code>HttpClient</code> — Transient), про фабрику контекста —
+        из «Аварии №2». Остальной код примеров проверен компиляцией и коротким прогоном вне репозитория: два вызова
         <code>Func&lt;ReportBuilder&gt;</code> с <code>AddTransient</code> дали разные объекты; фоновая
         служба получила <code>OrderCleanupProcessor</code> в своём scope; в Autofac с
         <code>InstancePerLifetimeScope</code> оба вызова <code>Func&lt;ReportBuilder&gt;</code> вернули один

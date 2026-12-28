@@ -83,7 +83,16 @@ builder.RegisterAssemblyTypes(typeof(IPricingStrategy).Assembly)        // ск�
       Locator (<code>sp.GetRequiredService</code> внутри делегата); забытый scope — неосвобождённый scoped-объект;
       Autofac-фабрика следует времени жизни регистрации.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Уровень 1. Руками: фабричный делегат в регистрации
+      <pre><code class="language-csharp">// Уровень 0. Платформа: IHttpClientFactory и IDbContextFactory&lt;T&gt;
+builder.Services.AddHttpClient("payments", c =&gt;               // именованный клиент: имя — ключ, по которому его выдадут
+{
+    c.BaseAddress = new Uri("https://payments.example.com");   // куда ходим
+    c.Timeout = TimeSpan.FromSeconds(5);                       // сколько ждём
+});                                                           // AddHttpClient() сам кладёт IHttpClientFactory (Singleton) и HttpClient (Transient)
+builder.Services.AddDbContextFactory&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs)); // фабрика контекста: новый контекст на операцию
+using var client = factory.CreateClient("payments");          // клиент по имени "payments", с его настройками
+
+// Уровень 1. Руками: фабричный делегат в регистрации
 builder.Services.AddTransient&lt;Leaf&gt;();                              // что будет создавать фабрика
 builder.Services.AddScoped&lt;Func&lt;Leaf&gt;&gt;(sp =&gt;                          // регистрируем сам делегат
     () =&gt; sp.GetRequiredService&lt;Leaf&gt;());                           // каждый вызов — новый Leaf
@@ -117,7 +126,14 @@ builder.Services.Decorate&lt;IPriceCalculator, LoggingPriceCalculator&gt;();   /
 
 // Уровень 2. Autofac: RegisterDecorator
 cb.RegisterType&lt;EfPriceCalculator&gt;().As&lt;IPriceCalculator&gt;().InstancePerLifetimeScope();  // база
-cb.RegisterDecorator&lt;LoggingPriceCalculator, IPriceCalculator&gt;();                       // декоратор поверх IPriceCalculator</code></pre>
+cb.RegisterDecorator&lt;LoggingPriceCalculator, IPriceCalculator&gt;();                       // декоратор поверх IPriceCalculator
+
+// Уровень 3. Платформа: DelegatingHandler в конвейере HttpClient
+public sealed class RequestLoggingHandler(ILogger&lt;RequestLoggingHandler&gt; logger)   // декоратор HTTP-клиента
+    : DelegatingHandler                                                              // базовый класс обработчиков HttpClient
+builder.Services.AddTransient&lt;RequestLoggingHandler&gt;();                         // обработчик берётся из контейнера — его тоже регистрируем
+builder.Services.AddHttpClient("payments")                                       // цепочка декораторов клиента
+    .AddHttpMessageHandler&lt;RequestLoggingHandler&gt;();                            // обернули клиент</code></pre>
     </div>
 
     <h2>Цепочка обязанностей · <a href="pt06-chain.html">глава 6</a></h2>
@@ -154,7 +170,13 @@ cfg.AddOpenBehavior(typeof(ValidationBehavior&lt;,&gt;));                      /
       наследник на агрегат; <code>ISpecificationEvaluator</code> — отдельная зависимость;
       <code>AsNoTracking</code> — обязанность спецификации.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Уровень 1: запрос как класс — спецификация
+      <pre><code class="language-csharp">// Уровень 0: руками — IOrderRepository, IUnitOfWork и scoped DbContext
+builder.Services.AddScoped&lt;IOrderRepository, EfOrderRepository&gt;();      // порт → реализация: запросы живут в EfOrderRepository
+builder.Services.AddScoped&lt;IUnitOfWork, EfUnitOfWork&gt;();                // единица работы: один SaveChangesAsync на сценарий
+builder.Services.AddScoped&lt;PayOrderHandler&gt;();                          // сценарий целиком
+builder.Services.AddDbContext&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs));    // DbContext тоже scoped — иначе «разные транзакции» и гонки
+
+// Уровень 1: запрос как класс — спецификация
 public sealed class OverdueOrdersSpec : Specification&lt;Order&gt;         // Specification&lt;T&gt; — из Ardalis.Specification
 {
     public OverdueOrdersSpec(string customer, DateTime today)        // параметры критерия приходят из сценария

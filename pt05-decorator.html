@@ -320,6 +320,7 @@ public sealed class RequestLoggingHandler(ILogger&lt;RequestLoggingHandler&gt; l
     }
 }
 
+builder.Services.AddTransient&lt;RequestLoggingHandler&gt;();                               // обработчик берётся из контейнера — его тоже регистрируем
 builder.Services.AddHttpClient("payments")                                               // цепочка декораторов клиента
     .AddHttpMessageHandler&lt;RequestLoggingHandler&gt;();        // обернули клиент</code></pre>
     </div>
@@ -354,8 +355,9 @@ builder.Services.AddHttpClient("payments")                                      
     <h2>Как это выглядит в реальном проде</h2>
     <p>Ручную обёртку (фабричную лямбду <code>new CachedProductRepository(...)</code>) глава уже показала.
       В проекте декораторов обычно два-три, и порядок слоёв — это то, что нельзя доверять памяти.
-      Ниже — ручная сборка как нулевой уровень (она уже показана выше) и два уровня, где декоратор пишется явно,
-      без лямбды; все числа — из прогона
+      Ниже — ручная сборка как нулевой уровень (она уже показана выше), два уровня, где декоратор пишется явно,
+      без лямбды, и платформенный декоратор <code>DelegatingHandler</code> в конвейере <code>HttpClient</code>
+      (уровень 3); все числа — из прогона
       <code>dotnet run --project scripts/probe/DiProbe</code> (33 проверки, расхождений нет). В стенде
       контракт назван <code>IPriceCalculator</code> (чтобы не тащить базу), порядок слоёв тот же; боевой код
       приложения добавлен в каждый уровень и проверен отдельно (сказано в конце раздела).</p>
@@ -439,6 +441,61 @@ builder.Host.ConfigureContainer&lt;ContainerBuilder&gt;(cb =&gt;                
       сервиса от смены контейнера не меняется. В стенде для Autofac проверен один декоратор — порядок слоёв и
       здесь задают регистрации (об этом правиле — ниже, в блоке «Правила и детали продакшена»).</p>
 
+    <h3>Уровень 3. Платформа: <code>DelegatingHandler</code> в конвейере <code>HttpClient</code></h3>
+    <p>В .NET декоратор уже встроен в HTTP-клиент: каждый <code>DelegatingHandler</code> получает следующий
+      обработчик (<code>base.SendAsync</code>) и может добавить поведение — лог, заголовки, ретраи. Регистрация —
+      одна строка <code>AddHttpMessageHandler</code> поверх именованного клиента <code>AddHttpClient</code>,
+      а потребитель про декоратор не знает и получает клиент из <code>IHttpClientFactory</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Http: AddHttpClient(…)
+
+public sealed class RequestLoggingHandler(ILogger&lt;RequestLoggingHandler&gt; logger)   // декоратор HTTP-клиента
+    : DelegatingHandler                                                              // базовый класс обработчиков HttpClient
+{
+    // обёртка над отправкой запроса
+    protected override async Task&lt;HttpResponseMessage&gt; SendAsync(
+        HttpRequestMessage request, CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();                                               // замер до запроса
+        try
+        {
+            return await base.SendAsync(request, ct);                                // внутрь цепочки
+        }
+        finally
+        {
+            logger.LogInformation("{Method} {Uri} — {Elapsed} мс",                   // пишем метод, адрес и время
+                request.Method, request.RequestUri, sw.ElapsedMilliseconds);         // данные для строки лога
+        }
+    }
+}
+
+// Program.cs: декоратор надевается на именованный клиент "payments"
+builder.Services.AddTransient&lt;RequestLoggingHandler&gt;();                       // обработчик берётся из контейнера — его тоже регистрируем
+builder.Services.AddHttpClient("payments")                                       // цепочка декораторов клиента
+    .AddHttpMessageHandler&lt;RequestLoggingHandler&gt;();                            // обернули клиент
+builder.Services.AddScoped&lt;PaymentClient&gt;();                                 // потребитель — scoped
+
+public sealed class PaymentClient(IHttpClientFactory factory, ILogger&lt;PaymentClient&gt; logger) // потребитель про декоратор не знает
+{
+    public async Task&lt;HttpResponseMessage&gt; GetAsync(Guid id, CancellationToken ct) // метод, который зовёт эндпоинт
+    {
+        using var client = factory.CreateClient("payments");                     // клиент по имени — с цепочкой декораторов
+        logger.LogInformation("GET /payments/{Id}", id);                         // что запрашиваем — в лог
+        return await client.GetAsync($"/payments/{id}", ct);                     // запрос проходит через RequestLoggingHandler; await до выхода из using
+    }
+}</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Чем этот уровень отличается от 0–2</span>
+      <p>Здесь не свой интерфейс и не контейнер, а платформенный конвейер <code>HttpClient</code>: декоратор —
+        готовый базовый класс <code>DelegatingHandler</code>, подключается строкой <code>AddHttpMessageHandler</code>.
+        Проверено вне репозитория на локальном HTTP-сервере: <code>GetAsync</code> вернул <code>status=200</code>,
+        а <code>RequestLoggingHandler</code> записал строку <code>GET http://127.0.0.1:…/payments/… — 57 мс</code>.
+        Там же выяснилось, что <code>AddHttpMessageHandler&lt;T&gt;</code> берёт обработчик из контейнера: без
+        <code>AddTransient&lt;RequestLoggingHandler&gt;()</code> запрос падает с
+        <code>InvalidOperationException: No service for type 'RequestLoggingHandler' has been registered.</code></p>
+    </div>
+
     <h3>Правила и детали продакшена</h3>
     <p>Это уже не новые способы собрать декоратор, а обязательное правило поверх них: про порядок слоёв — он
       живёт в регистрациях, а не в коде классов.</p>
@@ -454,8 +511,10 @@ builder.Host.ConfigureContainer&lt;ContainerBuilder&gt;(cb =&gt;                
       <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
     <div class="codewrap">
       <pre><code class="language-text">src/Shop.Api/
-├─ Program.cs                              ← только регистрации: AddScoped&lt;IPriceCalculator, EfPriceCalculator&gt;(), два Decorate (или ConfigureContainer в Autofac)
+├─ Program.cs                              ← только регистрации: AddHttpClient("payments").AddHttpMessageHandler&lt;RequestLoggingHandler&gt;(), AddScoped&lt;PaymentClient&gt;(), AddScoped&lt;IPriceCalculator, EfPriceCalculator&gt;(), два Decorate (или ConfigureContainer в Autofac)
 ├─ Application/
+│  ├─ Payments/
+│  │  └─ PaymentClient.cs                  ← потребитель IHttpClientFactory (уровень 3)
 │  ├─ Pricing/
 │  │  ├─ IPriceCalculator.cs               ← контракт: decimal Price(string sku)
 │  │  ├─ CachedPriceCalculator.cs          ← декоратор: кэш (inner — интерфейс)
@@ -463,6 +522,8 @@ builder.Host.ConfigureContainer&lt;ContainerBuilder&gt;(cb =&gt;                
 │  └─ Checkout/
 │     └─ Checkout.cs                       ← потребитель: IPriceCalculator + ILogger
 └─ Infrastructure/
+   ├─ Http/
+   │  └─ RequestLoggingHandler.cs          ← DelegatingHandler: декоратор HttpClient (уровень 3)
    └─ Pricing/
       └─ EfPriceCalculator.cs              ← база: цена по данным</code></pre>
     </div>
@@ -470,14 +531,19 @@ builder.Host.ConfigureContainer&lt;ContainerBuilder&gt;(cb =&gt;                
       <span class="t">Эти примеры — не из прогона стенда</span>
       <p>Боевой код уровней (потребитель <code>Checkout</code> с <code>ILogger</code> и эндпоинт
         <code>/price/{sku}</code>, подключение Autofac в <code>Program.cs</code> через
-        <code>UseServiceProviderFactory</code>/<code>ConfigureContainer</code>) в <code>DiProbe</code> не
-        прогонялся: стенд проверяет сам контейнер (<code>Decorate</code>, <code>RegisterDecorator</code>, скан
-        сборки). Версии те же — Scrutor 4.2.2, Autofac 8.1.1, Autofac.Extensions.DependencyInjection 9.0.0.
-        Код примеров проверен компиляцией и прогоном вне репозитория: в контейнере Scrutor получился тот же
-        журнал, что в прогоне (<code>log:begin &gt; cache:miss &gt; ef &gt; log:end</code>, затем
+        <code>UseServiceProviderFactory</code>/<code>ConfigureContainer</code>; на уровне 3 —
+        <code>RequestLoggingHandler</code>, <code>PaymentClient</code> и <code>AddHttpMessageHandler</code>) в
+        <code>DiProbe</code> не прогонялся: стенд проверяет сам контейнер (<code>Decorate</code>,
+        <code>RegisterDecorator</code>, скан сборки). Версии те же — Scrutor 4.2.2, Autofac 8.1.1,
+        Autofac.Extensions.DependencyInjection 9.0.0. Код примеров проверен компиляцией и прогоном вне репозитория:
+        в контейнере Scrutor получился тот же журнал, что в прогоне
+        (<code>log:begin &gt; cache:miss &gt; ef &gt; log:end</code>, затем
         <code>log:begin &gt; cache:hit &gt; log:end</code>) и то же значение <code>1000 == 1000</code>; в
         контейнере Autofac <code>IPriceCalculator</code> — это <code>LoggingPriceCalculator</code>, а тот же
-        <code>Checkout</code> получил цену <code>1000</code>.</p>
+        <code>Checkout</code> получил цену <code>1000</code>. Уровень 3 проверен компиляцией и коротким прогоном вне
+        репозитория (локальный HTTP-сервер): ответ <code>200</code>, строка <code>RequestLoggingHandler</code> в логе
+        есть; без <code>AddTransient&lt;RequestLoggingHandler&gt;()</code> —
+        <code>InvalidOperationException: No service for type 'RequestLoggingHandler' has been registered.</code></p>
     </div>
 
     <h3>Чем за это платишь</h3>
