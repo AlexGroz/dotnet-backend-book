@@ -155,6 +155,17 @@ docker exec redis7 redis-cli bgrewriteaof
 # ERR Background append only file rewriting already in progress
 # ↑ если перезапись уже идёт, ответ именно такой — это не поломка</code></pre>
     </div>
+    <div class="box warn">
+      <span class="t">Место на диске: перезапись AOF и снимок RDB временно удваивают объём</span>
+      <p><code>BGREWRITEAOF</code> не переписывает старый AOF на месте: Redis пишет новый файл (в Redis 7 —
+        новую базу в <code>appendonlydir</code>) и только после успеха переключается на него и удаляет старый.
+        Поэтому на время перезаписи на диске лежат и старый журнал, и новый — запас свободного места нужен не
+        меньше объёма AOF. С <code>BGSAVE</code> та же история: новый <code>dump.rdb</code> пишется рядом со
+        старым. Если в этот же момент включены и RDB, и AOF, на диске временно оказываются оба комплекта файлов;
+        при нехватке места <code>aof_last_bgrewrite_status</code> или <code>rdb_last_bgsave_status</code> станут
+        <code>err</code>, а старые файлы останутся последней целой копией. Поэтому для <code>dir</code> (обычно это
+        volume в Docker) оставляют запас свободного места под перезапись AOF и снимки RDB.</p>
+    </div>
     <p>Как часто журнал сбрасывается на диск, задаёт <code>appendfsync</code>:</p>
     <table>
       <thead><tr><th><code>appendfsync</code></th><th>Когда вызывается fsync</th><th>Сколько можно потерять</th></tr></thead>
