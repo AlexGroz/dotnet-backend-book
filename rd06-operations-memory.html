@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Глава 6a · Эксплуатация одного узла Redis: память, мониторинг и персистентность</title>
+<title>Глава 6 · Эксплуатация одного узла Redis: память, eviction и мониторинг</title>
 <link rel="stylesheet" href="book.css">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
 <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
@@ -13,14 +13,15 @@
 <div class="topbar"><div class="in">
   <a href="redis.html">← Оглавление</a>
   <span class="booktitle">Redis</span>
-  <a href="rd06b-ha-cluster-dotnet.html">Далее →</a>
+  <a href="rd06a-operations-persistence.html">Далее →</a>
 </div></div>
 <div class="container">
   <div class="chapter">
     <div class="part">Redis · Часть III · Эксплуатация</div>
-    <h1>Глава 6a. Эксплуатация одного узла: память, eviction, мониторинг и персистентность</h1>
-    <p class="sublead">Что произойдёт, когда память кончится, на какие метрики смотреть и что теряется при перезапуске</p>
+    <h1>Глава 6. Эксплуатация одного узла: память, eviction и мониторинг</h1>
+    <p class="sublead">Что произойдёт, когда память кончится, на какие метрики смотреть и как читать INFO</p>
     <p><span class="tag core">основная глава</span></p>
+
     <h2>Память: <code>maxmemory</code> и политики вытеснения</h2>
     <p>Redis не «сам понимает», сколько памяти ему можно. Пока <code>maxmemory</code> равен нулю, он растёт до
       исчерпания памяти машины — и тогда его убьёт OOM-killer контейнера или ОС. Поэтому лимит задают явно, а
@@ -35,6 +36,10 @@
         <tr><td><code>allkeys-random</code></td><td>Случайный ключ</td><td>Кэш с равномерным доступом</td></tr>
         <tr><td><code>volatile-lru</code> / <code>volatile-ttl</code></td><td>Только ключи <em>с TTL</em> —
           по давности или по остатку времени</td><td>Смешанный Redis: кэш с TTL и вечные данные рядом</td></tr>
+        <tr><td><code>allkeys-lfu</code> / <code>volatile-lfu</code></td><td>Любой ключ / только ключи <em>с
+          TTL</em> — реже всех используемый <em>по частоте</em> обращений (LFU: вероятностный счётчик частоты с
+          затуханием)</td><td>Кэш с явными «горячими» ключами: частые обращения защищены от вытеснения, редкие
+          уходят первыми</td></tr>
       </tbody>
     </table>
     <p>Значения по умолчанию (проверено):</p>
@@ -52,6 +57,10 @@ noeviction</code></pre>
     </div>
     <p>То есть «из коробки» Redis не вытесняет ничего: он просто отказывается писать, когда память кончилась.
       Для кэша это почти всегда неправильная настройка.</p>
+    <p>Кроме LRU есть LFU — <code>allkeys-lfu</code> и <code>volatile-lfu</code>: вытеснение по частоте
+      обращений, а не по давности. Проверено на Redis 7.4.12: <code>CONFIG SET maxmemory-policy allkeys-lfu</code>
+      отвечает <code>OK</code>, <code>CONFIG GET maxmemory-policy</code> и <code>INFO memory</code> показывают
+      <code>allkeys-lfu</code> (с <code>volatile-lfu</code> то же самое).</p>
 
     <h2>Как выглядит вытеснение на практике</h2>
     <p>Ограничим память 4 МБ и включим <code>allkeys-lru</code>, затем запишем 20 000 ключей по 200 байт
@@ -94,6 +103,17 @@ redis-cli set probe:key value
       </div>
       <p>Чтение при этом продолжает работать. Для кэша это означает, что приложение обязано переживать ошибки
         записи в Redis: не падать, а просто идти в базу.</p>
+    </div>
+    <div class="box note">
+      <span class="t">Запас памяти под Docker и fork</span>
+      <p><code>maxmemory</code> ограничивает данные (<code>used_memory</code>), а не весь процесс: в RSS входят
+        буферы клиентов, фрагментация и служебные структуры. При <code>BGSAVE</code> и перезаписи AOF Redis
+        вызывает <code>fork()</code> — дочерний процесс делит страницы с родителем по copy-on-write, и пока идёт
+        снимок при активной записи, RSS может временно вырасти. Поэтому в контейнере <code>maxmemory</code> ставят
+        ниже лимита памяти Docker, с запасом: иначе OOM-killer убьёт процесс. Проверено на Redis 7.4.12:
+        <code>BGSAVE</code> увеличил <code>total_forks</code> с <code>0</code> до <code>1</code> и заполнил
+        <code>latest_fork_usec:501</code>, а <code>used_memory_rss</code> был больше <code>used_memory</code>
+        (<code>8.48M</code> против <code>1.06M</code> на почти пустом инстансе).</p>
     </div>
     <h2>Мониторинг: на что смотреть</h2>
     <p><code>INFO</code> — команда, которая возвращает снимок состояния сервера: пары «поле: значение».
@@ -642,212 +662,17 @@ rejected_connections:1</code></pre>
       </ul>
     </div>
 
-
-
-    <h2>Персистентность: что теряется при перезапуске</h2>
-    <p>У Redis два механизма, и по умолчанию включён только первый:</p>
-    <table>
-      <thead><tr><th>Механизм</th><th>Что делает</th><th>По умолчанию</th></tr></thead>
-      <tbody>
-        <tr><td><strong>RDB</strong></td><td>Периодический снимок всей базы в файл <code>dump.rdb</code></td>
-          <td>Включён: <code>save 3600 1 300 100 60 10000</code> — снимок, если за 3600 с изменился хотя бы
-            1 ключ, за 300 с — 100, за 60 с — 10 000</td></tr>
-        <tr><td><strong>AOF</strong></td><td>Журнал команд, дописываемый на диск</td>
-          <td>Выключен: <code>appendonly no</code></td></tr>
-      </tbody>
-    </table>
-    <p>Отсюда практическое следствие: при аварийном завершении процесса Redis теряет всё, что изменилось после
-      последнего снимка или не успело попасть в AOF. Для кэша это нормально; для данных, которые «нельзя
-      терять», — нет.</p>
-    <div class="box note">
-      <span class="t">Как выбрать</span>
-      <p><strong>Чистый кэш:</strong> персистентность можно отключить <em>целиком</em> — и RDB, и AOF; после
-        перезапуска кэш прогреется сам, но всё, что в нём было, исчезнет. <strong>Очереди, локи, счётчики:</strong>
-        включайте AOF (<code>appendonly yes</code>) — это единственный механизм, который переживает потерю
-        последнего снимка. И в любом случае реплика — не бэкап.</p>
-    </div>
-
-    <h3>Как посмотреть, что включено</h3>
-    <p>Настройки — обычные параметры конфигурации, их видно теми же <code>CONFIG GET</code>:</p>
-    <div class="codewrap">
-      <pre><code class="language-bash">docker exec redis7 redis-cli config get save
-# save
-# 3600 1 300 100 60 10000        ← правило RDB: «за N секунд изменилось M ключей»
-docker exec redis7 redis-cli config get appendonly
-# appendonly
-# no                            ← AOF выключен
-docker exec redis7 redis-cli config get appendfsync
-# appendfsync
-# everysec                      ← как часто AOF сбрасывается на диск: always / everysec / no
-docker exec redis7 redis-cli config get dir
-# dir
-# /data                         ← куда пишутся файлы (в контейнере)
-docker exec redis7 redis-cli config get dbfilename
-# dbfilename
-# dump.rdb
-docker exec redis7 redis-cli config get appendfilename
-# appendfilename
-# appendonly.aof</code></pre>
-    </div>
-    <p>А состояние — в разделе <code>Persistence</code> у <code>INFO</code>. Вот реальный вывод (важные строки,
-      остальные — про фоновые операции):</p>
-    <div class="codewrap">
-      <pre><code class="language-bash">docker exec redis7 redis-cli info persistence
-# loading:0                       ← сейчас файл не загружается
-# rdb_changes_since_last_save:3   ← столько изменений ещё не попало в снимок
-# rdb_bgsave_in_progress:0
-# rdb_last_save_time:1794916450   ← когда снимался последний снимок (unix-время)
-# rdb_last_bgsave_status:ok       ← последняя попытка снимка: ok / err
-# rdb_last_bgsave_time_sec:0
-# aof_enabled:0                   ← AOF выключен (совпадает с appendonly no)
-# aof_rewrite_in_progress:0
-# aof_last_bgrewrite_status:ok
-# aof_last_write_status:ok
-# aof_current_size:0</code></pre>
-    </div>
-
-    <h3>RDB: проверить, включить, отключить</h3>
-    <p>Снимок можно сделать по требованию — это и есть «проверить, что RDB работает»:</p>
-    <div class="codewrap">
-      <pre><code class="language-bash">docker exec redis7 redis-cli set rdb:probe 1
-# OK
-docker exec redis7 redis-cli info persistence | grep rdb_changes_since_last_save
-# rdb_changes_since_last_save:4       ← четвёртое изменение ждёт снимка
-
-docker exec redis7 redis-cli bgsave
-# Background saving started           ← снимок в фоне (есть и SAVE — блокирующий, в проде не нужен)
-docker exec redis7 redis-cli lastsave
-# 1794916542                          ← unix-время последнего успешного снимка
-
-sleep 2
-docker exec redis7 redis-cli info persistence | grep -E 'rdb_changes_since_last_save|rdb_last_bgsave_status'
-# rdb_changes_since_last_save:0       ← всё попало в dump.rdb
-# rdb_last_bgsave_status:ok
-
-docker exec redis7 ls -l /data
-# total 4
-# -rw-------    1 redis    redis       99 Nov 17 12:22 dump.rdb   ← снимок на месте</code></pre>
-    </div>
-    <p>Отключить RDB — значит убрать все правила <code>save</code>; пустая строка означает «никогда»:</p>
-    <div class="codewrap">
-      <pre><code class="language-bash">docker exec redis7 redis-cli config set save ""
-# OK
-docker exec redis7 redis-cli config get save
-# save
-#                               ← пусто: автоснимков больше не будет; BGSAVE по команде всё ещё работает
-docker exec redis7 redis-cli config rewrite
-# ERR The server is running without a config file
-# ↑ важный момент: CONFIG SET меняет только память процесса, на диск его кладёт CONFIG REWRITE,
-#   а для этого сервер должен быть запущен с файлом конфигурации</code></pre>
-    </div>
-    <p>Вывод из последней ошибки — практический: <strong><code>CONFIG SET</code> живёт до перезапуска</strong>. У
-      контейнера из главы 1 конфигурационного файла нет (процесс запущен без аргументов), поэтому «навсегда»
-      настройка задаётся либо в файле <code>redis.conf</code> (и монтируется в контейнер), либо аргументами
-      запуска. Отключить RDB на старте:</p>
-    <div class="codewrap">
-      <pre><code class="language-bash">docker run -d --name cache -p 6379:6379 redis:7-alpine redis-server --save "" --appendonly no
-docker exec cache redis-cli config get save
-# save
-#                               ← автоснимков нет
-docker exec cache redis-cli config get appendonly
-# appendonly
-# no</code></pre>
-    </div>
-    <p>В файле <code>redis.conf</code> те же две строки выглядят так: <code>save ""</code> и
-      <code>appendonly no</code>.</p>
-
-    <h3>AOF: включить, проверить, отключить</h3>
-    <p>Включение — одна команда. В Redis 7 журнал лежит не одним файлом, а каталогом
-      <code>appendonlydir</code>:</p>
-    <div class="codewrap">
-      <pre><code class="language-bash">docker exec redis7 redis-cli config set appendonly yes
-# OK
-docker exec redis7 redis-cli info persistence | grep -E 'aof_(enabled|rewrites|current_size|last_write_status|last_bgrewrite_status)'
-# aof_enabled:1
-# aof_rewrites:1                    ← при включении сразу сделана первичная перезапись
-# aof_current_size:154              ← журнал уже пишется
-# aof_last_write_status:ok
-# aof_last_bgrewrite_status:ok
-
-docker exec redis7 ls -l /data
-# drwx------    2 redis    redis          100 Nov 17 11:56 appendonlydir
-# -rw-------    1 redis    redis          173 Nov 17 11:55 dump.rdb
-
-docker exec redis7 redis-cli bgrewriteaof
-# ERR Background append only file rewriting already in progress
-# ↑ если перезапись уже идёт, ответ именно такой — это не поломка</code></pre>
-    </div>
-    <p>Как часто журнал сбрасывается на диск, задаёт <code>appendfsync</code>:</p>
-    <table>
-      <thead><tr><th><code>appendfsync</code></th><th>Когда вызывается fsync</th><th>Сколько можно потерять</th></tr></thead>
-      <tbody>
-        <tr><td><code>always</code></td><td>после каждой записи</td><td>почти ничего, но каждая команда ждёт диск —
-          медленно</td></tr>
-        <tr><td><code>everysec</code> (по умолчанию)</td><td>раз в секунду</td><td>до ~1 секунды записей</td></tr>
-        <tr><td><code>no</code></td><td>когда решит ОС</td><td>больше секунды, объём непредсказуем</td></tr>
-      </tbody>
-    </table>
-    <p>Отключить — <code>config set appendonly no</code> (и, как и с RDB, это будет действовать до перезапуска;
-      постоянно — <code>appendonly no</code> в конфиге или <code>--appendonly no</code> в аргументах).</p>
-    <div class="box warn">
-      <span class="t">Проверка «на живом»: <code>CONFIG SET</code> не переживает рестарт</span>
-      <p>Реальный эксперимент: включили AOF, записали ключ, перезапустили контейнер. Ключ из снимка остался, ключ,
-        попавший только в AOF, — исчез:</p>
-      <div class="codewrap">
-        <pre><code class="language-bash">docker exec redis7 redis-cli set aof:probe 1
-# OK
-docker restart redis7
-docker exec redis7 redis-cli mget rdb:probe aof:probe
-# 1                                 ← rdb:probe был в последнем снимке
-#                                   ← aof:probe нет: AOF после рестарта выключен
-docker exec redis7 redis-cli config get appendonly
-# appendonly
-# no                                ← снова значение по умолчанию
-docker exec redis7 redis-cli info persistence | grep aof_enabled
-# aof_enabled:0                     ← файл AOF на диске остался, но его не читают</code></pre>
-      </div>
-      <p>Чтобы AOF работал по-настоящему, его включают при запуске:</p>
-      <div class="codewrap">
-        <pre><code class="language-bash">docker run -d --name redis-aof -p 6380:6379 redis:7-alpine redis-server --appendonly yes
-docker exec redis-aof redis-cli set aof:keep 42
-docker exec redis-aof redis-cli info persistence | grep -E 'aof_enabled|aof_current_size'
-# aof_enabled:1
-# aof_current_size:58
-docker restart redis-aof
-docker exec redis-aof redis-cli get aof:keep
-# 42                                ← значение восстановлено из AOF</code></pre>
-      </div>
-    </div>
-
-    <h3>Что теряется при разных настройках</h3>
-    <table>
-      <thead><tr><th>RDB</th><th>AOF</th><th>Что на диске</th><th>Что можно потерять</th></tr></thead>
-      <tbody>
-        <tr><td>включён (по умолчанию)</td><td>выключен</td><td><code>dump.rdb</code> по правилам
-          <code>save</code></td><td>всё после последнего снимка: при активной записи — до минуты, при редкой — до
-          часа (первое правило — 3600 с)</td></tr>
-        <tr><td>выключен</td><td>выключен</td><td>ничего</td><td>всё: после перезапуска база пустая</td></tr>
-        <tr><td>выключен</td><td>включён, <code>everysec</code></td><td><code>appendonlydir</code></td>
-          <td>до ~1 секунды</td></tr>
-        <tr><td>выключен</td><td>включён, <code>always</code></td><td><code>appendonlydir</code></td>
-          <td>практически ничего</td></tr>
-        <tr><td>включён</td><td>включён</td><td>оба файла</td><td>при старте загружается AOF — он полнее
-          снимка</td></tr>
-      </tbody>
-    </table>
-    <p>Отсюда практическое правило: <strong>«отключить персистентность» = выключить оба механизма</strong>
-      (<code>save ""</code> и <code>appendonly no</code>). Если выключить только AOF, RDB продолжит снимать базу
-      по расписанию — данные будут не «навсегда», но всё равно частично переживут перезапуск.</p>
-
     <div class="box gold">
       <span class="t">★ Что запомнить из главы</span>
       <ul>
         <li><strong>Всегда задавайте <code>maxmemory</code> и политику:</strong> по умолчанию Redis ничего не
           вытесняет и падает на записи.</li>
-        <li><strong>Для кэша — <code>allkeys-lru</code></strong> (или <code>volatile-*</code>, если рядом лежат
-          вечные ключи); для данных «нельзя терять» — <code>noeviction</code> плюс персистентность.</li>
-        <li><strong>RDB включён, AOF выключен</strong> — значит, свежие записи теряются при аварии; для очередей и
-          счётчиков включайте AOF.</li>
+        <li><strong>Для кэша — <code>allkeys-lru</code> или <code>allkeys-lfu</code></strong> (частота обращений);
+          если рядом лежат вечные ключи — <code>volatile-*</code>; для данных «нельзя терять» —
+          <code>noeviction</code> плюс персистентность (глава 6a).</li>
+        <li><strong>Оставляйте запас памяти под Docker и fork:</strong> <code>maxmemory</code> — про данные, а не
+          про RSS; при <code>BGSAVE</code> и перезаписи AOF <code>fork()</code> и copy-on-write временно
+          увеличивают RSS (<code>total_forks</code> и <code>latest_fork_usec</code> — в <code>INFO stats</code>).</li>
         <li><strong><code>mem_fragmentation_ratio</code> смотрят на базе нормального размера:</strong> ориентир
           1.0–1.5, меньше 1 — swap, больше 1.5 — разбираться по компонентам
           (<code>allocator_frag_ratio</code>, <code>allocator_rss_ratio</code>, <code>rss_overhead_ratio</code>);
@@ -855,10 +680,6 @@ docker exec redis-aof redis-cli get aof:keep
         <li><strong>Доля попаданий — не норматив, а зависимость от нагрузки:</strong> справочник с повторными
           чтениями — 90 %+, короткий TTL — 60–80 %, поток уникальных ключей — 0–20 %. Счётчик глобальный и двигают
           его чтения, а не записи.</li>
-        <li><strong>Проверяйте персистентность командами:</strong> <code>CONFIG GET save</code>,
-          <code>CONFIG GET appendonly</code>, <code>INFO persistence</code>, <code>BGSAVE</code> +
-          <code>LASTSAVE</code>. «Отключить персистентность» = <code>save ""</code> <em>и</em>
-          <code>appendonly no</code>; <code>CONFIG SET</code> живёт до перезапуска.</li>
         <li><strong>Смотрите <code>keyspace_hits/misses</code> и <code>evicted_keys</code></strong>, а не только
           «жив ли процесс»: низкая доля попаданий при растущем <code>evicted_keys</code> означает, что памяти не
           хватает рабочему набору.</li>
@@ -867,7 +688,7 @@ docker exec redis-aof redis-cli get aof:keep
 
     <div class="pager">
       <a href="rd05-caching-patterns.html">← <span class="sp">Глава 5. Кэширование: cache-aside, TTL, инвалидация и stampede</span></a>
-      <a href="rd06b-ha-cluster-dotnet.html"><span class="sp">Глава 6b. Отказоустойчивость: Sentinel, Cluster и подключение .NET</span> →</a>
+      <a href="rd06a-operations-persistence.html"><span class="sp">Глава 6a. Персистентность: RDB, AOF и защита от потерь</span> →</a>
     </div>
   </div>
 </div>
