@@ -120,6 +120,17 @@ docker exec rds redis-cli EVALSHA 2bab3b661081db58bd2341920e0ba7cf5dc77b25 1 cnt
     <p>Правильная стратегия в коде: попробовать <code>EVALSHA</code>, при ошибке <code>NOSCRIPT</code> —
       загрузить скрипт и повторить. В StackExchange.Redis это делает <code>ScriptEvaluateAsync</code> сам.</p>
 
+    <div class="box note">
+      <span class="t">Redis Functions: <code>FUNCTION LOAD</code> и <code>FCALL</code> (Redis 7.0+)</span>
+      <p>Современная альтернатива <code>EVAL</code>/<code>EVALSHA</code> — <strong>Redis Functions</strong>:
+        скрипт загружается на сервер один раз командой <code>FUNCTION LOAD</code> и живёт в базе как часть
+        серверного кода, а вызывается по имени через <code>FCALL</code> (или <code>FCALL_RO</code> для чтения).
+        В отличие от кэша скриптов, который очищает <code>SCRIPT FLUSH</code> и который приходится восстанавливать
+        при <code>NOSCRIPT</code>, функции сохраняются вместе с базой и реплицируются на реплики — клиенту не
+        нужно заботиться о повторной загрузке. Для одноразовых скриптов <code>EVAL</code>/<code>EVALSHA</code>
+        остаются короче; для повторяющейся логики (локи, rate limit) функции — современный серверный вариант.</p>
+    </div>
+
     <h2>Что происходит, когда TTL истёк, а работа идёт</h2>
     <p>TTL — это компромисс: слишком маленький — блокировка исчезнет под работающим процессом, слишком большой —
       после падения процесса другие будут ждать. Проверка «слишком маленького»:</p>
