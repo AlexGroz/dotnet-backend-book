@@ -162,6 +162,11 @@ Console.WriteLine(ReferenceEquals(snapshot1, snapshot2)); // False — у каж
           тип у обоих — <code>OptionsManager`1</code>.</li>
       </ul>
     </div>
+    <p>Зачем это на практике: scope — это один HTTP-запрос, и сервисы внутри него читают настройки через
+      <code>IOptionsSnapshot&lt;T&gt;</code>. Если между двумя чтениями в том же запросе конфигурация перечиталась
+      (<code>Reload</code>), снимок не даёт настройкам «моргнуть»: все сервисы запроса видят одно и то же значение
+      от начала до конца операции, без рассинхрона. Для сравнения: <code>IOptions&lt;T&gt;</code> так и останется
+      на старом значении, а <code>IOptionsMonitor&lt;T&gt;</code> подхватит новое сразу — прямо посреди запроса.</p>
     <h3><code>IOptionsMonitor&lt;T&gt;</code>: живое значение и событие <code>OnChange</code></h3>
     <p>Монитор не ждёт нового scope: <code>CurrentValue</code> читается в момент обращения, а подписка
       <code>OnChange</code> сообщает, что значение сменилось. Это единственная из трёх обёрток, которую можно
