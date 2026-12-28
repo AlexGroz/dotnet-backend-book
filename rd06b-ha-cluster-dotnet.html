@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 6b · Отказоустойчивость Redis: Sentinel, Cluster и подключение .NET</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="redis.html">← Оглавление</a>
+  <span class="booktitle">Redis</span>
+  <a href="rd07-locks-lua.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Redis · Часть III · Эксплуатация</div>
+    <h1>Глава 6b. Отказоустойчивость: Sentinel, Cluster и подключение .NET</h1>
+    <p class="sublead">Как не превратить кэш в единую точку отказа: репликация, Sentinel, Cluster, health checks и подключение из .NET</p>
+    <p><span class="tag core">основная глава</span></p>
+    <h2>Отказоустойчивость: Sentinel и Cluster</h2>
+    <p>Один Redis — это одна точка отказа: упал процесс или машина, и кэш исчез (а вместе с ним, возможно,
+      локи и счётчики). Два способа это пережить:</p>
+    <ul>
+      <li><strong>Репликация + Sentinel.</strong> Есть мастер и реплики; Sentinel следит за мастером и при
+        падении повышает одну из реплик, а клиент получает новый адрес мастера. Данные при этом могут
+        потеряться: репликация асинхронная.</li>
+      <li><strong>Redis Cluster.</strong> Данные шардируются между мастерами (у каждого свои реплики), клиент
+        сам находит узел по ключу. Это про <em>горизонтальный масштаб</em>, а не только про отказ: один узел
+        больше не обязан держать весь объём.</li>
+    </ul>
+
+    <h3>Репликация: как проверить, что она работает</h3>
+    <p>Реплика — это обычный Redis, запущенный с указанием мастера. Проверка — тот же <code>INFO
+      replication</code> на обеих сторонах:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># на мастере
+docker exec m1 redis-cli info replication | grep -E '^role|connected_slaves'
+# role:master
+# connected_slaves:1                  ← реплика подключена
+
+# на реплике
+docker exec r1 redis-cli info replication | grep -E '^role|master_host|master_link_status'
+# role:slave
+# master_host:m1
+# master_link_status:up               ← данные синхронизированы
+
+# реплика только для чтения: запись в неё — ошибка
+docker exec r1 redis-cli set x 1
+# READONLY You can't write against a read only replica.</code></pre>
+    </div>
+
+    <h3>Sentinel: как запустить и проверить переключение</h3>
+    <p>Sentinel — отдельный процесс, который читает свой конфиг. Минимальный файл для одного мастера и одной
+      реплики:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">port 26379
+sentinel monitor mymaster 172.18.0.2 6379 1     # имя, адрес мастера, порт, кворум
+sentinel down-after-milliseconds mymaster 3000  # сколько молчания считать падением
+sentinel failover-timeout mymaster 10000
+sentinel parallel-syncs mymaster 1</code></pre>
+    </div>
+    <p>Запуск в Docker и проверка — реальные команды и вывод:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># мастер и реплика в одной сети
+docker network create sentnet
+docker run -d --name m1 --network sentnet redis:7-alpine
+MIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' m1)
+echo $MIP                             # 172.18.0.2 — этот адрес идёт в конфиг Sentinel
+docker run -d --name r1 --network sentnet redis:7-alpine redis-server --replicaof $MIP 6379
+
+# sentinel: конфиг создаём внутри контейнера и запускаем его с флагом --sentinel
+docker run -d --name s1 --network sentnet --user root redis:7-alpine sh -c \
+  "printf 'port 26379\n\
+sentinel monitor mymaster $MIP 6379 1\n\
+sentinel down-after-milliseconds mymaster 3000\n\
+sentinel failover-timeout mymaster 10000\n' > /tmp/sentinel.conf; exec redis-server /tmp/sentinel.conf --sentinel"
+
+docker exec s1 redis-cli -p 26379 sentinel get-master-addr-by-name mymaster
+# 172.18.0.2
+# 6379                               ← кто сейчас мастер, по мнению Sentinel
+docker exec s1 redis-cli -p 26379 sentinel master mymaster | grep -A1 -E '^(flags|num-slaves|quorum)$'
+# flags
+# master
+# num-slaves
+# 1
+# quorum
+# 1</code></pre>
+    </div>
+    <p>Теперь проверка самого главного — переключения. Останавливаем мастер и опрашиваем Sentinel раз в секунду:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash">docker stop m1
+# t=1s -> 172.18.0.2      ← Sentinel ещё считает мастером старый адрес
+# t=2s -> 172.18.0.2
+# t=3s -> 172.18.0.2
+# t=4s -> 172.18.0.3      ← повышенная реплика: новый мастер
+
+docker exec r1 redis-cli info replication | grep '^role'
+# role:master
+
+# вернули старый мастер — Sentinel переводит его в реплики нового
+docker start m1
+docker exec m1 redis-cli info replication | grep -E '^role|master_host|master_link_status'
+# role:slave
+# master_host:172.18.0.3
+# master_link_status:up</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Две ловушки Sentinel, на которые легко наступить</span>
+      <p><strong>Имена вместо адресов.</strong> По умолчанию Sentinel не разрешает hostname в конфиге: строка
+        <code>sentinel monitor mymaster m1 6379 1</code> даёт при старте
+        <code>Failed to resolve hostname 'm1'</code>. Нужна настройка <code>sentinel resolve-hostnames yes</code>
+        (тогда в <code>get-master-addr-by-name</code> вернётся IP, а не имя).</p>
+      <p><strong>Кворум и количество Sentinel.</strong> В примере один Sentinel и кворум 1 — этого достаточно для
+        демонстрации, но не для прода: при одном Sentinel его падение оставляет кластер без арбитра. В проде
+        поднимают три и более Sentinel на разных машинах.</p>
+    </div>
+
+    <h3>Cluster: как запустить и проверить</h3>
+    <p>Cluster — это режим самого Redis (<code>--cluster-enabled yes</code>), а не отдельный процесс. Для
+      проверки хватит трёх мастеров; в одном контейнере их удобно поднять на портах 7000–7002:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash">docker run -d --name cl1 -p 7000-7002:7000-7002 redis:7-alpine sh -c \
+  'for p in 7000 7001 7002; do
+     redis-server --port $p --cluster-enabled yes --cluster-config-file nodes-$p.conf \
+                  --cluster-node-timeout 5000 --save "" --appendonly no --daemonize yes
+   done; sleep infinity'
+
+# создаём кластер: три мастера, без реплик (--cluster-replicas 0)
+docker exec cl1 redis-cli --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 \
+  --cluster-replicas 0 --cluster-yes
+# M: f86d96… 127.0.0.1:7000   slots:[0-5460] (5461 slots) master
+# M: 069175… 127.0.0.1:7001   slots:[5461-10922] (5462 slots) master
+# M: 23786e… 127.0.0.1:7002   slots:[10923-16383] (5461 slots) master
+# [OK] All 16384 slots covered.      ← идентификаторы узлов сокращены</code></pre>
+    </div>
+    <p>Проверка состояния и того, как клиент находит ключ:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash">docker exec cl1 redis-cli -p 7000 cluster info | head -7
+# cluster_state:ok
+# cluster_slots_assigned:16384
+# cluster_slots_ok:16384
+# cluster_slots_pfail:0
+# cluster_slots_fail:0
+# cluster_known_nodes:3
+# cluster_size:3
+
+docker exec cl1 redis-cli -p 7000 cluster keyslot foo
+# 12182                              ← слот, в который попадает ключ
+
+# без -c клиент переадресацию не выполняет, а сообщает, куда идти
+docker exec cl1 redis-cli -p 7000 set foo bar
+# MOVED 12182 127.0.0.1:7002
+# с -c redis-cli сам переходит на нужный узел
+docker exec cl1 redis-cli -c -p 7000 set foo bar
+# OK
+docker exec cl1 redis-cli -c -p 7001 get foo
+# bar</code></pre>
+    </div>
+    <p>Ключи одной сущности в Cluster должны попадать в один слот, иначе многошаговые команды падают. Проверено:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash">docker exec cl1 redis-cli -c -p 7000 mget user1:a user1:b
+# CROSSSLOT Keys in request don't hash to the same slot
+
+docker exec cl1 redis-cli -p 7000 cluster keyslot user1:a     # 1888
+docker exec cl1 redis-cli -p 7000 cluster keyslot user1:b     # 14083   ← разные слоты
+
+# хеш-тег в фигурных скобках: слот считается по содержимому скобок
+docker exec cl1 redis-cli -p 7000 cluster keyslot '{user1}:a' # 8106
+docker exec cl1 redis-cli -p 7000 cluster keyslot '{user1}:b' # 8106    ← один слот
+docker exec cl1 redis-cli -c -p 7000 mget '{user1}:a' '{user1}:b'
+# 1
+# 2</code></pre>
+    </div>
+
+    <p>Для приложения главное правило не меняется: <strong>потеря Redis не должна быть потерей данных</strong>.
+      Если после падения кэша сервис не поднимается — значит, в Redis лежит то, что там лежать не должно.</p>
+
+    <h3>Как подключить .NET к Sentinel, Cluster и Health Checks</h3>
+    <p>Стенды выше проверяли Sentinel и Cluster со стороны самого Redis, командой <code>redis-cli</code>. У приложения
+      на C# отправная точка другая: в <code>StackExchange.Redis</code> адреса и режим задают объектом
+      <code>ConfigurationOptions</code>, который передают в <code>ConnectionMultiplexer.Connect</code> (глава 2).
+      Одной строкой <code>localhost:6379</code> здесь не обойтись: адресов несколько, и клиенту нужно сказать, что
+      это за адреса.</p>
+    <p><strong>Sentinel.</strong> В <code>EndPoints</code> идут адреса самих Sentinel (порт 26379), а не мастера:
+      клиент спрашивает у Sentinel, кто сейчас мастер, и подключается уже к нему. Имя мастера — то же, что в строке
+      <code>sentinel monitor mymaster …</code> конфига Sentinel из стенда выше, — задаётся в <code>ServiceName</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using StackExchange.Redis;                                       // ConfigurationOptions и ConnectionMultiplexer
+
+// Program.cs — Sentinel: адреса самих Sentinel и имя мастера из их конфига
+var sentinel = new ConfigurationOptions                          // настройки подключения — объектом, а не строкой
+{
+    ServiceName = "mymaster",                                    // имя из строки sentinel monitor mymaster … в sentinel.conf
+    AbortOnConnectFail = false,                                  // не падать на старте, если Redis недоступен (глава 2)
+    ConnectTimeout = 1000                                        // таймаут установки соединения, мс
+};
+sentinel.EndPoints.Add("sentinel-1", 26379);                     // адрес самого Sentinel: порт 26379, а не 6379
+sentinel.EndPoints.Add("sentinel-2", 26379);                     // остальные Sentinel — на случай отказа первого
+sentinel.EndPoints.Add("sentinel-3", 26379);                     // в проде их три и больше, на разных машинах
+
+builder.Services.AddSingleton&lt;IConnectionMultiplexer&gt;(_ =&gt;       // один мультиплексор на процесс (глава 2)
+    ConnectionMultiplexer.Connect(sentinel));                    // адрес мастера Connect спросит у Sentinel сам</code></pre>
+    </div>
+    <p><strong>Cluster.</strong> Здесь <code>EndPoints</code> — адреса узлов, а <code>ServiceName</code> не задают:
+      мастеров в Cluster много, по одному на диапазон слотов. Три адреса в списке — запас на старте; проверено, что
+      хватает и одного: подключившись только к <code>127.0.0.1:7000</code>, мультиплексор возвращал в
+      <code>GetEndPoints()</code> все три узла, и <code>SET</code>/<code>GET</code> ключа, слот которого лежит на
+      другом узле, прошли. <code>AllowAdmin = true</code> нужен не записи и чтению, а health check-у из пакета — он
+      зовёт <code>CLUSTER INFO</code> (ловушка ниже).</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs — вариант для Cluster (тот же using StackExchange.Redis): адреса — узлы кластера
+var cluster = new ConfigurationOptions
+{
+    AbortOnConnectFail = false,                                  // не падать на старте, если узел ещё поднимается
+    ConnectTimeout = 1000,                                       // таймаут установки соединения, мс
+    AllowAdmin = true                                            // нужен health check-у: он зовёт CLUSTER INFO (ниже)
+};
+cluster.EndPoints.Add("redis-1", 7000);                          // любой узел Cluster: порты, как в стенде выше
+cluster.EndPoints.Add("redis-2", 7001);                          // второй — если первый на старте недоступен
+cluster.EndPoints.Add("redis-3", 7002);                          // третий; остальные узлы клиент найдёт сам
+
+builder.Services.AddSingleton&lt;IConnectionMultiplexer&gt;(_ =&gt;       // тот же один мультиплексор на процесс
+    ConnectionMultiplexer.Connect(cluster));                     // какой из двух объектов передать — выбор настройки</code></pre>
+    </div>
+
+    <p><strong>Health Check.</strong> В главе 2 сказано, что здоровье Redis проверяют отдельно, а не по таймаутам
+      пользовательских запросов. В ASP.NET Core проверку добавляет пакет <code>AspNetCore.HealthChecks.Redis</code>
+      (проект Xabaril): <code>AddRedis(...)</code> регистрирует её, <code>MapHealthChecks(...)</code> открывает по
+      HTTP. У <code>AddRedis</code> четыре перегрузки: строка подключения, фабрика строки, готовый
+      <code>IConnectionMultiplexer</code> и фабрика мультиплексора. Две первые дают проверке собственное соединение
+      (пакет держит его в статическом кэше по строке подключения), поэтому в приложении с Sentinel или Cluster берут
+      перегрузку с фабрикой — она возвращает уже созданный мультиплексор из DI. Для <code>HealthCheckOptions</code>
+      понадобится ещё <code>using Microsoft.AspNetCore.Diagnostics.HealthChecks;</code> — его ставят в начало файла,
+      рядом с <code>using StackExchange.Redis;</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Program.cs — health check по тому же мультиплексору, что и запросы приложения
+builder.Services.AddHealthChecks()                                // регистрация проверок здоровья ASP.NET Core
+    // AddRedis — из пакета AspNetCore.HealthChecks.Redis: фабрика берёт мультиплексор из DI,
+    // поэтому проверка не открывает второе соединение с Redis
+    .AddRedis(sp =&gt; sp.GetRequiredService&lt;IConnectionMultiplexer&gt;(), name: "redis", tags: ["ready"]);
+
+var app = builder.Build();                                        // приложение собрано
+
+app.MapHealthChecks("/health/ready", new HealthCheckOptions       // HTTP-эндпоинт для оркестратора
+{
+    Predicate = r =&gt; r.Tags.Contains("ready")                     // только проверки зависимостей (.NET-книга, глава 29)
+});</code></pre>
+    </div>
+    <p>Проверено запуском на тех же стендах (<code>StackExchange.Redis</code> 3.4.35,
+      <code>AspNetCore.HealthChecks.Redis</code> 8.0.1, .NET 8): подключение к Sentinel с
+      <code>ServiceName = "mymaster"</code> и одним адресом Sentinel отвечает на <code>PING</code>; через 6 секунд
+      после <code>docker stop m1</code>, когда Sentinel выбрал мастером реплику, тот же мультиплексор снова
+      отвечал на <code>PING</code> (200). Cluster, указанный одним адресом <code>127.0.0.1:7000</code>, нашёл
+      остальные узлы — <code>GetEndPoints()</code> вернул <code>127.0.0.1:7000</code>, <code>:7001</code> и
+      <code>:7002</code>; <code>/health/ready</code> отдавал <code>Healthy</code> (200), пока Redis отвечал.</p>
+
+    <div class="box note">
+      <span class="t">Две ловушки health check-а: Cluster и реплики Sentinel</span>
+      <p><strong>Cluster требует <code>AllowAdmin = true</code>.</strong> Для Cluster-узла проверка из пакета
+        выполняет <code>CLUSTER INFO</code> и ждёт в ответе <code>cluster_state:ok</code>. В StackExchange.Redis 3.x
+        административные команды по умолчанию запрещены (<code>AllowAdmin</code> — «indicates whether admin
+        operations should be allowed»): без него проверка падает с
+        <code>RedisCommandException: This operation is not available unless admin mode is enabled: CLUSTER</code>,
+        и <code>/health/ready</code> отвечает 503 при живом кластере. С <code>AllowAdmin = true</code> тот же стенд
+        отдаёт <code>Healthy</code> (200), а после <code>docker stop cl1</code> — <code>Unhealthy</code> (503).
+        <code>AllowAdmin</code> открывает клиенту административные команды вообще, а не только <code>CLUSTER INFO</code>.</p>
+      <p><strong>Sentinel-подключение проверяет и реплики.</strong> Проверка идёт по всем адресам
+        <code>GetEndPoints(configuredOnly: true)</code> — у Sentinel-подключения сюда попадают мастер <em>и</em>
+        реплики — и для каждого делает <code>PING</code>. В прогоне остановленная реплика (бывший мастер) сделала
+        <code>/health/ready</code> = 503, хотя мастер был жив; вернули реплику — снова 200. Если такое поведение не
+        подходит, проверку пишут свою — интерфейсом <code>IHealthCheck</code>.</p>
+    </div>
+
+    <div class="box warn">
+      <span class="t">Типичные ошибки эксплуатации</span>
+      <ul>
+        <li><strong><code>maxmemory = 0</code> в контейнере с лимитом памяти.</strong> Redis считает, что памяти
+          сколько угодно, и его убивает OOM-killer — без предупреждения и без вытеснения.</li>
+        <li><strong>Политика <code>noeviction</code> для кэша.</strong> Вместо вытеснения старых ключей записи
+          начинают падать с <code>OOM command not allowed…</code>.</li>
+        <li><strong><code>KEYS *</code> в проде.</strong> Одна такая команда блокирует сервер на всё время
+          перебора.</li>
+        <li><strong>Один Redis на кэш, локи, счётчики и очереди.</strong> Вытеснение из-под кэша начнёт выбрасывать
+          локи и счётчики. Разные задачи — разные базы или разные инстансы.</li>
+        <li><strong>Нет таймаутов.</strong> Клиент без <code>connectTimeout</code>/<code>syncTimeout</code> при
+          проблеме с сетью вешает запросы приложения.</li>
+      </ul>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
+      <ul>
+        <li><strong>Sentinel и Cluster проверяются теми же командами, что у клиента:</strong>
+          <code>sentinel get-master-addr-by-name</code> до и после падения мастера, <code>cluster info</code>,
+          <code>cluster keyslot</code> и ответ <code>MOVED</code> — по ним видно, что отказоустойчивость и
+          шардирование действительно работают.</li>
+        <li><strong>Репликация и Cluster — про доступность и объём,</strong> а не про сохранность данных: истина
+          должна оставаться в PostgreSQL.</li>
+        <li><strong>В .NET адреса и режим задаёт <code>ConfigurationOptions</code>:</strong> для Sentinel — адреса
+          самих Sentinel (порт 26379) и <code>ServiceName</code> мастера, для Cluster — адреса узлов без
+          <code>ServiceName</code>; <code>AbortOnConnectFail = false</code> не даёт упасть на старте, а
+          <code>IConnectionMultiplexer</code> — один на процесс.</li>
+        <li><strong>Health check — по тому же мультиплексору:</strong>
+          <code>AddRedis(sp =&gt; sp.GetRequiredService&lt;IConnectionMultiplexer&gt;(), …)</code> не открывает
+          второе соединение, а <code>/health/ready</code> отдаёт <code>Healthy</code> (200), пока Redis отвечает.</li>
+        <li><strong>Cluster требует <code>AllowAdmin = true</code>:</strong> без него health check падает на
+          <code>CLUSTER INFO</code> с <code>RedisCommandException: This operation is not available unless admin
+          mode is enabled: CLUSTER</code>, и <code>/health/ready</code> отвечает 503 при живом кластере.</li>
+        <li><strong>Sentinel health check проверяет и реплики:</strong> <code>GetEndPoints(configuredOnly: true)</code>
+          включает мастер и реплики; остановленная реплика делает <code>/health/ready</code> = 503, хотя мастер
+          жив, — тогда проверку пишут свою, интерфейсом <code>IHealthCheck</code>.</li>
+        <li><strong>Потеря Redis не должна быть потерей данных:</strong> если после падения кэша сервис не
+          поднимается — значит, в Redis лежит то, что там лежать не должно.</li>
+        <li><strong>Типичные ошибки эксплуатации:</strong> <code>KEYS *</code> в проде, один Redis на кэш, локи,
+          счётчики и очереди, отсутствие таймаутов (<code>connectTimeout</code>/<code>syncTimeout</code>) —
+          запросы приложения повисают при проблеме с сетью.</li>
+      </ul>
+    </div>
+
+    <div class="pager">
+      <a href="rd06a-operations-memory.html">← <span class="sp">Глава 6a. Эксплуатация одного узла: память, eviction, мониторинг и персистентность</span></a>
+      <a href="rd07-locks-lua.html"><span class="sp">Глава 7. Распределённые блокировки и Lua-скрипты</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
