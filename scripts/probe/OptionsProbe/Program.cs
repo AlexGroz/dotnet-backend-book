@@ -90,12 +90,14 @@ Console.WriteLine("\n== IOptionsMonitor: живое значение и OnChange
     using var provider = NewProvider(config);             // провайдер с опциями
     var monitor = provider.GetRequiredService<IOptionsMonitor<ShopOptions>>(); // живой монитор значений
     var seen = new List<int>();                           // сюда попадут уведомления OnChange
+    var before = monitor.CurrentValue.RetryCount;         // стартовое значение до изменения источника
+    Console.WriteLine($"стартовое значение: {before}");   // 3 — чтобы переход «было → стало» был виден
     using var subscription = monitor.OnChange(value => seen.Add(value.RetryCount)); // подписка на изменения
     config["Shop:RetryCount"] = "7";                      // меняем значение
     config.Reload();                                      // перечитываем источник
     Check("IOptionsMonitor: CurrentValue сразу новое",    // значение читается при каждом обращении
-        monitor.CurrentValue.RetryCount == 7,             // ждём новое значение
-        $"RetryCount={monitor.CurrentValue.RetryCount}"); // печатаем фактическое значение
+        before == 3 && monitor.CurrentValue.RetryCount == 7, // стартовое 3, после Reload новое 7
+        $"было {before}, стало {monitor.CurrentValue.RetryCount}"); // печатаем оба значения
     Check("IOptionsMonitor: OnChange вызвался один раз",  // уведомление о смене значения
         seen.Count == 1 && seen[0] == 7,                  // одно уведомление с новым значением
         string.Join(", ", seen));                         // печатаем все уведомления

@@ -177,6 +177,7 @@ Console.WriteLine(ReferenceEquals(snapshot1, snapshot2)); // False — у каж
 var monitor = provider.GetRequiredService&lt;IOptionsMonitor&lt;ShopOptions&gt;&gt;(); // живой монитор значений
 var seen = new List&lt;int&gt;();                            // сюда попадут уведомления OnChange
 using var subscription = monitor.OnChange(value =&gt; seen.Add(value.RetryCount)); // подписка на изменения
+Console.WriteLine(monitor.CurrentValue.RetryCount);    // 3 — стартовое значение до Reload
 config["Shop:RetryCount"] = "7";                       // меняем значение в конфигурации
 config.Reload();                                       // перечитываем источник
 Console.WriteLine(monitor.CurrentValue.RetryCount);    // 7 — CurrentValue отдаёт новое сразу
@@ -185,7 +186,9 @@ Console.WriteLine(string.Join(", ", seen));            // 7 — одно уве�
     <div class="box note">
       <span class="t">Прогон: монитор реагирует на <code>Reload</code></span>
       <ul>
-        <li><strong><code>CurrentValue</code> сразу новое:</strong> <code>RetryCount=7</code>.</li>
+        <li><strong>Видно переход «было → стало»:</strong> до <code>Reload</code> <code>CurrentValue</code>
+          печатает <code>3</code>, после — <code>7</code>: новое значение отдаётся сразу
+          (<code>было 3, стало 7</code>).</li>
         <li><strong><code>OnChange</code> вызвался один раз:</strong> <code>7</code> — одно уведомление на
           одно <code>Reload</code>.</li>
         <li><strong>Подписка — <code>IDisposable</code>:</strong> <code>using</code> у подписки отписывает

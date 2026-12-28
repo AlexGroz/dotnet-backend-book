@@ -634,7 +634,8 @@ Microsoft.Extensions.Options 8.0.2, Configuration 8.0.0, FluentValidation 12.2.0
 2. **`IOptionsSnapshot`** — снимок на scope: внутри scope значение не меняется (`3` → `3` после
    `Reload`), новый scope видит новое (`5`); объекты снимка в разных scope — разные экземпляры
    (тип `OptionsManager<T>`).
-3. **`IOptionsMonitor`** — `CurrentValue` сразу новое (`7`), `OnChange` вызвался один раз.
+3. **`IOptionsMonitor`** — до `Reload` `CurrentValue` печатает стартовое `3`, после — сразу новое
+   (`было 3, стало 7`), `OnChange` вызвался один раз (`7`).
 4. **Время жизни** — `IOptions` и `IOptionsMonitor` внедряются в синглтон, `IOptionsSnapshot` —
    scoped, поэтому синглтон его не получит.
 5. **`ValidateOnStart`** — валидная конфигурация старт проходит, невалидная валит старт:
