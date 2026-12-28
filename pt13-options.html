@@ -94,7 +94,11 @@ Console.WriteLine(options.Value.TimeoutSeconds);       // 30 — значени�
       смотрим, что увидит каждая обёртка.</p>
 
     <h3><code>IOptions&lt;T&gt;</code>: значение собирается один раз</h3>
-    <p>Обёртка — синглтон, и <code>Value</code> тоже считается один раз и запоминается навсегда:</p>
+    <p><strong>Зачем этот опыт.</strong> Он намеренно показывает границу применимости <code>IOptions&lt;T&gt;</code>:
+      обёртка — синглтон, и <code>Value</code> считается один раз и запоминается навсегда. <code>config.Reload()</code>
+      здесь — попытка заставить конфигурацию перечитать источник; опыт опровергает частый миф новичков
+      «<code>.Value</code> каждый раз перечитывает конфиг» и задаёт базовую точку отсчёта <code>3 → 3</code> перед
+      сравнением со снимком и монитором ниже.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">using Microsoft.Extensions.Options; // пакет Microsoft.Extensions.Options: IOptions&lt;T&gt;, IOptionsMonitor&lt;T&gt;, IValidateOptions&lt;T&gt;
 using Microsoft.Extensions.DependencyInjection; // пакет Microsoft.Extensions.Options: AddOptions&lt;T&gt;()/Configure&lt;T&gt;() — расширения для IServiceCollection
@@ -122,13 +126,15 @@ Console.WriteLine(first.Value.RetryCount);             // 3 — Value по-пр�
       <ul>
         <li><strong>Сам объект один:</strong> <code>ReferenceEquals(first, second)</code> — <code>True</code>,
           <code>RetryCount=3</code>.</li>
-        <li><strong>После <code>Reload</code> — ничего не изменилось:</strong> <code>было 3, стало 3</code>.
-          <code>IOptions&lt;T&gt;.Value</code> — кэш на всё время жизни приложения; перечитывания нет.</li>
+        <li><strong>После <code>Reload</code> — ничего не изменилось:</strong> <code>было 3, стало 3</code> —
+          так и должно быть: <code>IOptions&lt;T&gt;.Value</code> — кэш на всё время жизни приложения;
+          перечитывания нет. Это исходная точка для сравнения: снимок и монитор ниже на том же <code>Reload</code>
+          дадут другие ответы.</li>
       </ul>
     </div>
-    <p>Это не «баг»: <code>IOptions</code> — для настроек, которые заданы на старте и не меняются
-      (строка подключения, имя сервиса, лимиты). Если значение обязано смениться на ходу — нужна другая
-      обёртка.</p>
+    <p>Это не «баг» и не сломанный код: опыт показывает ожидаемое поведение <code>IOptions</code> — он для
+      настроек, которые заданы на старте и не меняются (строка подключения, имя сервиса, лимиты). Если значение
+      обязано смениться на ходу — нужна другая обёртка.</p>
 
     <h3><code>IOptionsSnapshot&lt;T&gt;</code>: снимок на scope</h3>
     <p>Снимок читается один раз на scope (условно — на HTTP-запрос) и держится до конца scope. Внутри
