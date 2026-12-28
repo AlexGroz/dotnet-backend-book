@@ -227,6 +227,17 @@ builder.Services.AddSingleton&lt;IConnectionMultiplexer&gt;(_ =&gt;       // т�
     ConnectionMultiplexer.Connect(cluster));                     // какой из двух объектов передать — выбор настройки</code></pre>
     </div>
 
+    <div class="box note">
+      <span class="t">Cluster и хеш-теги: правило <code>CROSSSLOT</code> действует и в StackExchange.Redis</span>
+      <p>Хеш-теги нужны не только <code>redis-cli</code>: в Cluster клиент раскладывает ключи по слотам так же.
+        Мульти-ключевые вызовы — <code>StringGetAsync(RedisKey[])</code>, <code>MGET</code>, <code>MSET</code>,
+        <code>DEL</code> по нескольким ключам, транзакции <code>MULTI</code>/<code>EXEC</code> и Lua-скрипты
+        <code>ScriptEvaluateAsync</code> — упадут с <code>CROSSSLOT Keys in request don't hash to the same
+        slot</code>, если ключи попали в разные слоты. Решение — общий хеш-тег <code>{...}</code> в именах
+        ключей: <code>{user1}:a</code> и <code>{user1}:b</code> считаются по содержимому скобок и попадают в один
+        слот (в <code>redis-cli</code> это показано выше: оба дают слот 8106).</p>
+    </div>
+
     <p><strong>Health Check.</strong> В главе 2 сказано, что здоровье Redis проверяют отдельно, а не по таймаутам
       пользовательских запросов. В ASP.NET Core проверку добавляет пакет <code>AspNetCore.HealthChecks.Redis</code>
       (проект Xabaril): <code>AddRedis(...)</code> регистрирует её, <code>MapHealthChecks(...)</code> открывает по
