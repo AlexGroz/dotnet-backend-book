@@ -79,6 +79,12 @@
             рядом уровень 0 — свой прокси-класс)</td></tr>
         <tr><td><strong>FluentResults</strong></td>
           <td>Result (глава 14, уровень 3)</td></tr>
+        <tr><td><strong>Свой код (без библиотек)</strong></td>
+          <td>Стратегия (глава 3, уровень 1 — ручные регистрации), Фабрика (глава 4, уровень 1 —
+            <code>Func&lt;T&gt;</code>), Декоратор (глава 5, уровень 0 — фабричная лямбда), Репозиторий и Unit of
+            Work (глава 7, уровень 0 — руками), Наблюдатель (глава 8, уровень 1 — событие C#), Команда и Медиатор
+            (глава 11, уровень 1 — мини-диспетчер), Прокси (глава 12, уровень 0 — свой прокси-класс), Result
+            (глава 14, уровень 2 — свой <code>Result&lt;T&gt;</code>)</td></tr>
       </tbody>
     </table>
 
@@ -527,6 +533,124 @@ public Result&lt;int&gt; ParseLine(string text) =&gt;                         //
     Result.Try(() =&gt; int.Parse(text),                                // исключение наружу не летит
         ex =&gt; new Error($"не число: {ex.Message}"));                  // исключение → Error</code></pre>
     </div>
+
+    <h2>Свой код (без библиотек / ручная реализация)</h2>
+    <p><strong>Закрывает паттерны:</strong> Стратегия (глава 3, уровень 1 — ручные регистрации), Фабрика (глава 4,
+      уровень 1 — фабричный делегат <code>Func&lt;T&gt;</code>), Декоратор (глава 5, уровень 0 — фабричная лямбда в
+      стандартном DI), Репозиторий и Unit of Work (глава 7, уровень 0 — руками), Наблюдатель (глава 8, уровень 1 —
+      событие C# и отписка), Команда и Медиатор (глава 11, уровень 1 — мини-диспетчер), Прокси (глава 12,
+      уровень 0 — свой прокси-класс через DI, 0 Б на вызов), Result (глава 14, уровень 2 — свой
+      <code>Result&lt;T&gt;</code>, структура, 0 Б). Это baseline для сравнения: тот же паттерн без библиотеки —
+      видно, что именно добавляет пакет и сколько он стоит.</p>
+
+    <h3>Стратегия · <a href="pt03-strategy.html">глава 3</a> — ручные регистрации</h3>
+    <p><strong>Когда брать:</strong> способов сделать одно и то же несколько, выбор идёт по данным, а библиотек пока
+      нет — одна строка регистрации на реализацию. <strong>Цена и ловушка:</strong> ключ — строка, компилятор его
+      не проверяет; одиночный resolve без ключа молчит и отдаёт последнюю.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 1. Руками: строки регистраций
+builder.Services.AddScoped&lt;IPricingStrategy, CardStrategy&gt;();           // первая реализация
+builder.Services.AddScoped&lt;IPricingStrategy, CashStrategy&gt;();           // вторая регистрация подряд
+var strategy = provider.GetRequiredService&lt;IPricingStrategy&gt;();       // resolve без ключа</code></pre>
+    </div>
+
+    <h3>Фабрика · <a href="pt04-factory.html">глава 4</a> — фабричный делегат <code>Func&lt;T&gt;</code></h3>
+    <p><strong>Когда брать:</strong> потребителю нужна фабрика, а стандартный контейнер не выводит
+      <code>Func&lt;T&gt;</code> сам — делегат регистрируют вручную. <strong>Цена и ловушка:</strong>
+      зарегистрированный руками <code>Func&lt;T&gt;</code> — это Service Locator
+      (<code>sp.GetRequiredService</code> внутри делегата).</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 1. Руками: фабричный делегат в регистрации
+builder.Services.AddTransient&lt;Leaf&gt;();                              // что будет создавать фабрика
+builder.Services.AddScoped&lt;Func&lt;Leaf&gt;&gt;(sp =&gt;                          // регистрируем сам делегат
+    () =&gt; sp.GetRequiredService&lt;Leaf&gt;());                           // каждый вызов — новый Leaf</code></pre>
+    </div>
+
+    <h3>Декоратор · <a href="pt05-decorator.html">глава 5</a> — фабричная лямбда в стандартном DI</h3>
+    <p><strong>Когда брать:</strong> декоратор один, библиотека не нужна — базовая регистрация и
+      <code>sp =&gt; new CachedProductRepository(...)</code> в стандартном контейнере. <strong>Цена и
+      ловушка:</strong> порядок слоёв не виден в коде класса — он живёт в регистрациях; декоратор должен знать
+      только интерфейс, иначе базу не подменить; каждый следующий слой — ещё один <code>new</code> внутри той же
+      лямбды.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 0. Без библиотек: фабричная лямбда в стандартном DI
+builder.Services.AddScoped&lt;IProductRepository&gt;(sp =&gt;                 // наружу отдаём декоратор
+    new CachedProductRepository(
+        sp.GetRequiredService&lt;EfProductRepository&gt;(),   // ← кого оборачиваем
+        sp.GetRequiredService&lt;IMemoryCache&gt;()));         // ← зависимость декоратора</code></pre>
+    </div>
+
+    <h3>Репозиторий и Unit of Work · <a href="pt07-repository.html">глава 7</a> — руками</h3>
+    <p><strong>Когда брать:</strong> нужны именованные методы репозитория и единица работы, а спецификации и
+      библиотечный репозиторий ещё не нужны — порт, реализация на EF Core и scoped <code>DbContext</code>.
+      <strong>Цена и ловушка:</strong> <code>DbContext</code> — scoped; singleton или свой контекст на репозиторий
+      ломают атомарность изменений (разные транзакции и гонки); <code>AsNoTracking</code> — обязанность запроса.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 0: руками — IOrderRepository, IUnitOfWork и scoped DbContext
+builder.Services.AddScoped&lt;IOrderRepository, EfOrderRepository&gt;();      // порт → реализация: запросы живут в EfOrderRepository
+builder.Services.AddScoped&lt;IUnitOfWork, EfUnitOfWork&gt;();                // единица работы: один SaveChangesAsync на сценарий
+builder.Services.AddScoped&lt;PayOrderHandler&gt;();                          // сценарий целиком
+builder.Services.AddDbContext&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs));    // DbContext тоже scoped — иначе «разные транзакции» и гонки</code></pre>
+    </div>
+
+    <h3>Наблюдатель · <a href="pt08-observer.html">глава 8</a> — событие C#</h3>
+    <p><strong>Когда брать:</strong> один объект изменился — об этом должны узнать другие, но он не должен знать,
+      кто именно; обычное событие C# — самый простой вариант. <strong>Цена и ловушка:</strong> подписка — сильная
+      ссылка (отписка только через <code>-=</code>/<code>IDisposable</code>); порядок реакций задаёт порядок
+      регистрации; публиковать — после <code>SaveChanges</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 1: подписка на событие — сильная ссылка и отписка через IDisposable
+builder.Services.AddSingleton&lt;PriceCache&gt;();                       // издатель — один на приложение
+builder.Services.AddScoped&lt;PriceView&gt;();                           // подписчик — на время запроса
+    public IDisposable Subscribe(Action onInvalidated)             // подписка через IDisposable — отписка в Dispose
+    {
+        EventHandler handler = (_, _) =&gt; onInvalidated();          // лямбда становится делегатом события
+        Invalidated += handler;                                    // подписались
+        return new Unsubscriber(() =&gt; Invalidated -= handler);     // отписка снимет ровно этот делегат
+    }</code></pre>
+    </div>
+
+    <h3>Команда и Медиатор · <a href="pt11-command-mediator.html">глава 11</a> — мини-диспетчер</h3>
+    <p><strong>Когда брать:</strong> сервис стал толстым, а запись и чтение хочется разделить: команда —
+      объект-запрос, медиатор находит обработчика; руками — мини-диспетчер без библиотеки. <strong>Цена и
+      ловушка:</strong> <code>Send</code> в MediatR — 312 Б против 72 Б на прямой <code>Handle</code> (медиатор
+      добавляет 240 Б на вызов); обработчики transient — состояние живёт в <code>OrderStore</code>, а не в полях
+      хендлера; «забыли зарегистрировать» — исключение в рантайме.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 1: команда и запрос руками — мини-диспетчер
+builder.Services.AddScoped&lt;CreateMiniOrderHandler&gt;();                  // команда: создать заказ со скидкой
+builder.Services.AddScoped&lt;MiniTotalHandler&gt;();                        // запрос: прочитать сумму
+public sealed record CreateMiniOrder(decimal Total);                   // команда — объект с параметрами</code></pre>
+    </div>
+
+    <h3>Прокси · <a href="pt12-proxy.html">глава 12</a> — свой прокси-класс через DI (0 Б на вызов)</h3>
+    <p><strong>Когда брать:</strong> интерфейс короткий — один–три метода, — отдельный прокси-класс пишут руками:
+      он не генерирует типов в рантайме и не аллоцирует на вызов. <strong>Цена и ловушка:</strong> свой
+      кэш-прокси — 0 Б на вызов (≈20.4 мс на 200 000) против <code>DispatchProxy</code> — 64 Б (≈58.5 мс) и
+      Castle — 144 Б (≈47.5 мс); прямой вызов — ≈4.3 мс и 0 Б; прокси не ставят в горячий цикл.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 0: свой прокси-класс через DI (0 Б на вызов)
+builder.Services.AddSingleton&lt;IPriceCatalog&gt;(sp =&gt;                // прокси-синглтон: кэш один на всех
+    new CachingPriceProxy(                                       // тот самый класс из первой половины главы
+        sp.GetRequiredService&lt;RealPriceCatalog&gt;(),                 // реальный сервис внутрь прокси
+        () =&gt; DateTimeOffset.UtcNow,                             // часы: в тестах — управляемые
+        TimeSpan.FromMinutes(1)));                               // TTL кэша</code></pre>
+    </div>
+
+    <h3>Result · <a href="pt14-result.html">глава 14</a> — свой <code>Result&lt;T&gt;</code></h3>
+    <p><strong>Когда брать:</strong> «не распарсилось» или «не найдено» — ожидаемый исход, а исходов несколько и
+      они едут через слои; свой <code>Result&lt;T&gt;</code> — структура без библиотеки. <strong>Цена и
+      ловушка:</strong> свой <code>Result&lt;T&gt;</code> — структура, 0 Б; <code>FluentResults</code> — ≈120 Б на
+      <code>Result</code>; исключение — ≈696 Б и 2082–2458 мс на 200 000 невалидных разборов; <code>throw ex;</code>
+      теряет стек — <code>throw;</code> и <code>ExceptionDispatchInfo</code> сохраняют.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 2: свой Result&lt;T&gt; — когда исходов несколько и они едут через слои
+static IResult ToHttp(Result&lt;int&gt; result) =&gt;            // принимаем свой Result&lt;int&gt;
+    result.IsSuccess                                    // успех?
+        ? Results.Ok(result.Value)                      // да — 200 и значение
+        : Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: result.Error.Message); // нет — 400 и ProblemDetails</code></pre>
+    </div>
+
     <div class="pager">
       <a href="pt14a-cheatsheet.html">← <span class="sp">Глава 14a. Сводная таблица: паттерн → как в проде → ключевой код</span></a>
       <a href="pt15-solid.html"><span class="sp">Глава 15. SOLID: пять принципов, которые чаще нарушают, чем применяют</span> →</a>
