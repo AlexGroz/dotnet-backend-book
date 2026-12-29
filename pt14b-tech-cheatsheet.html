@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Глава 14b · Сводная таблица: технология / библиотека → какие паттерны закрывает → ключевой код</title>
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
+</head>
+<body>
+<div class="topbar"><div class="in">
+  <a href="pt14a-cheatsheet.html">← Сводная таблица</a>
+  <span class="booktitle">Паттерны в .NET</span>
+  <a href="pt15-solid.html">Далее →</a>
+</div></div>
+<div class="container">
+  <div class="chapter">
+    <div class="part">Паттерны · Часть III. Структурные и порождающие паттерны</div>
+    <h1>Глава 14b. Сводная таблица: технология / библиотека → какие паттерны закрывает → ключевой код</h1>
+    <div class="box gold">
+      <span class="t">Как это спросят на интервью</span>
+      <p><strong>Вопрос:</strong> «В проекте есть ASP.NET Core, Scrutor, MediatR, EF Core и FluentValidation — какие
+        паттерны из книги каждый из них закрывает и какой строкой?»</p>
+      <p><strong>Фокус ответа:</strong> сначала назвать паттерн, потом строку: <code>AddKeyedScoped</code> и
+        <code>GetRequiredKeyedService</code> — стратегия, <code>Decorate</code> — декоратор,
+        <code>AddOpenBehavior</code> — цепочка, <code>AddMediatR</code> и <code>ISender.Send</code> — команда и
+        медиатор, <code>AddDbContext</code> и <code>UseLazyLoadingProxies</code> — Unit of Work и прокси,
+        <code>AddOptions</code> / <code>IOptionsMonitor</code> — Options, <code>Result.Try</code> — Result; и у
+        каждой строки своя цена: порядок слоёв, лишняя аллокация, скрытый запрос. <em>(Антипаттерн, на котором
+        сыплются: «назвать библиотеку и не сказать, какой паттерн она реализует и какой строкой»)</em></p>
+    </div>
+    <p class="sublead">Обратная шпаргалка к главе 14a: от технологии или библиотеки — к паттернам глав 3–14,
+      их строкам регистрации и вызова, «когда брать» и «цена и ловушка».</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Как читать эту главу</h2>
+    <p>Это перевёрнутый индекс к <a href="pt14a-cheatsheet.html">главе 14a</a>: там было «паттерн → технология»,
+      здесь — «технология → какие паттерны закрывает». Всё только из глав 3–14 и 14a, без примеров со стороны:
+      <strong>уровни</strong> — те же, что в «Как это выглядит в реальном проде» (названия сохранены);
+      <strong>ключевой код</strong> — строки оттуда же вместе с комментариями; <strong>когда брать</strong> и
+      <strong>цена</strong> — из «Чем за это платишь» и «Когда … не нужен». Ссылка в заголовке ведёт в главу с
+      полным разбором и прогоном стенда.</p>
+
+    <h2>Индекс: технология → паттерны</h2>
+    <table>
+      <thead><tr><th>Технология / библиотека</th><th>Какие паттерны закрывает (глава, уровень)</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Платформа .NET / BCL / ASP.NET Core</strong></td>
+          <td>Стратегия (<a href="pt03-strategy.html">глава 3</a>, уровень 3 — keyed services), Фабрика
+            (<a href="pt04-factory.html">глава 4</a>, уровень 0 и правила), Декоратор
+            (<a href="pt05-decorator.html">глава 5</a>, уровень 3), Цепочка обязанностей
+            (<a href="pt06-chain.html">глава 6</a>, уровень 1), Наблюдатель (<a href="pt08-observer.html">глава 8</a>,
+            уровень 1), Адаптер (<a href="pt09-adapter.html">глава 9</a>, уровень 3), Строитель
+            (<a href="pt10-builder.html">глава 10</a>, уровни 1–2), Options (<a href="pt13-options.html">глава 13</a>,
+            уровень 1), Result (<a href="pt14-result.html">глава 14</a>, уровень 1)</td></tr>
+        <tr><td><strong>Scrutor</strong></td>
+          <td>Стратегия (глава 3, уровень 2), Декоратор (глава 5, уровень 1), Адаптер (глава 9, уровень 1 —
+            декоратор поверх адаптера)</td></tr>
+        <tr><td><strong>Autofac</strong></td>
+          <td>Стратегия (глава 3 — альтернатива уровню 2), Фабрика (глава 4, уровень 2), Декоратор (глава 5,
+            уровень 2)</td></tr>
+        <tr><td><strong>MediatR</strong></td>
+          <td>Цепочка обязанностей (глава 6, уровень 2 и правила), Наблюдатель (глава 8, уровень 3), Команда и
+            Медиатор (глава 11, уровень 2 и CQRS)</td></tr>
+        <tr><td><strong>EF Core</strong></td>
+          <td>Фабрика (глава 4, уровень 0 — <code>IDbContextFactory&lt;T&gt;</code>), Репозиторий и Unit of Work
+            (глава 7 — scoped <code>DbContext</code>), Строитель (глава 10, уровень 3 — <code>ModelBuilder</code>),
+            Прокси (глава 12, уровень 3 — <code>UseLazyLoadingProxies</code>)</td></tr>
+        <tr><td><strong>Ardalis.Specification</strong></td>
+          <td>Репозиторий и Unit of Work (глава 7, уровни 1–2 и правила)</td></tr>
+        <tr><td><strong>FluentValidation</strong></td>
+          <td>Строитель (глава 10, уровень 4), Options (глава 13 — правила)</td></tr>
+        <tr><td><strong>Castle.Core / DispatchProxy</strong></td>
+          <td>Прокси (глава 12: уровень 1 — <code>DispatchProxy</code> из BCL, уровень 2 — Castle DynamicProxy;
+            рядом уровень 0 — свой прокси-класс)</td></tr>
+        <tr><td><strong>FluentResults</strong></td>
+          <td>Result (глава 14, уровень 3)</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Платформа .NET / BCL / ASP.NET Core</h2>
+    <p><strong>Закрывает паттерны:</strong> Стратегия (глава 3, уровень 3 — keyed services), Фабрика (глава 4,
+      уровень 0 и правила), Декоратор (глава 5, уровень 3), Цепочка обязанностей (глава 6, уровень 1), Наблюдатель
+      (глава 8, уровень 1), Адаптер (глава 9, уровень 3), Строитель (глава 10, уровни 1–2), Options (глава 13,
+      уровень 1), Result (глава 14, уровень 1). Это то, что уже лежит в BCL и ASP.NET Core — без сторонних
+      пакетов.</p>
+
+    <h3>Стратегия · <a href="pt03-strategy.html">глава 3</a> — keyed services</h3>
+    <p><strong>Когда брать:</strong> способов сделать одно и то же несколько, выбор идёт по данным, а .NET 8+
+      позволяет не строить свой ключ — ключ встроен в контейнер. <strong>Цена и ловушка:</strong> keyed services —
+      только .NET 8+; ключ — строка, компилятор его не проверяет.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 3. Keyed services: ключ встроен в контейнер (.NET 8+)
+builder.Services.AddKeyedScoped&lt;IPricingStrategy, CardStrategy&gt;("card");   // ключ "card" → карта
+builder.Services.AddKeyedScoped&lt;IPricingStrategy, CashStrategy&gt;("cash");   // ключ "cash" → наличные
+var strategy = provider.GetRequiredKeyedService&lt;IPricingStrategy&gt;("card"); // выбор по ключу</code></pre>
+    </div>
+
+    <h3>Фабрика · <a href="pt04-factory.html">глава 4</a> — платформенные фабрики</h3>
+    <p><strong>Когда брать:</strong> нужна фабрика, которую уже пишет платформа: <code>IHttpClientFactory</code>
+      для HTTP-клиентов, <code>IDbContextFactory&lt;T&gt;</code> для контекста EF (подробнее — в секции EF Core),
+      <code>IServiceScopeFactory</code> — когда singleton’у нужна scoped-зависимость. <strong>Цена и
+      ловушка:</strong> зарегистрированный руками <code>Func&lt;T&gt;</code> — это Service Locator
+      (<code>sp.GetRequiredService</code> внутри делегата); забытый scope — неосвобождённый scoped-объект.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 0. Платформа: IHttpClientFactory и IDbContextFactory&lt;T&gt;
+builder.Services.AddHttpClient("payments", c =&gt;               // именованный клиент: имя — ключ, по которому его выдадут
+{
+    c.BaseAddress = new Uri("https://payments.example.com");   // куда ходим
+    c.Timeout = TimeSpan.FromSeconds(5);                       // сколько ждём
+});                                                           // AddHttpClient() сам кладёт IHttpClientFactory (Singleton) и HttpClient (Transient)
+
+using var client = factory.CreateClient("payments");          // клиент по имени "payments", с его настройками
+
+// Правила и детали продакшена: Scoped-зависимость в singleton — фабрика времени жизни
+var scopeFactory = provider.GetRequiredService&lt;IServiceScopeFactory&gt;();  // есть всегда, без регистрации
+using var scope = scopeFactory.CreateScope();                            // своя граница владения
+var leaf = scope.ServiceProvider.GetRequiredService&lt;Leaf&gt;();             // scoped-экземпляр этого scope</code></pre>
+    </div>
+
+    <h3>Декоратор · <a href="pt05-decorator.html">глава 5</a> — <code>DelegatingHandler</code></h3>
+    <p><strong>Когда брать:</strong> нужно добавить поведение HTTP-конвейеру — лог, заголовки, ретраи — не трогая
+      клиента; <code>AddHttpMessageHandler</code> вешает готовый <code>DelegatingHandler</code> на именованный
+      клиент. <strong>Цена и ловушка:</strong> порядок слоёв не виден в коде класса — он живёт в регистрациях;
+      обработчик берётся из контейнера — без <code>AddTransient&lt;RequestLoggingHandler&gt;()</code> запрос
+      падает.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 3. Платформа: DelegatingHandler в конвейере HttpClient
+public sealed class RequestLoggingHandler(ILogger&lt;RequestLoggingHandler&gt; logger)   // декоратор HTTP-клиента
+    : DelegatingHandler                                                              // базовый класс обработчиков HttpClient
+builder.Services.AddTransient&lt;RequestLoggingHandler&gt;();                         // обработчик берётся из контейнера — его тоже регистрируем
+builder.Services.AddHttpClient("payments")                                       // цепочка декораторов клиента
+    .AddHttpMessageHandler&lt;RequestLoggingHandler&gt;();                            // обернули клиент</code></pre>
+    </div>
+
+    <h3>Цепочка обязанностей · <a href="pt06-chain.html">глава 6</a> — middleware</h3>
+    <p><strong>Когда брать:</strong> обработка — последовательность шагов, и каждый решает: обработать самому,
+      прервать или передать дальше; главный конвейер .NET — это и есть цепочка обязанностей.
+      <strong>Цена и ловушка:</strong> порядок — это порядок строк; middleware и поведения MediatR — два разных
+      конвейера; короткое замыкание меняет контракт.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 1. Платформа: middleware
+app.UseExceptionHandler();                                                                // обработка ошибок — первой: исключения следующих звеньев
+app.UseMiddleware&lt;CorrelationIdMiddleware&gt;();                                             // наше звено: correlation-id на каждый запрос
+app.UseAuthentication();                                                                  // аутентификация — кто ты
+app.UseAuthorization();                                                                   // авторизация — что тебе можно</code></pre>
+    </div>
+
+    <h3>Наблюдатель · <a href="pt08-observer.html">глава 8</a> — событие C#</h3>
+    <p><strong>Когда брать:</strong> один объект изменился — об этом должны узнать другие, но он не должен знать,
+      кто именно; обычное событие C# — самый простой вариант. <strong>Цена и ловушка:</strong> подписка — сильная
+      ссылка (отписка только через <code>-=</code>/<code>IDisposable</code>); порядок реакций задаёт порядок
+      регистрации; публиковать — после <code>SaveChanges</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 1: подписка на событие — сильная ссылка и отписка через IDisposable
+builder.Services.AddSingleton&lt;PriceCache&gt;();                       // издатель — один на приложение
+builder.Services.AddScoped&lt;PriceView&gt;();                           // подписчик — на время запроса
+    public IDisposable Subscribe(Action onInvalidated)             // подписка через IDisposable — отписка в Dispose
+    {
+        EventHandler handler = (_, _) =&gt; onInvalidated();          // лямбда становится делегатом события
+        Invalidated += handler;                                    // подписались
+        return new Unsubscriber(() =&gt; Invalidated -= handler);     // отписка снимет ровно этот делегат
+    }</code></pre>
+    </div>
+
+    <h3>Адаптер · <a href="pt09-adapter.html">глава 9</a> — адаптер из BCL</h3>
+    <p><strong>Когда брать:</strong> чужой интерфейс уже есть в BCL, и писать адаптер не нужно — <code>StreamReader</code>
+      показывает байтовый <code>Stream</code> как текстовый <code>TextReader</code>. <strong>Цена и
+      ловушка:</strong> чужие типы не должны протекать наружу; <code>Task.Run</code> вокруг синхронного SDK не
+      делает его асинхронным; коды ошибок SDK переводит маппер в наш <code>enum</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 3: адаптер, который уже в BCL
+using var reader = new StreamReader(bytes);                                      // TextReader поверх Stream
+Console.WriteLine(ReferenceEquals(reader.BaseStream, bytes));                    // True — поток тот же</code></pre>
+    </div>
+
+    <h3>Строитель · <a href="pt10-builder.html">глава 10</a> — <code>ConfigurationBuilder</code> и <code>WebApplicationBuilder</code></h3>
+    <p><strong>Когда брать:</strong> объект собирают пошагово, и порядок шагов — часть сценария: конфигурация
+      собирается из источников <code>Add…</code>, хост — из регистраций до <code>Build()</code>. <strong>Цена и
+      ловушка:</strong> порядок <code>Add…</code> в <code>ConfigurationBuilder</code> — это приоритет источников;
+      у <code>WebApplicationBuilder</code> регистрация — до <code>Build()</code>, сервис — после; fluent-билдер
+      мутабелен, один экземпляр на несколько «черновиков» — ошибка.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 1: ConfigurationBuilder — порядок источников и есть сценарий
+var configuration = new ConfigurationBuilder()                        // fluent-интерфейс из BCL
+    .SetBasePath(Directory.GetCurrentDirectory())                     // где искать файлы
+    .AddJsonFile("appsettings.json", optional: false)                 // источник №1: файл настроек
+    .AddEnvironmentVariables("SHOP_")                                 // источник №2: SHOP_Shop__Name → Shop:Name
+    .AddCommandLine(args)                                             // источник №3: аргументы запуска — самый сильный
+    .Build();                                                         // Build() собирает источники в один объект
+
+// Уровень 2: WebApplicationBuilder — регистрация до Build(), сервис после
+var builder = WebApplication.CreateBuilder(args);                     // хост уже прочитал конфигурацию
+builder.Services.Configure&lt;ShopOptions&gt;(builder.Configuration.GetSection("Shop")); // настройки — до Build()
+var app = builder.Build();                                            // контейнер и конвейер собраны</code></pre>
+    </div>
+
+    <h3>Options · <a href="pt13-options.html">глава 13</a> — <code>AddOptions</code> и <code>IOptionsMonitor</code></h3>
+    <p><strong>Когда брать:</strong> настройки нужны как зависимость: типизированный класс за
+      <code>IOptions&lt;T&gt;</code> (значение собрано один раз), <code>IOptionsSnapshot&lt;T&gt;</code> (снимок на
+      scope), <code>IOptionsMonitor&lt;T&gt;</code> (живое значение и <code>OnChange</code>). <strong>Цена и
+      ловушка:</strong> аллокаций нет ни у одной обёртки, но <code>IOptionsMonitor.CurrentValue</code> ≈13 мс против
+      ≈2–4 мс у <code>IOptions</code> на 200 000 чтений; <code>IOptions</code> навсегда фиксирует значение,
+      <code>IOptionsSnapshot</code> в синглтон не внедряется; в <code>OptionsValidationException</code> попадёт текст
+      из <code>.Validate(predicate, message)</code>, а не <code>WithMessage</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 1: платформа — цепочка AddOptions в Program.cs
+builder.Services                                       // тот же контейнер, что у приложения
+    .AddOptions&lt;ShopOptions&gt;()                        // 1) объявить опции класса
+    .Bind(builder.Configuration.GetSection("Shop"))   // 2) секция → свойства
+    .ValidateDataAnnotations()                         // 3) проверять атрибуты
+    .ValidateOnStart();                                // 4) проверять на старте
+
+// Правила: IOptionsMonitor в синглтоне — живые настройки
+public sealed class PriceFeed(IOptionsMonitor&lt;ShopOptions&gt; options) // синглтон: снимок ему не отдадут
+{
+    public string Endpoint =&gt; options.CurrentValue.Endpoint; // читаем в момент обращения — значение живое
+}</code></pre>
+    </div>
+
+    <h3>Result · <a href="pt14-result.html">глава 14</a> — <code>TryParse</code> и <code>ProblemDetails</code></h3>
+    <p><strong>Когда брать:</strong> «не распарсилось» или «не найдено» — ожидаемый исход, а не авария; платформа
+      уже даёт обе половины: разбор без исключения и ошибку-как-данные на выходе. <strong>Цена и ловушка:</strong>
+      исключение — ≈696 Б и 2082–2458 мс на 200 000 невалидных разборов; свой <code>Result&lt;T&gt;</code>
+      (уровень 2, структура) — 0 Б; <code>FluentResults</code> — ≈120 Б на <code>Result</code>; <code>throw ex;</code>
+      теряет стек — <code>throw;</code> и <code>ExceptionDispatchInfo</code> сохраняют.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 1: платформа — TryParse и ProblemDetails
+app.MapGet("/orders/{id}", IResult (string id) =&gt;                  // id приходит строкой из маршрута
+{
+    if (!int.TryParse(id, out var orderId))                        // разбор без исключения
+        return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "id должен быть числом"); // 400 + ProblemDetails
+    return Results.Ok(orderId);                                    // 200 и число
+});</code></pre>
+    </div>
+
+    <h2>Scrutor</h2>
+    <p><strong>Закрывает паттерны:</strong> Стратегия (глава 3, уровень 2 — скан сборки), Декоратор (глава 5,
+      уровень 1 — <code>Decorate</code>), Адаптер (глава 9, уровень 1 — <code>Decorate</code> вешает декоратор
+      поверх адаптера).</p>
+
+    <h3>Стратегия · <a href="pt03-strategy.html">глава 3</a> — скан сборки</h3>
+    <p><strong>Когда брать:</strong> стратегий десяток, добавляют их разные люди, и строка регистрации на каждую
+      реализацию — то, что легко забыть; скан находит реализации контракта сам. <strong>Цена и ловушка:</strong>
+      скан цепляет все реализации контракта в сборке (и тестовый двойник тоже).</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 2. Scrutor: скан сборки
+builder.Services.Scan(scan =&gt; scan                                   // Scan — расширение Scrutor
+    .FromAssemblyOf&lt;IPricingStrategy&gt;()                                // сборка, где живут стратегии
+    .AddClasses(c =&gt; c.AssignableTo&lt;IPricingStrategy&gt;())               // все классы-реализации контракта
+    .AsImplementedInterfaces()                                        // каждая — под своим интерфейсом
+    .WithScopedLifetime());                                           // время жизни как у scoped</code></pre>
+    </div>
+
+    <h3>Декоратор · <a href="pt05-decorator.html">глава 5</a> — <code>Decorate</code></h3>
+    <p><strong>Когда брать:</strong> декораторов два-три, и порядок слоёв нельзя доверять памяти;
+      <code>Decorate</code> описывает слой отдельной строкой и не требует переписывать фабрику базовой регистрации.
+      <strong>Цена и ловушка:</strong> порядок строк <code>Decorate</code> = порядок слоёв (снаружи — последний
+      объявленный); декоратор должен знать только интерфейс, иначе базу не подменить.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 1. Scrutor: Decorate вместо ручной обёртки
+builder.Services.AddScoped&lt;IPriceCalculator, EfPriceCalculator&gt;();        // базовая регистрация
+builder.Services.Decorate&lt;IPriceCalculator, CachedPriceCalculator&gt;();    // первый Decorate — ближе к базе
+builder.Services.Decorate&lt;IPriceCalculator, LoggingPriceCalculator&gt;();   // второй Decorate — снаружи</code></pre>
+    </div>
+
+    <h3>Адаптер · <a href="pt09-adapter.html">глава 9</a> — декоратор поверх адаптера</h3>
+    <p><strong>Когда брать:</strong> адаптер уже переводит чужой SDK в наш порт, а поверх нужен лог или метрики —
+      <code>Decorate</code> навешивает декоратор, не превращая адаптер в комбайн. <strong>Цена и ловушка:</strong>
+      адаптер и декоратор — разные роли: чужие типы не протекают наружу, а декоратор знает только наш интерфейс.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 1: адаптер и декоратор — рядом, но не вместо друг друга
+builder.Services.AddSingleton&lt;LegacyPaymentSdk&gt;();                   // чужой SDK: один на приложение
+builder.Services.AddSingleton&lt;IPaymentGateway, LegacyPaymentAdapter&gt;(); // адаптер: перевод интерфейсов
+builder.Services.Decorate&lt;IPaymentGateway, LoggingPaymentGateway&gt;();    // декоратор поверх адаптера — Decorate из Scrutor</code></pre>
+    </div>
+
+    <h2>Autofac</h2>
+    <p><strong>Закрывает паттерны:</strong> Стратегия (глава 3 — альтернатива скану Scrutor), Фабрика (глава 4,
+      уровень 2 — <code>Func&lt;T&gt;</code> и <code>Lazy&lt;T&gt;</code> без регистрации), Декоратор (глава 5,
+      уровень 2 — <code>RegisterDecorator</code>).</p>
+
+    <h3>Стратегия · <a href="pt03-strategy.html">глава 3</a> — скан сборки в Autofac</h3>
+    <p><strong>Когда брать:</strong> тот же скан реализаций контракта, но контейнер приложения — Autofac.
+      <strong>Цена и ловушка:</strong> второй контейнер — ещё одна зависимость; captive dependency Autofac сам не
+      ловит.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Тот же скан в Autofac — альтернатива уровню 2
+var builder = new ContainerBuilder();                                    // сборщик Autofac
+builder.RegisterAssemblyTypes(typeof(IPricingStrategy).Assembly)        // скан сборки стратегий
+    .AssignableTo&lt;IPricingStrategy&gt;()                                   // все реализации контракта
+    .AsImplementedInterfaces()                                          // регистрируем под интерфейсом
+    .InstancePerLifetimeScope();                                        // время жизни = scoped</code></pre>
+    </div>
+
+    <h3>Фабрика · <a href="pt04-factory.html">глава 4</a> — <code>Func&lt;T&gt;</code> и <code>Lazy&lt;T&gt;</code></h3>
+    <p><strong>Когда брать:</strong> нужна фабрика или ленивая зависимость без явной регистрации — Autofac выводит
+      <code>Func&lt;T&gt;</code> и <code>Lazy&lt;T&gt;</code> сам. <strong>Цена и ловушка:</strong> Autofac-фабрика
+      следует времени жизни регистрации: с <code>InstancePerLifetimeScope</code> <code>Func&lt;T&gt;</code> вернёт
+      тот же экземпляр, а не «новый каждый раз».</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 2. Autofac: фабрика и ленивость без регистрации
+var leafFactory = scope.Resolve&lt;Func&lt;Leaf&gt;&gt;();   // Autofac выводит фабрику сам
+var lazy = scope.Resolve&lt;Lazy&lt;Leaf&gt;&gt;();          // ленивая зависимость</code></pre>
+    </div>
+
+    <h3>Декоратор · <a href="pt05-decorator.html">глава 5</a> — <code>RegisterDecorator</code></h3>
+    <p><strong>Когда брать:</strong> декоратор регистрируется отдельной строкой там же, где база; порядок слоёв
+      задают строки <code>RegisterDecorator</code>. <strong>Цена и ловушка:</strong> в стенде для Autofac проверен
+      один декоратор, поэтому важный бизнесу порядок стоит закрепить тестом на порядок вызовов.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 2. Autofac: RegisterDecorator
+cb.RegisterType&lt;EfPriceCalculator&gt;().As&lt;IPriceCalculator&gt;().InstancePerLifetimeScope();  // база
+cb.RegisterDecorator&lt;LoggingPriceCalculator, IPriceCalculator&gt;();                       // декоратор поверх IPriceCalculator</code></pre>
+    </div>
+
+    <h2>MediatR</h2>
+    <p><strong>Закрывает паттерны:</strong> Цепочка обязанностей (глава 6, уровень 2 —
+      <code>IPipelineBehavior&lt;,&gt;</code>), Наблюдатель (глава 8, уровень 3 — <code>INotification</code>),
+      Команда и Медиатор (глава 11, уровень 2 — <code>IRequestHandler</code>, <code>ISender.Send</code>, CQRS в
+      одном процессе).</p>
+
+    <h3>Цепочка обязанностей · <a href="pt06-chain.html">глава 6</a> — <code>IPipelineBehavior&lt;,&gt;</code></h3>
+    <p><strong>Когда брать:</strong> внутри обработки запроса (не HTTP, а команды) нужна цепочка behaviours —
+      аудит, валидация, логирование. <strong>Цена и ловушка:</strong> порядок — это порядок
+      <code>AddOpenBehavior</code>; middleware и поведения MediatR — два разных конвейера; «забыли
+      зарегистрировать» — исключение в рантайме.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 2. MediatR: цепочка поведений IPipelineBehavior&lt;,&gt;
+services.AddMediatR(config =&gt;                                             // регистрация MediatR
+{
+    config.RegisterServicesFromAssembly(typeof(Pipeline).Assembly);     // скан обработчиков в сборке
+    config.AddOpenBehavior(typeof(AuditBehavior&lt;,&gt;));                  // первое поведение — самое внешнее
+    config.AddOpenBehavior(typeof(ValidateBehavior&lt;,&gt;));               // второе поведение — внутри аудита
+});
+
+// Правила и детали продакшена: одно поведение на все команды — открытые дженерики и маркеры
+cfg.AddOpenBehavior(typeof(LoggingBehavior&lt;,&gt;));                         // 1) снаружи: видит всё, включая отказы
+cfg.AddOpenBehavior(typeof(ValidationBehavior&lt;,&gt;));                      // 3) правила команды — без похода в БД</code></pre>
+    </div>
+
+    <h3>Наблюдатель · <a href="pt08-observer.html">глава 8</a> — <code>INotification</code></h3>
+    <p><strong>Когда брать:</strong> издателю не нужно знать подписчиков, а библиотека сама находит обработчики
+      события по соглашению. <strong>Цена и ловушка:</strong> у обработчика свой scope — он видит только базу;
+      <code>SaveChangesAsync</code> и <code>Publish</code> не атомарны (разрыв закрывает Outbox); публиковать —
+      после <code>SaveChanges</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 3: MediatR — INotification вместо ручного списка
+builder.Services.AddMediatR(cfg =&gt;                                   // MediatR сам находит обработчики,
+    cfg.RegisterServicesFromAssembly(typeof(OrderShipped).Assembly)); // просканировав сборку приложения
+public sealed record OrderShipped(Guid OrderId) : INotification; // событие «заказ отправлен»: конверт с данными</code></pre>
+    </div>
+
+    <h3>Команда и Медиатор · <a href="pt11-command-mediator.html">глава 11</a> — CQRS</h3>
+    <p><strong>Когда брать:</strong> сервис стал толстым, а запись и чтение хочется разделить: команда —
+      объект-запрос, медиатор находит обработчика, CQRS в одном процессе. <strong>Цена и ловушка:</strong>
+      <code>Send</code> — 312 Б против 72 Б на прямой <code>Handle</code> (медиатор добавляет 240 Б на вызов); в
+      стеке 5 кадров против 2; обработчики transient — состояние живёт в <code>OrderStore</code>, а не в полях
+      хендлера; «забыли зарегистрировать» — исключение в рантайме.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 2: MediatR — то же самое плюс инфраструктура
+builder.Services.AddMediatR(cfg =&gt; cfg.RegisterServicesFromAssembly(typeof(Program).Assembly)); // все IRequestHandler и INotificationHandler
+    await sender.Send(new CreateOrderCommand(total), ct));            // вернётся id созданного заказа
+
+// Правила и детали продакшена: CQRS в одном процессе — команда пишет, запрос читает
+builder.Services.AddDbContext&lt;ShopDb&gt;(options =&gt; options.UseSqlite(cs)); // запись и чтение — один процесс, одна база
+builder.Services.AddMediatR(cfg =&gt; cfg.RegisterServicesFromAssembly(typeof(Program).Assembly)); // команды и запросы
+public sealed record PlaceOrderCommand(decimal Total) : IRequest&lt;int&gt;;   // команда: меняет состояние
+public sealed record OrderTotalQuery(int OrderId) : IRequest&lt;decimal&gt;;   // запрос: только читает</code></pre>
+    </div>
+
+    <h2>EF Core</h2>
+    <p><strong>Закрывает паттерны:</strong> Фабрика (глава 4, уровень 0 — <code>IDbContextFactory&lt;T&gt;</code>),
+      Репозиторий и Unit of Work (глава 7 — scoped <code>DbContext</code>), Строитель (глава 10, уровень 3 —
+      <code>ModelBuilder</code>), Прокси (глава 12, уровень 3 — <code>UseLazyLoadingProxies</code>).</p>
+
+    <h3>Фабрика · <a href="pt04-factory.html">глава 4</a> — <code>IDbContextFactory&lt;T&gt;</code></h3>
+    <p><strong>Когда брать:</strong> scoped-контекст нужен singleton’у (фоновая служба, очередь) — фабрика создаёт
+      новый контекст на операцию и освобождает его. <strong>Цена и ловушка:</strong> scoped-объект в singleton —
+      ошибка; фабрика контекст не хранит, поэтому «scoped внутри singleton» не возникает.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">builder.Services.AddDbContextFactory&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs)); // фабрика контекста: новый контекст на операцию</code></pre>
+    </div>
+
+    <h3>Репозиторий и Unit of Work · <a href="pt07-repository.html">глава 7</a> — scoped <code>DbContext</code></h3>
+    <p><strong>Когда брать:</strong> границы единицы работы — это scope контейнера; сам <code>DbContext</code> и
+      есть Unit of Work, отдельный класс-менеджер транзакций не нужен. <strong>Цена и ловушка:</strong>
+      <code>DbContext</code> — scoped; singleton или свой контекст на репозиторий ломают атомарность изменений
+      (разные транзакции и гонки).</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Правила и детали продакшена: Unit of Work — это scoped DbContext
+builder.Services.AddDbContext&lt;ShopDb&gt;(o =&gt; o.UseSqlite(cs));                 // scoped: контекст живёт один запрос</code></pre>
+    </div>
+
+    <h3>Строитель · <a href="pt10-builder.html">глава 10</a> — <code>ModelBuilder</code></h3>
+    <p><strong>Когда брать:</strong> модель EF Core собирается до первой строки SQL — в <code>OnModelCreating</code>
+      тот же fluent-стиль задаёт ограничения и связи. <strong>Цена и ловушка:</strong> fluent-билдер мутабелен;
+      порядок настроек — часть сборки; лишняя аллокация fluent-цепочки — 160 Б против 80 Б.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 3: ModelBuilder EF Core — сборка модели до первой строки SQL
+modelBuilder.Entity&lt;DbOrder&gt;().Property(o =&gt; o.Note).HasMaxLength(200);  // длина строки — 200</code></pre>
+    </div>
+
+    <h3>Прокси · <a href="pt12-proxy.html">глава 12</a> — <code>UseLazyLoadingProxies</code></h3>
+    <p><strong>Когда брать:</strong> навигации должны догружаться по первому обращению; EF создаёт прокси-наследников
+      сущностей сам. <strong>Цена и ловушка:</strong> ленивый EF-прокси прячет запрос — в списках пишут
+      <code>Include</code>; прокси не ставят в горячий цикл.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 3: EF Core Lazy Loading Proxies — прокси-сущности, которые догружают навигации
+builder.Services.AddDbContext&lt;LibraryDb&gt;(options =&gt;                // контекст — scoped
+    options.UseSqlite(cs)                                         // база
+        .UseLazyLoadingProxies());                                 // EF создаёт прокси-наследников сущностей</code></pre>
+    </div>
+
+    <h2>Ardalis.Specification</h2>
+    <p><strong>Закрывает паттерны:</strong> Репозиторий и Unit of Work (глава 7, уровни 1–2 и правила): запрос
+      становится классом-спецификацией, репозиторий — типовым, без <code>IQueryable</code> наружу.</p>
+
+    <h3>Репозиторий и Unit of Work · <a href="pt07-repository.html">глава 7</a> — спецификация и <code>RepositoryBase</code></h3>
+    <p><strong>Когда брать:</strong> нужны именованные запросы домена и <code>IQueryable</code> не выходит наружу;
+      новая спецификация — новый класс, а не новый метод репозитория. <strong>Цена и ловушка:</strong>
+      <code>Ardalis.Specification.EntityFrameworkCore</code> 9.1.0 для <code>net8.0</code> требует EF Core 8.0.13;
+      <code>RepositoryBase&lt;T&gt;</code> абстрактный — нужен наследник на агрегат; <code>ISpecificationEvaluator</code>
+      — отдельная зависимость; <code>AsNoTracking</code> — обязанность спецификации.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">public sealed class OverdueOrdersSpec : Specification&lt;Order&gt;         // Specification&lt;T&gt; — из Ardalis.Specification
+{
+    public OverdueOrdersSpec(string customer, DateTime today)        // параметры критерия приходят из сценария
+    {
+        Query.Where(o =&gt; o.Customer == customer &amp;&amp; o.DueDate &lt; today // Query — билдер библиотеки: Where/OrderBy/Take
+                        &amp;&amp; o.Status == OrderStatus.Open);          // и статус «открыт»
+        Query.OrderBy(o =&gt; o.Total);                               // сортировка — тоже часть критерия
+    }
+}
+
+// Уровень 2: библиотечный репозиторий без IQueryable
+public sealed class OrderRepository(ShopDb db, ISpecificationEvaluator evaluator) // зависимости: контекст и оценщик спецификаций
+    : RepositoryBase&lt;Order&gt;(db, evaluator)                                       // RepositoryBase&lt;T&gt; — из EFCore-пакета: CRUD и приём спецификаций
+{
+    // своего кода нет: базовый класс выполняет спецификации
+}
+
+// Правила и детали продакшена: Unit of Work — это scoped DbContext
+builder.Services.AddDbContext&lt;ShopDb&gt;(o =&gt; o.UseSqlite(cs));                 // scoped: контекст живёт один запрос
+builder.Services.AddScoped&lt;IRepositoryBase&lt;Order&gt;, OrderRepository&gt;();       // scoped: тот же контекст внутри запроса</code></pre>
+    </div>
+
+    <h2>FluentValidation</h2>
+    <p><strong>Закрывает паттерны:</strong> Строитель (глава 10, уровень 4 — правила fluent-цепочкой) и Options
+      (глава 13 — проверка настроек отдельным валидатором).</p>
+
+    <h3>Строитель · <a href="pt10-builder.html">глава 10</a> — <code>AbstractValidator&lt;T&gt;</code></h3>
+    <p><strong>Когда брать:</strong> объект собирают пошагово, и правила — такой же fluent-сценарий: каждый
+      <code>RuleFor</code> добавляет шаг с дефолтами и проверкой. <strong>Цена и ловушка:</strong> fluent-билдер
+      мутабелен, один экземпляр на несколько «черновиков» — ошибка.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 4: FluentValidation — тот же fluent-стиль для правил
+public sealed class OrderValidator : AbstractValidator&lt;Order&gt; // построитель правил для Order
+{
+    public OrderValidator()                                  // правила задаются fluent-цепочкой
+    {
+        RuleFor(o =&gt; o.Total).GreaterThan(0m).WithMessage("Сумма должна быть больше нуля"); // правило №1
+        RuleFor(o =&gt; o.Status).Must(s =&gt; s is "new" or "paid").WithMessage("Статус: new или paid"); // правило №2
+    }
+}</code></pre>
+    </div>
+
+    <h3>Options · <a href="pt13-options.html">глава 13</a> — правила для настроек</h3>
+    <p><strong>Когда брать:</strong> простых атрибутов не хватает (сложные или кросс-полевые правила), а валидатор
+      хочется держать отдельным классом. <strong>Цена и ловушка:</strong> в <code>OptionsValidationException</code>
+      попадёт текст из <code>.Validate(predicate, message)</code>, а не <code>WithMessage</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Правила: FluentValidation — правила отдельно от класса опций
+builder.Services.AddOptions&lt;ShopOptions&gt;()
+    .Bind(builder.Configuration.GetSection("Shop"))                // секция → свойства
+    .Validate(o =&gt; new ShopOptionsValidator().Validate(o).IsValid, // делегат вызывает FluentValidation
+        "ShopOptions не прошёл правила FluentValidation")         // этот текст попадёт в OptionsValidationException
+    .ValidateOnStart();                                            // проверка при старте приложения</code></pre>
+    </div>
+
+    <h2>Castle.Core / DispatchProxy</h2>
+    <p><strong>Закрывает паттерны:</strong> Прокси (глава 12: уровень 1 — <code>DispatchProxy</code> из BCL,
+      уровень 2 — Castle DynamicProxy; рядом уровень 0 — свой прокси-класс через DI).</p>
+
+    <h3>Прокси · <a href="pt12-proxy.html">глава 12</a> — <code>DispatchProxy</code> и Castle DynamicProxy</h3>
+    <p><strong>Когда брать:</strong> нужен контроль доступа к реальному объекту за тем же интерфейсом — кэш, права,
+      ленивое создание; <code>DispatchProxy</code> генерирует прокси-тип только для интерфейса, Castle умеет и
+      интерфейс, и класс (перехватываются лишь <code>virtual</code> члены). <strong>Цена и ловушка:</strong> свой
+      кэш-прокси — 0 Б на вызов (≈20.4 мс на 200 000), <code>DispatchProxy</code> — 64 Б на вызов (≈58.5 мс),
+      Castle — 144 Б (≈47.5 мс) против ≈4.3 мс и 0 Б у прямого вызова; прокси не ставят в горячий цикл.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 0: свой прокси-класс через DI (0 Б на вызов)
+builder.Services.AddSingleton&lt;IPriceCatalog&gt;(sp =&gt;                // прокси-синглтон: кэш один на всех
+    new CachingPriceProxy(                                       // тот самый класс из первой половины главы
+        sp.GetRequiredService&lt;RealPriceCatalog&gt;(),                 // реальный сервис внутрь прокси
+        () =&gt; DateTimeOffset.UtcNow,                             // часы: в тестах — управляемые
+        TimeSpan.FromMinutes(1)));                               // TTL кэша
+
+// Уровень 1: DispatchProxy — прокси-тип генерируется в рантайме
+public class CachingDispatchProxy : DispatchProxy                  // перехватчик: наследник DispatchProxy из BCL
+builder.Services.AddScoped&lt;IPriceCatalog&gt;(sp =&gt;                   // наружу отдаём прокси
+    CachingDispatchProxy.Wrap(sp.GetRequiredService&lt;RealPriceCatalog&gt;())); // прокси вместо реального
+
+// Уровень 2: Castle DynamicProxy — интерфейсом и классом
+var castleProxy = new ProxyGenerator()                              // ProxyGenerator из Castle.Core
+    .CreateInterfaceProxyWithTarget&lt;IPriceCatalog&gt;(castleReal, interceptor); // прокси реализует интерфейс, target — реальный объект</code></pre>
+    </div>
+
+    <h2>FluentResults</h2>
+    <p><strong>Закрывает паттерны:</strong> Result (глава 14, уровень 3 — метаданные, склейка и <code>Try</code>
+      поверх исключающего API).</p>
+
+    <h3>Result · <a href="pt14-result.html">глава 14</a> — <code>Result.Try</code></h3>
+    <p><strong>Когда брать:</strong> «не распарсилось» — ожидаемый исход, а чужой API бросает исключение;
+      <code>Result.Try</code> превращает исключение в <code>Error</code>, не выпуская его наружу. <strong>Цена и
+      ловушка:</strong> <code>FluentResults</code> — ≈120 Б на <code>Result</code>, свой <code>Result&lt;T&gt;</code> —
+      структура, 0 Б; исключение — ≈696 Б и 2082–2458 мс на 200 000 невалидных разборов; <code>throw ex;</code>
+      теряет стек — <code>throw;</code> и <code>ExceptionDispatchInfo</code> сохраняют.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 3: FluentResults — метаданные, склейка и Try поверх исключающего API
+public Result&lt;int&gt; ParseLine(string text) =&gt;                         // чужой API, который бросает
+    Result.Try(() =&gt; int.Parse(text),                                // исключение наружу не летит
+        ex =&gt; new Error($"не число: {ex.Message}"));                  // исключение → Error</code></pre>
+    </div>
+    <div class="pager">
+      <a href="pt14a-cheatsheet.html">← <span class="sp">Глава 14a. Сводная таблица: паттерн → как в проде → ключевой код</span></a>
+      <a href="pt15-solid.html"><span class="sp">Глава 15. SOLID: пять принципов, которые чаще нарушают, чем применяют</span> →</a>
+    </div>
+  </div>
+</div>
+<script>if (window.hljs) hljs.highlightAll();</script>
+</body>
+</html>
