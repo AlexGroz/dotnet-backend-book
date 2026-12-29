@@ -679,11 +679,58 @@ public sealed class PaymentService(ShopDb db, IPublisher publisher, ILogger&lt;P
     <p>Обработчики при этом не меняются: тот же <code>StatusReader</code> со своим scope. Если событие обязано
       уйти даже при падении процесса после <code>SaveChanges</code> — это уже Outbox-таблица в той же транзакции,
       а не «публикация после».</p>
+
+    <h3><code>SaveChangesInterceptor</code>: публикация после успешного сохранения</h3>
+    <p><strong>Когда брать:</strong> сущность накапливает доменные события (например, <code>Order</code> складывает
+      <code>OrderPaidEvent</code> в список при <code>MarkAsPaid()</code>), и повторять «собрать события → вызвать
+      <code>SaveChangesAsync</code> → опубликовать» в каждом сервисе не хочется. Перехватчик EF Core
+      <code>SaveChangesInterceptor</code> делает это один раз для всех сохранений: в
+      <code>SavedChangesAsync</code> контекст уже успешно сохранил изменения, и перехватчик публикует накопленные
+      события через <code>IPublisher</code>. <strong>Цена и ловушка:</strong> <code>SavedChangesAsync</code>
+      вызывается внутри <code>SaveChangesAsync</code>; при внешней транзакции (<code>BeginTransaction</code>) коммита
+      ещё нет — обработчики в другом scope изменений не увидят, поэтому там публикуют после <code>Commit</code>, а
+      гарантированную доставку закрывает Outbox (глава 37 основной части). Исключение из обработчика вылетит из
+      <code>SaveChangesAsync</code>, хотя строки уже в базе: публикация внешних эффектов в перехватчике — на ваш
+      риск. В <code>ObserverProbe</code> этот перехватчик не прогонялся.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using MediatR; // пакет MediatR: INotification, IPublisher
+using Microsoft.EntityFrameworkCore; // пакет Microsoft.EntityFrameworkCore: ChangeTracker, AddDbContext
+using Microsoft.EntityFrameworkCore.Diagnostics; // SaveChangesInterceptor, DbContextEventData
+
+public interface IHasDomainEvents                         // сущность копит доменные события в списке
+{
+    List&lt;INotification&gt; DomainEvents { get; }              // что произошло в этой сущности
+}
+
+public sealed class DomainEventsInterceptor(IPublisher publisher) : SaveChangesInterceptor // перехватчик EF Core
+{
+    // вызывается после успешного сохранения
+    public override async ValueTask&lt;int&gt; SavedChangesAsync(
+        SaveChangesCompletedEventData eventData, int result, CancellationToken ct = default)
+    {
+        var db = eventData.Context!;                          // контекст, чьи изменения сохранились
+        var entries = db.ChangeTracker.Entries&lt;IHasDomainEvents&gt;().ToList(); // сущности с доменными событиями
+        foreach (var entry in entries)                        // по каждой сущности
+            foreach (var domainEvent in entry.Entity.DomainEvents) // и её накопленным событиям
+                await publisher.Publish(domainEvent, ct);     // публикуем после SaveChanges — база уже видна
+        foreach (var entry in entries)                        // затем очищаем накопленное
+            entry.Entity.DomainEvents.Clear();                // чтобы не опубликовать событие повторно
+        return result;                                        // вернуть число сохранённых строк
+    }
+}
+
+// Program.cs: перехватчик в том же scope, что и контекст
+builder.Services.AddScoped&lt;DomainEventsInterceptor&gt;();              // перехватчику нужен IPublisher из scope
+builder.Services.AddDbContext&lt;ShopDb&gt;((sp, options) =&gt; options       // контекст с перехватчиком
+    .UseSqlite(cs)                                                    // база
+    .AddInterceptors(sp.GetRequiredService&lt;DomainEventsInterceptor&gt;())); // EF вызовет его на SaveChangesAsync</code></pre>
+    </div>
+
     <p>В живом проекте эти классы лежат не в одном файле: каждый тип — отдельный файл, а
       <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
     <div class="codewrap">
       <pre><code class="language-text">src/Shop.Api/
-├─ Program.cs                              ← только регистрации: AddSingleton&lt;PriceCache&gt;(), AddScoped&lt;PriceView&gt;(), AddMediatR(…)
+├─ Program.cs                              ← только регистрации: AddSingleton&lt;PriceCache&gt;(), AddScoped&lt;PriceView&gt;(), AddMediatR(…), AddScoped&lt;DomainEventsInterceptor&gt;(), AddDbContext&lt;ShopDb&gt;(…AddInterceptors(…))
 ├─ Application/
 │  ├─ Pricing/
 │  │  ├─ PriceCache.cs                     ← издатель: event + Subscribe() → IDisposable
@@ -695,6 +742,7 @@ public sealed class PaymentService(ShopDb db, IPublisher publisher, ILogger&lt;P
 │     │  ├─ EmailOnPaid.cs / StockOnPaid.cs / AnalyticsOnPaid.cs ← три подписчика, по файлу на класс
 │     │  ├─ PaymentService.cs              ← SaveChangesAsync, затем Publish(OrderPaidEvent)
 │     │  ├─ OrderPaidEvent.cs              ← доменное событие (INotification)
+│     │  ├─ DomainEventsInterceptor.cs     ← SaveChangesInterceptor: публикует накопленные события после SaveChanges
 │     │  └─ StatusReader.cs                ← обработчик: свой scope + чтение статуса
 │     └─ Shipping/
 │        ├─ ShipOrderCommand.cs            ← команда «отправить заказ»
@@ -714,7 +762,9 @@ public sealed class PaymentService(ShopDb db, IPublisher publisher, ILogger&lt;P
         снимается <code>Dispose</code> (<code>SubscriberCount</code> 1 → 0); <code>Publish</code> из
         <code>ShipOrderHandler</code> дошёл до обоих обработчиков с <code>ILogger</code>;
         <code>PaymentService.PayAsync</code> с публикацией после <code>SaveChanges</code> дал обработчику
-        <code>status:Paid</code>.</p>
+        <code>status:Paid</code>. Перехватчик <code>DomainEventsInterceptor</code> в <code>ObserverProbe</code> не
+        прогонялся: его механика — EF Core <code>SaveChangesInterceptor</code> и <code>IPublisher</code>; код примера
+        проверен компиляцией вне репозитория.</p>
     </div>
 
     <h3>Чем за это платишь</h3>

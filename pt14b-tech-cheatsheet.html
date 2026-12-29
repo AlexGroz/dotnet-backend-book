@@ -62,14 +62,15 @@
             декоратор поверх адаптера)</td></tr>
         <tr><td><strong>Autofac</strong></td>
           <td>Стратегия (глава 3 — альтернатива уровню 2), Фабрика (глава 4, уровень 2), Декоратор (глава 5,
-            уровень 2)</td></tr>
+            уровень 2), Адаптер (глава 9, уровень 4 — <code>RegisterAdapter</code>)</td></tr>
         <tr><td><strong>MediatR</strong></td>
           <td>Цепочка обязанностей (глава 6, уровень 2 и правила), Наблюдатель (глава 8, уровень 3), Команда и
             Медиатор (глава 11, уровень 2 и CQRS)</td></tr>
         <tr><td><strong>EF Core</strong></td>
           <td>Фабрика (глава 4, уровень 0 — <code>IDbContextFactory&lt;T&gt;</code>), Репозиторий и Unit of Work
-            (глава 7 — scoped <code>DbContext</code>), Строитель (глава 10, уровень 3 — <code>ModelBuilder</code>),
-            Прокси (глава 12, уровень 3 — <code>UseLazyLoadingProxies</code>)</td></tr>
+            (глава 7 — scoped <code>DbContext</code>), Наблюдатель (глава 8 — <code>SaveChangesInterceptor</code>),
+            Строитель (глава 10, уровень 3 — <code>ModelBuilder</code>), Прокси (глава 12, уровень 3 —
+            <code>UseLazyLoadingProxies</code>)</td></tr>
         <tr><td><strong>Ardalis.Specification</strong></td>
           <td>Репозиторий и Unit of Work (глава 7, уровни 1–2 и правила)</td></tr>
         <tr><td><strong>FluentValidation</strong></td>
@@ -79,12 +80,12 @@
             рядом уровень 0 — свой прокси-класс)</td></tr>
         <tr><td><strong>FluentResults</strong></td>
           <td>Result (глава 14, уровень 3)</td></tr>
-        <tr><td><strong>Свой код (без библиотек)</strong></td>
+        <tr><td><strong>Свой код и стандартный DI (без библиотек)</strong></td>
           <td>Стратегия (глава 3, уровень 1 — ручные регистрации), Фабрика (глава 4, уровень 1 —
             <code>Func&lt;T&gt;</code>), Декоратор (глава 5, уровень 0 — фабричная лямбда), Репозиторий и Unit of
-            Work (глава 7, уровень 0 — руками), Наблюдатель (глава 8, уровень 1 — событие C#), Команда и Медиатор
-            (глава 11, уровень 1 — мини-диспетчер), Прокси (глава 12, уровень 0 — свой прокси-класс), Result
-            (глава 14, уровень 2 — свой <code>Result&lt;T&gt;</code>)</td></tr>
+            Work (глава 7, уровень 0 — руками), Наблюдатель (глава 8, уровень 2 — обработчики из контейнера
+            списком), Команда и Медиатор (глава 11, уровень 1 — мини-диспетчер), Прокси (глава 12, уровень 0 —
+            свой прокси-класс), Result (глава 14, уровень 2 — свой <code>readonly struct Result&lt;T&gt;</code>)</td></tr>
       </tbody>
     </table>
 
@@ -289,7 +290,7 @@ builder.Services.Decorate&lt;IPaymentGateway, LoggingPaymentGateway&gt;();    //
     <h2>Autofac</h2>
     <p><strong>Закрывает паттерны:</strong> Стратегия (глава 3 — альтернатива скану Scrutor), Фабрика (глава 4,
       уровень 2 — <code>Func&lt;T&gt;</code> и <code>Lazy&lt;T&gt;</code> без регистрации), Декоратор (глава 5,
-      уровень 2 — <code>RegisterDecorator</code>).</p>
+      уровень 2 — <code>RegisterDecorator</code>), Адаптер (глава 9, уровень 4 — <code>RegisterAdapter</code>).</p>
 
     <h3>Стратегия · <a href="pt03-strategy.html">глава 3</a> — скан сборки в Autofac</h3>
     <p><strong>Когда брать:</strong> тот же скан реализаций контракта, но контейнер приложения — Autofac.
@@ -323,6 +324,18 @@ var lazy = scope.Resolve&lt;Lazy&lt;Leaf&gt;&gt;();          // ленивая �
       <pre><code class="language-csharp">// Уровень 2. Autofac: RegisterDecorator
 cb.RegisterType&lt;EfPriceCalculator&gt;().As&lt;IPriceCalculator&gt;().InstancePerLifetimeScope();  // база
 cb.RegisterDecorator&lt;LoggingPriceCalculator, IPriceCalculator&gt;();                       // декоратор поверх IPriceCalculator</code></pre>
+    </div>
+
+    <h3>Адаптер · <a href="pt09-adapter.html">глава 9</a> — <code>RegisterAdapter</code></h3>
+    <p><strong>Когда брать:</strong> контейнер уже Autofac, и адаптер — одна из связок чужого SDK с нашим портом:
+      <code>RegisterAdapter</code> заменяет ручную регистрацию <code>LegacyPaymentAdapter</code>.
+      <strong>Цена и ловушка:</strong> адаптирует <em>все</em> компоненты, реализующие <code>TFrom</code>, а не один
+      класс; <code>TTo</code> не должен совпадать с <code>TFrom</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 4: Autofac — RegisterAdapter вместо ручной регистрации адаптера
+builder.RegisterType&lt;LegacyPaymentSdk&gt;().SingleInstance();               // чужой SDK: один на приложение
+builder.RegisterAdapter&lt;LegacyPaymentSdk, IPaymentGateway&gt;((ctx, sdk) =&gt; // адаптировать SDK в наш порт
+    new LegacyPaymentAdapter(sdk, ctx.Resolve&lt;ILogger&lt;LegacyPaymentAdapter&gt;&gt;())); // адаптер с логгером</code></pre>
     </div>
 
     <h2>MediatR</h2>
@@ -382,8 +395,9 @@ public sealed record OrderTotalQuery(int OrderId) : IRequest&lt;decimal&gt;;   /
 
     <h2>EF Core</h2>
     <p><strong>Закрывает паттерны:</strong> Фабрика (глава 4, уровень 0 — <code>IDbContextFactory&lt;T&gt;</code>),
-      Репозиторий и Unit of Work (глава 7 — scoped <code>DbContext</code>), Строитель (глава 10, уровень 3 —
-      <code>ModelBuilder</code>), Прокси (глава 12, уровень 3 — <code>UseLazyLoadingProxies</code>).</p>
+      Репозиторий и Unit of Work (глава 7 — scoped <code>DbContext</code>), Наблюдатель (глава 8 —
+      <code>SaveChangesInterceptor</code>), Строитель (глава 10, уровень 3 — <code>ModelBuilder</code>), Прокси
+      (глава 12, уровень 3 — <code>UseLazyLoadingProxies</code>).</p>
 
     <h3>Фабрика · <a href="pt04-factory.html">глава 4</a> — <code>IDbContextFactory&lt;T&gt;</code></h3>
     <p><strong>Когда брать:</strong> scoped-контекст нужен singleton’у (фоновая служба, очередь) — фабрика создаёт
@@ -421,6 +435,24 @@ modelBuilder.Entity&lt;DbOrder&gt;().Property(o =&gt; o.Note).HasMaxLength(200);
 builder.Services.AddDbContext&lt;LibraryDb&gt;(options =&gt;                // контекст — scoped
     options.UseSqlite(cs)                                         // база
         .UseLazyLoadingProxies());                                 // EF создаёт прокси-наследников сущностей</code></pre>
+    </div>
+
+    <h3>Наблюдатель · <a href="pt08-observer.html">глава 8</a> — <code>SaveChangesInterceptor</code></h3>
+    <p><strong>Когда брать:</strong> сущность накапливает доменные события, и повторять «собрать → сохранить →
+      опубликовать» в каждом сервисе не хочется; перехватчик EF Core публикует накопленное после успешного
+      <code>SaveChangesAsync</code>. <strong>Цена и ловушка:</strong> <code>SavedChangesAsync</code> идёт внутри
+      <code>SaveChangesAsync</code>; при внешней транзакции коммита ещё нет, исключение обработчика вылетит уже после
+      записи в базу, а гарантированную доставку закрывает Outbox.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Правила и детали продакшена: SaveChangesInterceptor — собрать и опубликовать после SaveChanges
+public sealed class DomainEventsInterceptor(IPublisher publisher) : SaveChangesInterceptor // перехватчик EF Core
+// вызывается после успешного сохранения
+public override async ValueTask&lt;int&gt; SavedChangesAsync(
+    SaveChangesCompletedEventData eventData, int result, CancellationToken ct = default)
+builder.Services.AddScoped&lt;DomainEventsInterceptor&gt;();              // перехватчику нужен IPublisher из scope
+builder.Services.AddDbContext&lt;ShopDb&gt;((sp, options) =&gt; options       // контекст с перехватчиком
+    .UseSqlite(cs)                                                    // база
+    .AddInterceptors(sp.GetRequiredService&lt;DomainEventsInterceptor&gt;())); // EF вызовет его на SaveChangesAsync</code></pre>
     </div>
 
     <h2>Ardalis.Specification</h2>
@@ -534,13 +566,13 @@ public Result&lt;int&gt; ParseLine(string text) =&gt;                         //
         ex =&gt; new Error($"не число: {ex.Message}"));                  // исключение → Error</code></pre>
     </div>
 
-    <h2>Свой код (без библиотек / ручная реализация)</h2>
+    <h2>Свой код и стандартный DI (без библиотек)</h2>
     <p><strong>Закрывает паттерны:</strong> Стратегия (глава 3, уровень 1 — ручные регистрации), Фабрика (глава 4,
       уровень 1 — фабричный делегат <code>Func&lt;T&gt;</code>), Декоратор (глава 5, уровень 0 — фабричная лямбда в
-      стандартном DI), Репозиторий и Unit of Work (глава 7, уровень 0 — руками), Наблюдатель (глава 8, уровень 1 —
-      событие C# и отписка), Команда и Медиатор (глава 11, уровень 1 — мини-диспетчер), Прокси (глава 12,
-      уровень 0 — свой прокси-класс через DI, 0 Б на вызов), Result (глава 14, уровень 2 — свой
-      <code>Result&lt;T&gt;</code>, структура, 0 Б). Это baseline для сравнения: тот же паттерн без библиотеки —
+      стандартном DI), Репозиторий и Unit of Work (глава 7, уровень 0 — руками), Наблюдатель (глава 8, уровень 2 —
+      обработчики из контейнера списком), Команда и Медиатор (глава 11, уровень 1 — мини-диспетчер), Прокси
+      (глава 12, уровень 0 — свой прокси-класс через DI, 0 Б на вызов), Result (глава 14, уровень 2 — свой
+      <code>readonly struct Result&lt;T&gt;</code>, 0 Б). Это baseline для сравнения: тот же паттерн без библиотеки —
       видно, что именно добавляет пакет и сколько он стоит.</p>
 
     <h3>Стратегия · <a href="pt03-strategy.html">глава 3</a> — ручные регистрации</h3>
@@ -593,21 +625,18 @@ builder.Services.AddScoped&lt;PayOrderHandler&gt;();                          //
 builder.Services.AddDbContext&lt;AppDbContext&gt;(o =&gt; o.UseNpgsql(cs));    // DbContext тоже scoped — иначе «разные транзакции» и гонки</code></pre>
     </div>
 
-    <h3>Наблюдатель · <a href="pt08-observer.html">глава 8</a> — событие C#</h3>
-    <p><strong>Когда брать:</strong> один объект изменился — об этом должны узнать другие, но он не должен знать,
-      кто именно; обычное событие C# — самый простой вариант. <strong>Цена и ловушка:</strong> подписка — сильная
-      ссылка (отписка только через <code>-=</code>/<code>IDisposable</code>); порядок реакций задаёт порядок
-      регистрации; публиковать — после <code>SaveChanges</code>.</p>
+    <h3>Наблюдатель · <a href="pt08-observer.html">глава 8</a> — обработчики из контейнера списком</h3>
+    <p><strong>Когда брать:</strong> подписчики — свои классы без события и без библиотеки: сервис просит
+      <code>IEnumerable&lt;IOrderPaidHandler&gt;</code>, контейнер отдаёт все зарегистрированные реализации, порядок —
+      порядок регистрации. <strong>Цена и ловушка:</strong> пустой список — не ошибка (<code>вызовов: 0</code>);
+      новая реакция — новая строка регистрации; порядок реакций задаёт регистрация; публиковать — после
+      <code>SaveChanges</code>.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Уровень 1: подписка на событие — сильная ссылка и отписка через IDisposable
-builder.Services.AddSingleton&lt;PriceCache&gt;();                       // издатель — один на приложение
-builder.Services.AddScoped&lt;PriceView&gt;();                           // подписчик — на время запроса
-    public IDisposable Subscribe(Action onInvalidated)             // подписка через IDisposable — отписка в Dispose
-    {
-        EventHandler handler = (_, _) =&gt; onInvalidated();          // лямбда становится делегатом события
-        Invalidated += handler;                                    // подписались
-        return new Unsubscriber(() =&gt; Invalidated -= handler);     // отписка снимет ровно этот делегат
-    }</code></pre>
+      <pre><code class="language-csharp">// Уровень 2: обработчики приходят из контейнера списком
+builder.Services.AddScoped&lt;IOrderPaidHandler, EmailOnPaid&gt;();     // подписчик 1: письмо
+builder.Services.AddScoped&lt;IOrderPaidHandler, StockOnPaid&gt;();     // подписчик 2: склад
+builder.Services.AddScoped&lt;IOrderPaidHandler, AnalyticsOnPaid&gt;(); // подписчик 3: аналитика
+builder.Services.AddScoped&lt;PaidOrderService&gt;();                 // сервис получает список целиком</code></pre>
     </div>
 
     <h3>Команда и Медиатор · <a href="pt11-command-mediator.html">глава 11</a> — мини-диспетчер</h3>
@@ -637,12 +666,13 @@ builder.Services.AddSingleton&lt;IPriceCatalog&gt;(sp =&gt;                // п
         TimeSpan.FromMinutes(1)));                               // TTL кэша</code></pre>
     </div>
 
-    <h3>Result · <a href="pt14-result.html">глава 14</a> — свой <code>Result&lt;T&gt;</code></h3>
+    <h3>Result · <a href="pt14-result.html">глава 14</a> — свой <code>readonly struct Result&lt;T&gt;</code></h3>
     <p><strong>Когда брать:</strong> «не распарсилось» или «не найдено» — ожидаемый исход, а исходов несколько и
-      они едут через слои; свой <code>Result&lt;T&gt;</code> — структура без библиотеки. <strong>Цена и
-      ловушка:</strong> свой <code>Result&lt;T&gt;</code> — структура, 0 Б; <code>FluentResults</code> — ≈120 Б на
-      <code>Result</code>; исключение — ≈696 Б и 2082–2458 мс на 200 000 невалидных разборов; <code>throw ex;</code>
-      теряет стек — <code>throw;</code> и <code>ExceptionDispatchInfo</code> сохраняют.</p>
+      они едут через слои; свой <code>readonly struct Result&lt;T&gt;</code> — структура без библиотеки.
+      <strong>Цена и ловушка:</strong> свой <code>readonly struct Result&lt;T&gt;</code> — 0 Б;
+      <code>FluentResults</code> — ≈120 Б на <code>Result</code>; исключение — ≈696 Б и 2082–2458 мс на 200 000
+      невалидных разборов; <code>throw ex;</code> теряет стек — <code>throw;</code> и
+      <code>ExceptionDispatchInfo</code> сохраняют.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// Уровень 2: свой Result&lt;T&gt; — когда исходов несколько и они едут через слои
 static IResult ToHttp(Result&lt;int&gt; result) =&gt;            // принимаем свой Result&lt;int&gt;

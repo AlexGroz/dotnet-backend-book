@@ -485,12 +485,13 @@ Console.WriteLine($"[7] DI: {provider.GetRequiredService&lt;IPaymentGateway&gt;(
     <h2>Как это выглядит в реальном проде</h2>
     <p>В главе адаптер регистрируется одной строкой. В проекте вокруг этой же регистрации появляются ещё два
       слоя: декоратор, который добавляет лог <em>поверх</em> адаптера, не превращая адаптер в комбайн, и
-      маппинг чужих кодов ошибок в свой <code>enum</code>. Ниже — три уровня (реальные способы реализации
-      адаптера) и отдельный блок «Правила и детали продакшена» без нумерации: уровни отвечают на «как сделать»,
-      блок — на «что обязательно сделать в проде». Числа и поведение — из прогона стендом
+      маппинг чужих кодов ошибок в свой <code>enum</code>. Ниже — четыре уровня (реальные способы реализации
+      адаптера: DI с декоратором, потоковый адаптер, адаптер из BCL и Autofac <code>RegisterAdapter</code>) и
+      отдельный блок «Правила и детали продакшена» без нумерации: уровни отвечают на «как сделать», блок — на
+      «что обязательно сделать в проде». Числа и поведение — из прогона стендом
       <code>dotnet run --project scripts/probe/AdapterProbe</code> (18 проверок, расхождений нет) на .NET 8,
-      Microsoft.Extensions.DependencyInjection 8.0.1 и Scrutor 4.2.2; боевой код приложения добавлен в каждый
-      уровень и в блок правил и проверен отдельно (сказано в конце раздела).</p>
+      Microsoft.Extensions.DependencyInjection 8.0.1, Scrutor 4.2.2 и Autofac 8.1.1; боевой код приложения
+      добавлен в каждый уровень и в блок правил, уровень 4 в стенде не прогонялся (сказано в конце раздела).</p>
 
     <h3>Уровень 1: адаптер и декоратор — рядом, но не вместо друг друга</h3>
     <p>Адаптер переводит чужой SDK в наш порт, декоратор добавляет к <em>этому же</em> порту поведение (лог,
@@ -641,6 +642,29 @@ public sealed class CsvHeadReader(ILogger&lt;CsvHeadReader&gt; logger)     // с
 }</code></pre>
     </div>
 
+    <h3>Уровень 4: Autofac — <code>RegisterAdapter</code> вместо ручной регистрации адаптера</h3>
+    <p>Если контейнер приложения — Autofac (главы 3–5), адаптер описывают функцией:
+      <code>RegisterAdapter&lt;TFrom, TTo&gt;</code> адаптирует все компоненты, реализующие <code>TFrom</code>, в
+      сервис <code>TTo</code>. Для платежа <code>TFrom</code> — чужой <code>LegacyPaymentSdk</code>, <code>TTo</code> —
+      наш порт <code>IPaymentGateway</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using Autofac; // пакет Autofac: ContainerBuilder, RegisterType, RegisterAdapter
+
+var builder = new ContainerBuilder();                                  // сборщик Autofac
+builder.RegisterType&lt;LegacyPaymentSdk&gt;().SingleInstance();             // чужой SDK: один на приложение
+builder.RegisterAdapter&lt;LegacyPaymentSdk, IPaymentGateway&gt;((ctx, sdk) =&gt; // адаптировать SDK в наш порт
+    new LegacyPaymentAdapter(sdk, ctx.Resolve&lt;ILogger&lt;LegacyPaymentAdapter&gt;&gt;())); // адаптер с логгером
+
+using var container = builder.Build();                                // контейнер собран
+using var scope = container.BeginLifetimeScope();                     // scope как у запроса
+var gateway = scope.Resolve&lt;IPaymentGateway&gt;();                       // Autofac отдаст LegacyPaymentAdapter поверх SDK</code></pre>
+    </div>
+    <p><strong>Когда брать:</strong> контейнер уже Autofac, и адаптер — одна из связок чужого SDK с нашим портом:
+      <code>RegisterAdapter</code> заменяет ручную регистрацию <code>LegacyPaymentAdapter</code>.
+      <strong>Цена и ловушка:</strong> <code>RegisterAdapter</code> адаптирует <em>все</em> компоненты, реализующие
+      <code>TFrom</code>, а не один конкретный класс; <code>TTo</code> не должен совпадать с <code>TFrom</code>;
+      в <code>AdapterProbe</code> этот уровень не прогонялся — стенд проверяет DI и Scrutor.</p>
+
     <h3>Правила и детали продакшена</h3>
     <p>Это уже не новые способы реализации паттерна, а обязательные правила поверх адаптера из уровня 1: как
       переводить чужие коды ошибок и что происходит, когда синхронный SDK прячут за асинхронной подписью. Оба
@@ -751,7 +775,7 @@ app.MapPost("/pay", async (PaymentRequest request, IPaymentGateway gateway, Canc
       <code>Program.cs</code> (или <code>DependencyInjection.cs</code> модуля) хранит только регистрации:</p>
     <div class="codewrap">
       <pre><code class="language-text">src/Shop.Api/
-├─ Program.cs                              ← только регистрации: AddSingleton&lt;LegacyPaymentSdk&gt;(), AddSingleton&lt;IPaymentGateway, LegacyPaymentAdapter&gt;(), Decorate&lt;IPaymentGateway, LoggingPaymentGateway&gt;() (Scrutor), AddSingleton&lt;CsvHeadReader&gt;()
+├─ Program.cs                              ← только регистрации: AddSingleton&lt;LegacyPaymentSdk&gt;(), AddSingleton&lt;IPaymentGateway, LegacyPaymentAdapter&gt;(), Decorate&lt;IPaymentGateway, LoggingPaymentGateway&gt;() (Scrutor), AddSingleton&lt;CsvHeadReader&gt;() (вариант Autofac — RegisterAdapter&lt;LegacyPaymentSdk, IPaymentGateway&gt;(…))
 ├─ Application/
 │  ├─ Payments/
 │  │  ├─ IPaymentGateway.cs                ← наш порт: типов SDK в подписи нет
@@ -773,8 +797,9 @@ app.MapPost("/pay", async (PaymentRequest request, IPaymentGateway gateway, Canc
         адаптер с маппингом в <code>PaymentFailure</code> и логом <code>Unknown</code>, эндпоинты
         <code>/pay</code> и <code>/lines</code>, <code>CsvHeadReader</code>) в <code>AdapterProbe</code> не
         прогонялся: стенд проверяет механику (порядок «декоратор → адаптер → SDK», маппер,
-        <code>Task.FromResult</code>, потоковый адаптер, <code>StreamReader</code>). Версии те же —
-        Microsoft.Extensions.DependencyInjection 8.0.1 и Scrutor 4.2.2. Код примеров проверен компиляцией и
+        <code>Task.FromResult</code>, потоковый адаптер, <code>StreamReader</code>). Уровень 4
+        (<code>RegisterAdapter</code>, Autofac 8.1.1) в стенде не прогонялся, код проверен компиляцией вне
+        репозитория. Код примеров проверен компиляцией и
         прогоном вне репозитория: из контейнера пришёл <code>LoggingPaymentGateway</code>, SDK вызван один раз
         (<code>calls=1</code>, сумма <code>1.00</code>); неизвестная валюта дала <code>UnsupportedCurrency</code>,
         а <code>Map("new_code_from_v11")</code> — <code>Unknown</code>; с отменённым токеном SDK не вызывался
