@@ -76,16 +76,16 @@
         <tr><td><strong>FluentValidation</strong></td>
           <td>Строитель (глава 10, уровень 4), Options (глава 13 — правила)</td></tr>
         <tr><td><strong>Castle.Core / DispatchProxy</strong></td>
-          <td>Прокси (глава 12: уровень 1 — <code>DispatchProxy</code> из BCL, уровень 2 — Castle DynamicProxy;
-            рядом уровень 0 — свой прокси-класс)</td></tr>
+          <td>Прокси (глава 12: уровень 1 — <code>DispatchProxy</code> из BCL, уровень 2 — Castle DynamicProxy)</td></tr>
         <tr><td><strong>FluentResults</strong></td>
           <td>Result (глава 14, уровень 3)</td></tr>
         <tr><td><strong>Свой код и стандартный DI (без библиотек)</strong></td>
           <td>Стратегия (глава 3, уровень 1 — ручные регистрации), Фабрика (глава 4, уровень 1 —
             <code>Func&lt;T&gt;</code>), Декоратор (глава 5, уровень 0 — фабричная лямбда), Репозиторий и Unit of
             Work (глава 7, уровень 0 — руками), Наблюдатель (глава 8, уровень 2 — обработчики из контейнера
-            списком), Команда и Медиатор (глава 11, уровень 1 — мини-диспетчер), Прокси (глава 12, уровень 0 —
-            свой прокси-класс), Result (глава 14, уровень 2 — свой <code>readonly struct Result&lt;T&gt;</code>)</td></tr>
+            списком), Адаптер (глава 9, уровень 2 — потоковый <code>IAsyncEnumerable&lt;T&gt;</code>), Команда и
+            Медиатор (глава 11, уровень 1 — мини-диспетчер), Прокси (глава 12, уровень 0 — свой прокси-класс),
+            Result (глава 14, уровень 2 — свой <code>readonly struct Result&lt;T&gt;</code>)</td></tr>
       </tbody>
     </table>
 
@@ -445,10 +445,6 @@ builder.Services.AddDbContext&lt;LibraryDb&gt;(options =&gt;                // �
       записи в базу, а гарантированную доставку закрывает Outbox.</p>
     <div class="codewrap">
       <pre><code class="language-csharp">// Правила и детали продакшена: SaveChangesInterceptor — собрать и опубликовать после SaveChanges
-public sealed class DomainEventsInterceptor(IPublisher publisher) : SaveChangesInterceptor // перехватчик EF Core
-// вызывается после успешного сохранения
-public override async ValueTask&lt;int&gt; SavedChangesAsync(
-    SaveChangesCompletedEventData eventData, int result, CancellationToken ct = default)
 builder.Services.AddScoped&lt;DomainEventsInterceptor&gt;();              // перехватчику нужен IPublisher из scope
 builder.Services.AddDbContext&lt;ShopDb&gt;((sp, options) =&gt; options       // контекст с перехватчиком
     .UseSqlite(cs)                                                    // база
@@ -523,7 +519,7 @@ builder.Services.AddOptions&lt;ShopOptions&gt;()
 
     <h2>Castle.Core / DispatchProxy</h2>
     <p><strong>Закрывает паттерны:</strong> Прокси (глава 12: уровень 1 — <code>DispatchProxy</code> из BCL,
-      уровень 2 — Castle DynamicProxy; рядом уровень 0 — свой прокси-класс через DI).</p>
+      уровень 2 — Castle DynamicProxy).</p>
 
     <h3>Прокси · <a href="pt12-proxy.html">глава 12</a> — <code>DispatchProxy</code> и Castle DynamicProxy</h3>
     <p><strong>Когда брать:</strong> нужен контроль доступа к реальному объекту за тем же интерфейсом — кэш, права,
@@ -532,14 +528,7 @@ builder.Services.AddOptions&lt;ShopOptions&gt;()
       кэш-прокси — 0 Б на вызов (≈20.4 мс на 200 000), <code>DispatchProxy</code> — 64 Б на вызов (≈58.5 мс),
       Castle — 144 Б (≈47.5 мс) против ≈4.3 мс и 0 Б у прямого вызова; прокси не ставят в горячий цикл.</p>
     <div class="codewrap">
-      <pre><code class="language-csharp">// Уровень 0: свой прокси-класс через DI (0 Б на вызов)
-builder.Services.AddSingleton&lt;IPriceCatalog&gt;(sp =&gt;                // прокси-синглтон: кэш один на всех
-    new CachingPriceProxy(                                       // тот самый класс из первой половины главы
-        sp.GetRequiredService&lt;RealPriceCatalog&gt;(),                 // реальный сервис внутрь прокси
-        () =&gt; DateTimeOffset.UtcNow,                             // часы: в тестах — управляемые
-        TimeSpan.FromMinutes(1)));                               // TTL кэша
-
-// Уровень 1: DispatchProxy — прокси-тип генерируется в рантайме
+      <pre><code class="language-csharp">// Уровень 1: DispatchProxy — прокси-тип генерируется в рантайме
 public class CachingDispatchProxy : DispatchProxy                  // перехватчик: наследник DispatchProxy из BCL
 builder.Services.AddScoped&lt;IPriceCatalog&gt;(sp =&gt;                   // наружу отдаём прокси
     CachingDispatchProxy.Wrap(sp.GetRequiredService&lt;RealPriceCatalog&gt;())); // прокси вместо реального
@@ -570,10 +559,11 @@ public Result&lt;int&gt; ParseLine(string text) =&gt;                         //
     <p><strong>Закрывает паттерны:</strong> Стратегия (глава 3, уровень 1 — ручные регистрации), Фабрика (глава 4,
       уровень 1 — фабричный делегат <code>Func&lt;T&gt;</code>), Декоратор (глава 5, уровень 0 — фабричная лямбда в
       стандартном DI), Репозиторий и Unit of Work (глава 7, уровень 0 — руками), Наблюдатель (глава 8, уровень 2 —
-      обработчики из контейнера списком), Команда и Медиатор (глава 11, уровень 1 — мини-диспетчер), Прокси
-      (глава 12, уровень 0 — свой прокси-класс через DI, 0 Б на вызов), Result (глава 14, уровень 2 — свой
-      <code>readonly struct Result&lt;T&gt;</code>, 0 Б). Это baseline для сравнения: тот же паттерн без библиотеки —
-      видно, что именно добавляет пакет и сколько он стоит.</p>
+      обработчики из контейнера списком), Адаптер (глава 9, уровень 2 — потоковый <code>IAsyncEnumerable&lt;T&gt;</code>),
+      Команда и Медиатор (глава 11, уровень 1 — мини-диспетчер), Прокси (глава 12, уровень 0 — свой прокси-класс
+      через DI, 0 Б на вызов), Result (глава 14, уровень 2 — свой <code>readonly struct Result&lt;T&gt;</code>,
+      0 Б). Это baseline для сравнения: тот же паттерн без библиотеки — видно, что именно добавляет пакет и
+      сколько он стоит.</p>
 
     <h3>Стратегия · <a href="pt03-strategy.html">глава 3</a> — ручные регистрации</h3>
     <p><strong>Когда брать:</strong> способов сделать одно и то же несколько, выбор идёт по данным, а библиотек пока
@@ -637,6 +627,26 @@ builder.Services.AddScoped&lt;IOrderPaidHandler, EmailOnPaid&gt;();     // по�
 builder.Services.AddScoped&lt;IOrderPaidHandler, StockOnPaid&gt;();     // подписчик 2: склад
 builder.Services.AddScoped&lt;IOrderPaidHandler, AnalyticsOnPaid&gt;(); // подписчик 3: аналитика
 builder.Services.AddScoped&lt;PaidOrderService&gt;();                 // сервис получает список целиком</code></pre>
+    </div>
+
+    <h3>Адаптер · <a href="pt09-adapter.html">глава 9</a> — потоковый адаптер <code>IEnumerable&lt;T&gt;</code> → <code>IAsyncEnumerable&lt;T&gt;</code></h3>
+    <p><strong>Когда брать:</strong> старый код отдаёт <code>IEnumerable&lt;T&gt;</code>, а endpoint — поток
+      <code>IAsyncEnumerable&lt;T&gt;</code>: маленький адаптер-итератор переводит синхронный источник в
+      асинхронную последовательность, не накапливая список. <strong>Цена и ловушка:</strong> токен отмены в
+      async-итератор добавляют явно через <code>[EnumeratorCancellation]</code> — без атрибута токен из
+      <code>WithCancellation</code> не дойдёт; адаптер не ускоряет источник, а только меняет форму интерфейса.</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// Уровень 2: потоковый адаптер в API — IEnumerable&lt;T&gt; → IAsyncEnumerable&lt;T&gt;
+public static async IAsyncEnumerable&lt;string&gt; ToAsync(IEnumerable&lt;string&gt; source, // адаптер: синхронный источник на входе
+    [EnumeratorCancellation] CancellationToken ct)                             // без атрибута токен из WithCancellation не дойдёт
+{
+    foreach (var item in source)                          // перебираем синхронный источник
+    {
+        ct.ThrowIfCancellationRequested();                // отмена проверяется на каждом шаге
+        await Task.Delay(50, ct);                         // эмуляция асинхронной загрузки
+        yield return item;                                // отдаём элемент сразу, без накопления в списке
+    }
+}</code></pre>
     </div>
 
     <h3>Команда и Медиатор · <a href="pt11-command-mediator.html">глава 11</a> — мини-диспетчер</h3>

@@ -254,10 +254,14 @@ builder.Services.Decorate&lt;IPaymentGateway, LoggingPaymentGateway&gt;();    //
 // Уровень 2: потоковый адаптер в API — IEnumerable&lt;T&gt; → IAsyncEnumerable&lt;T&gt;
 public static async IAsyncEnumerable&lt;string&gt; ToAsync(IEnumerable&lt;string&gt; source, // адаптер: синхронный источник на входе
     [EnumeratorCancellation] CancellationToken ct)                             // без атрибута токен из WithCancellation не дойдёт
+{
+    foreach (var item in source)                          // перебираем синхронный источник
     {
         ct.ThrowIfCancellationRequested();                // отмена проверяется на каждом шаге
+        await Task.Delay(50, ct);                         // эмуляция асинхронной загрузки
         yield return item;                                // отдаём элемент сразу, без накопления в списке
     }
+}
 
 // Уровень 3: адаптер, который уже в BCL
 using var reader = new StreamReader(bytes);                                      // TextReader поверх Stream
