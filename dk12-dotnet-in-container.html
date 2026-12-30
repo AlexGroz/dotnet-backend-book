@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 12 · .NET в контейнере: память, CPU и GC</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -17,30 +21,256 @@
     <div class="part">Docker · Часть III · .NET в контейнере</div>
     <h1>Глава 12. .NET в контейнере: память, CPU и GC</h1>
     <p class="sublead">Cgroup-лимиты, <code>HeapHardLimit</code>, Server GC и почему контейнер убивает
-      процесс с кодом 137</p>
+      процесс с кодом 137. Команды и выводы проверены на Docker 29.9.3, .NET 8 и образе
+      <code>mcr.microsoft.com/dotnet/aspnet:8.0-alpine</code>.</p>
     <p><span class="tag core">основная глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>План главы:</p>
+
+    <h2>Как рантайм узнаёт про лимиты</h2>
+    <p>В .NET 8 рантайм читает лимиты контейнера из <strong>cgroup</strong>: с версии .NET 6 для Linux
+      учитываются лимиты памяти и CPU. На хосте с cgroup v2 это обычные файлы внутри контейнера:
+      <code>/sys/fs/cgroup/memory.max</code> (лимит памяти в байтах) и <code>/sys/fs/cgroup/cpu.max</code>
+      (квота и период CPU). В cgroup v1 пути другие (например, <code>memory/memory.limit_in_bytes</code> и
+      <code>cpu/cpu.cfs_quota_us</code>), но смысл тот же.</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># В контейнере лимиты видны как файлы cgroup v2: memory.max и cpu.max
+docker run --rm --memory 256m --cpus 0.5 alpine sh -c 'cat /sys/fs/cgroup/memory.max; cat /sys/fs/cgroup/cpu.max; cat /sys/fs/cgroup/memory.current'
+# 268435456          ← 256 МиБ в байтах (memory.max)
+# 50000 100000       ← квота 50 мс на период 100 мс = 0.5 CPU (cpu.max)
+# 2535424            ← memory.current: сколько памяти занято сейчас</code></pre>
+    </div>
+    <p>Проверим, что из этого видит сам .NET. Маленькая консольная программа печатает четыре значения:</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">using System.Runtime; // GCSettings и GC.GetGCMemoryInfo
+
+var info = GC.GetGCMemoryInfo();                                  // снимок памяти GC
+Console.WriteLine($"ProcessorCount={Environment.ProcessorCount}"); // сколько CPU видит рантайм
+Console.WriteLine($"IsServerGC={GCSettings.IsServerGC}");          // включён ли Server GC
+Console.WriteLine($"TotalAvailableMemoryBytes={info.TotalAvailableMemoryBytes}"); // предел кучи GC
+Console.WriteLine($"HeapSizeBytes={info.HeapSizeBytes}");         // сколько занято кучей сейчас</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Без лимитов: рантайм видит CPU и память хоста
+docker run --rm dk12-mem
+# ProcessorCount=16
+# IsServerGC=False
+# TotalAvailableMemoryBytes=15508369408
+# HeapSizeBytes=0
+
+# --memory 256m: предел GC-кучи 192 МиБ = 75% от 256 МиБ; --cpus 0.5 даёт 1 CPU
+docker run --rm --memory 256m --cpus 0.5 dk12-mem
+# ProcessorCount=1
+# IsServerGC=False
+# TotalAvailableMemoryBytes=201326592
+# HeapSizeBytes=0
+
+# --cpus 4: рантайм видит 4 CPU
+docker run --rm --memory 256m --cpus 4 dk12-mem
+# ProcessorCount=4
+# IsServerGC=False
+# TotalAvailableMemoryBytes=201326592
+# HeapSizeBytes=0</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Почему на хосте 16 CPU, а в контейнере 1</span>
+      <p><code>--cpus 0.5</code> пишет в <code>cpu.max</code> квоту <code>50000 100000</code> — половину
+        одного CPU в среднем. <code>Environment.ProcessorCount</code> в .NET 8 учитывает эту квоту и
+        возвращает <code>1</code> (округление вверх для дробной квоты), а <code>--cpus 4</code> даёт
+        <code>ProcessorCount=4</code>. Количество процессоров влияет на GC и пул потоков, поэтому в контейнере
+        оно должно быть таким, какое вы реально дали, а не «как на хосте».</p>
+    </div>
+
+    <h2>Куча и лимит: <code>HeapHardLimit</code>, <code>DOTNET_GCHeapHardLimit</code>, <code>GCHeapHardLimitPercent</code></h2>
+    <p>По умолчанию .NET 8 считает жёсткий предел кучи GC как <strong>75 % лимита памяти контейнера</strong>
+      (для <code>--memory 256m</code> это 192 МиБ = <code>201326592</code> байт — видно в
+      <code>TotalAvailableMemoryBytes</code> выше). Оставшиеся 25 % нужны самому рантайму, стеку, нативным
+      библиотекам и буферам. Предел кучи можно переопределить:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># --memory 256m: HeapHardLimit по умолчанию — 75% от лимита (192 МиБ)
+docker run --rm --memory 256m dk12-mem | grep TotalAvailableMemoryBytes
+# TotalAvailableMemoryBytes=201326592
+
+# DOTNET_GCHeapHardLimit=0x8000000 — 128 МиБ в hex; предел кучи уменьшен вручную
+docker run --rm --memory 256m -e DOTNET_GCHeapHardLimit=0x8000000 dk12-mem | grep TotalAvailableMemoryBytes
+# TotalAvailableMemoryBytes=134217728
+
+# DOTNET_GCHeapHardLimitPercent: значение тоже читается как hex
+# 32 (0x32 = 50%) — половина от 256 МиБ
+docker run --rm --memory 256m -e DOTNET_GCHeapHardLimitPercent=32 dk12-mem | grep TotalAvailableMemoryBytes
+# TotalAvailableMemoryBytes=134217728
+
+# 50 (0x50 = 80%) — 80% от 256 МиБ
+docker run --rm --memory 256m -e DOTNET_GCHeapHardLimitPercent=50 dk12-mem | grep TotalAvailableMemoryBytes
+# TotalAvailableMemoryBytes=214748364</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t"><code>Percent</code> — в шестнадцатеричном виде</span>
+      <p>В прогоне <code>DOTNET_GCHeapHardLimitPercent=32</code> дал 50 % (0x32 = 50), а
+        <code>50</code> — 80 % (0x50 = 80): значение читается как hex. Поэтому <code>50</code> — это не
+        «50 процентов», а «0x50 = 80 %». Абсолютный <code>DOTNET_GCHeapHardLimit</code> тоже задают в hex
+        (<code>0x8000000</code> = 128 МиБ). Если сомневаетесь — проверьте
+        <code>TotalAvailableMemoryBytes</code> после запуска.</p>
+    </div>
+    <p>Предел кучи — не то же самое, что лимит cgroup: когда приложение упирается в
+      <code>HeapHardLimit</code>, .NET может бросить <code>OutOfMemoryException</code> ещё до того, как
+      cgroup убьёт процесс. Наоборот, память вне GC-кучи (нативные буферы, <code>NativeMemory</code>,
+      <code>Marshal</code>) в <code>TotalAvailableMemoryBytes</code> не входит — именно её перерасход и приводит
+      к <code>OOMKilled</code> от ядра (см. ниже).</p>
+
+    <h2>Server GC и число куч</h2>
+    <p>Server GC создаёт отдельные кучи по числу доступных CPU и рассчитан на высокую пропускную способность;
+      в контейнере «доступные CPU» — это <code>Environment.ProcessorCount</code>, а не все ядра хоста. Включают
+      его переменной <code>DOTNET_gcServer=1</code> (или настройкой проекта, глава 21 книги по .NET):</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># DOTNET_gcServer=1 на 16 CPU (без --cpus): Server GC включён
+docker run --rm --memory 256m -e DOTNET_gcServer=1 dk12-mem | grep IsServerGC
+# IsServerGC=True
+
+# При одном доступном CPU (--cpus 0.5) Server GC не включается
+docker run --rm --memory 256m --cpus 0.5 -e DOTNET_gcServer=1 dk12-mem | grep IsServerGC
+# IsServerGC=False
+
+# --cpus 4 + DOTNET_gcServer=1 — снова Server GC
+docker run --rm --memory 256m --cpus 4 -e DOTNET_gcServer=1 dk12-mem | grep IsServerGC
+# IsServerGC=True
+
+# DOTNET_PROCESSOR_COUNT=4 переопределяет число CPU для рантайма (даже при --cpus 0.5)
+docker run --rm --memory 256m --cpus 0.5 -e DOTNET_PROCESSOR_COUNT=4 dk12-mem | grep ProcessorCount
+# ProcessorCount=4</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Когда «много ядер хоста» — лишняя память</span>
+      <p>Без <code>--cpus</code> контейнер видит все CPU хоста (в примере 16): Server GC создаст по куче на
+        каждый доступный CPU, и накладные расходы вырастут. Если контейнеру реально выделено меньше CPU — задают
+        <code>--cpus</code> (Docker сам покажет нужное число в <code>Environment.ProcessorCount</code>) или
+        <code>DOTNET_PROCESSOR_COUNT</code>; тогда <code>IsServerGC</code> и число куч соответствуют реальному
+        лимиту. <code>DOTNET_gcServer</code> пишется именно так (регистр важен: <code>DOTNET_GCServer</code> в
+        прогоне не сработал).</p>
+    </div>
+
+
+    <h2>OOMKilled: код выхода 137 и <code>docker inspect</code></h2>
+    <p>Когда контейнер превышает лимит памяти cgroup, ядро убивает процесс сигналом <code>SIGKILL</code> —
+      оболочка и <code>docker run</code> показывают код <strong>137</strong> (128 + 9). Но 137 — не обязательно
+      OOM: тот же код даёт <code>docker kill</code>. Различает их поле <code>OOMKilled</code> в
+      <code>docker inspect</code>. Проверим три случая — перерасход памяти (нативные аллокации вне GC-кучи),
+      <code>docker kill</code> и обычное исключение приложения:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Перерасход памяти: --memory 64m, приложение выделяет блоки вне GC-кучи
+docker run --name dk12-oom --memory 64m dk12-mem native
+# ... native=120 MB
+# (процесс убит; docker run вернул код 137)
+docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}}' dk12-oom
+# true 137
+docker rm -f dk12-oom
+
+# docker kill: тоже 137, но OOMKilled=false — это не нехватка памяти
+docker run -d --name dk12-kill alpine sleep 1000
+# Убиваем контейнер сигналом SIGKILL
+docker kill dk12-kill
+# Проверяем OOMKilled и код выхода: false 137
+docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}}' dk12-kill
+# false 137
+docker rm -f dk12-kill
+
+# Обычное исключение: OOMKilled=false, код 139 (в логе — Unhandled exception)
+docker run --name dk12-fail dk12-mem fail
+# Unhandled exception. System.InvalidOperationException: boom
+docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}}' dk12-fail
+# false 139
+docker rm -f dk12-fail</code></pre>
+    </div>
+    <table>
+      <thead><tr><th><code>OOMKilled</code></th><th>Код выхода</th><th>Что произошло</th></tr></thead>
+      <tbody>
+        <tr><td><code>true</code></td><td>137</td><td>Процесс убит ядром из-за лимита памяти cgroup (OOM)</td></tr>
+        <tr><td><code>false</code></td><td>137</td><td><code>docker kill</code> или <code>kill -9</code> — не
+          нехватка памяти</td></tr>
+        <tr><td><code>false</code></td><td>139</td><td>Необработанное исключение .NET (в логе —
+          <code>Unhandled exception…</code>)</td></tr>
+      </tbody>
+    </table>
+    <div class="box warn">
+      <span class="t">Приложение внутри GC-кучи может упасть раньше OOMKilled</span>
+      <p>Если приложение выделяет управляемую память (массивы, объекты) и упирается в
+        <code>HeapHardLimit</code>, .NET бросает <code>OutOfMemoryException</code>: процесс завершается с
+        <code>OOMKilled=false</code>, а не с <code>true 137</code>. <strong>OOMKilled=true</strong> приходит
+        тогда, когда контейнер превысил лимит памяти вне GC-кучи (нативные буферы, <code>NativeMemory</code>,
+        <code>Marshal</code>, память других процессов контейнера).</p>
+    </div>
+
+    <h2>Практика: лимиты, нагрузка и <code>docker stats</code></h2>
+    <p>Порядок действий в проекте: задать лимиты, прогнать нагрузку, посмотреть реальное потребление и
+      подстроить GC. Нагрузка ниже — сервис <code>dk12-mem load</code> держит в памяти 4 массива по 32 МиБ
+      (128 МиБ) и печатает живой объём и доступный предел:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем нагрузку в фоне с лимитом 256 МиБ
+docker run -d --name dk12-load --memory 256m dk12-mem load
+# Смотрим реальное потребление контейнера (без потока, один снимок)
+sleep 1
+# Просим stats вывести имя, память/лимит, процент памяти и CPU
+docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.CPUPerc}}' dk12-load
+# NAME        MEM USAGE / LIMIT   MEM %     CPU %
+# dk12-load   133.9MiB / 256MiB   52.30%    3.56%
+# Что печатает само приложение: живой объём и TotalAvailableMemoryBytes
+docker logs dk12-load
+# step=1 liveMB=32 totalAvailableMB=192
+# step=2 liveMB=64 totalAvailableMB=192
+# step=3 liveMB=96 totalAvailableMB=192
+# step=4 liveMB=128 totalAvailableMB=192
+docker rm -f dk12-load</code></pre>
+    </div>
+    <p>Что делать с этими числами:</p>
+    <ul>
+      <li><strong>Лимит памяти контейнера — с запасом.</strong> <code>--memory 256m</code> даёт куче 192 МиБ,
+        но RSS включает и нативную память: <code>docker stats</code> показывает <code>133.9MiB / 256MiB</code>
+        при живых 128 МиБ в куче. Если <code>MEM %</code> подходит к 100 % — процесс ждёт OOMKilled.</li>
+      <li><strong>Число CPU — реальное.</strong> Если контейнеру выдали 2 CPU, а рантайм видит 16 (нет
+        <code>--cpus</code>), Server GC создаст лишние кучи: задайте <code>--cpus 2</code> или
+        <code>DOTNET_PROCESSOR_COUNT=2</code>.</li>
+      <li><strong>Предел кучи — по необходимости.</strong> <code>DOTNET_GCHeapHardLimit</code> (hex-байты) или
+        <code>DOTNET_GCHeapHardLimitPercent</code> (hex-проценты, <code>32</code> = 50 %) уменьшают/увеличивают
+        предел GC; после изменения проверьте <code>TotalAvailableMemoryBytes</code>.</li>
+      <li><strong>Смотреть счётчики.</strong> <code>docker stats --no-stream</code> даёт MEM USAGE / LIMIT и
+        проценты; <code>dotnet-counters</code> (глава 21 книги по .NET) показывает <code>System.Runtime</code>
+        внутри процесса, но в рантайм-образ <code>aspnet</code> он не входит — инструмент ставят в образ
+        разработки/диагностики или используют SDK-образ.</li>
+    </ul>
+
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
       <ul>
-        <li>Как рантайм узнаёт про лимиты: cgroup v1/v2, <code>memory.max</code>, <code>cpu.max</code>,
-          <code>Environment.ProcessorCount</code> внутри контейнера.</li>
-        <li>Куча и лимит: <code>HeapHardLimit</code> по умолчанию — 75 % лимита контейнера,
-          <code>DOTNET_GCHeapHardLimit</code>, <code>GCHeapHardLimitPercent</code>.</li>
-        <li>Server GC и число куч: когда «много ядер хоста» превращается в лишнюю память,
-          <code>DOTNET_PROCESSOR_COUNT</code>, <code>--cpus</code>.</li>
-        <li>OOMKilled: код выхода 137, <code>docker inspect</code>, как отличить OOM от
-          <code>docker kill</code> и от падения приложения.</li>
-        <li>Как смотреть реальное потребление: <code>docker stats</code>,
-          <code>dotnet-counters</code> внутри контейнера (глава 21 книги по .NET).</li>
-        <li>Практика: задать лимиты, прогнать нагрузку, найти момент роста и настроить GC.</li>
+        <li><strong>.NET 8 читает лимиты из cgroup:</strong> <code>memory.max</code> и <code>cpu.max</code>;
+          <code>Environment.ProcessorCount</code> учитывает квоту CPU (<code>--cpus 0.5</code> → <code>1</code>,
+          <code>--cpus 4</code> → <code>4</code>), а <code>DOTNET_PROCESSOR_COUNT</code> переопределяет число CPU
+          для рантайма.</li>
+        <li><strong>Предел GC-кучи по умолчанию — 75 % лимита памяти контейнера:</strong>
+          <code>--memory 256m</code> → <code>TotalAvailableMemoryBytes=201326592</code> (192 МиБ). Меняется
+          <code>DOTNET_GCHeapHardLimit</code> (hex-байты: <code>0x8000000</code> = 128 МиБ) и
+          <code>DOTNET_GCHeapHardLimitPercent</code> (тоже hex: <code>32</code> = 50 %, <code>50</code> = 80 %).</li>
+        <li><strong>Server GC:</strong> <code>DOTNET_gcServer=1</code> (точное имя) включает Server GC, но при
+          одном доступном CPU <code>IsServerGC=False</code>; число куч растёт с числом CPU, поэтому контейнеру
+          задают реальные <code>--cpus</code> или <code>DOTNET_PROCESSOR_COUNT</code>.</li>
+        <li><strong>Код 137 — не всегда OOM:</strong> смотрите <code>docker inspect --format
+          '{{.State.OOMKilled}} {{.State.ExitCode}}'</code>. <code>true 137</code> — cgroup убила за память;
+          <code>false 137</code> — <code>docker kill</code>; <code>false 139</code> — необработанное исключение
+          .NET. Управляемая память может упасть с <code>OutOfMemoryException</code> раньше OOMKilled.</li>
+        <li><strong>Смотреть потребление:</strong> <code>docker stats --no-stream</code> (MEM USAGE / LIMIT,
+          проценты) и <code>dotnet-counters</code> (глава 21 книги по .NET; в рантайм-образ не входит — нужен
+          образ с инструментом/SDK).</li>
+        <li><strong>Порядок настройки:</strong> лимит памяти и CPU → нагрузка → <code>docker stats</code> и
+          логи → при необходимости <code>DOTNET_GCHeapHardLimit*</code>, <code>DOTNET_PROCESSOR_COUNT</code> или
+          <code>DOTNET_gcServer</code>; OOM-тест проверяет, что происходит при перерасходе.</li>
       </ul>
     </div>
+
     <div class="pager">
       <a href="dk11-compose.html">← <span class="sp">Глава 11. Compose: весь стек одной командой</span></a>
       <a href="dk13-start-stop.html"><span class="sp">Глава 13. Запуск и остановка: порт, SIGTERM, healthcheck</span> →</a>
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>
+
