@@ -522,6 +522,28 @@ $ docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}' limited</c
       можно перехватить и успеть дописать данные; <code>SIGKILL</code> — принудительное убийство, перехватить
       нельзя. Ядро относится к PID 1 особо: сигнал, для которого не установлен обработчик,
       <em>по умолчанию не убивает</em> процесс. Поэтому важно, <strong>кто</strong> у вас PID 1:</p>
+    <p><strong><code>ENTRYPOINT</code> — это инструкция в файле <code>Dockerfile</code></strong>, а не
+      команда терминала при запуске: она задаёт главную программу для автоматического запуска при
+      старте контейнера. Когда и что происходит:</p>
+    <ol>
+      <li><strong>В Dockerfile (разработка):</strong> вы пишете
+        <code>ENTRYPOINT ["dotnet", "Orders.Api.dll"]</code>.</li>
+      <li><strong>При <code>docker build</code> (сборка):</strong> Docker сохраняет эту строку внутри
+        образа как команду по умолчанию.</li>
+      <li><strong>При <code>docker run</code> (запуск):</strong> вы просто запускаете образ
+        (<code>docker run my-api</code>), а Docker сам стартует внутри сохранённую команду.</li>
+    </ol>
+    <p><strong>Какую форму записи выбрать:</strong></p>
+    <ul>
+      <li><code>ENTRYPOINT ["dotnet", "Orders.Api.dll"]</code> (со скобками — почти всегда лучше):
+        запускает <code>dotnet</code> напрямую. Сигнал остановки <code>docker stop</code> доходит до
+        приложения, и оно завершается корректно. Плюс это работает в сверхлёгких образах (например,
+        <code>-chiseled</code>), где нет оболочки.</li>
+      <li><code>ENTRYPOINT dotnet Orders.Api.dll</code> (без скобок): Docker оборачивает команду в
+        <code>/bin/sh -c</code>. Нужен только если нужно склеить команды через <code>&amp;&amp;</code>
+        или подставить <code>$ПЕРЕМЕННУЮ</code>, но из-за посредника приложение не слышит сигнал
+        остановки и через 10 секунд убивается принудительно.</li>
+    </ul>
     <div class="codewrap">
       <pre><code class="language-bash"># exec-форма: PID 1 = dotnet, поэтому SIGTERM дойдёт до приложения
 #   ENTRYPOINT        что запускать при старте контейнера
@@ -546,7 +568,8 @@ ENTRYPOINT dotnet Orders.Api.dll
     <div class="box note">
       <span class="t">Что такое <code>/bin/sh -c</code></span>
       <p><code>/bin/sh</code> — стандартная командная оболочка (<em>shell</em>) Linux: программа, которая
-        читает команды и запускает другие программы. Она есть в любом Linux-образе. Ключ <code>-c</code>
+        читает команды и запускает другие программы. Она есть в большинстве Linux-образов, но не в
+        сверхлёгких вроде <code>chiseled</code> (глава 14). Ключ <code>-c</code>
         у неё значит «выполни строку, которая идёт следом, как команду» (<em>c</em> = command). Поэтому
         запись <code>/bin/sh -c "dotnet Orders.Api.dll"</code> читается так: «запусти оболочку, а она
         пусть разберёт строку <code>dotnet Orders.Api.dll</code> и выполнит её».</p>
