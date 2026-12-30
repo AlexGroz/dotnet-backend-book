@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 14 · Размер и безопасность образа</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dockerfile.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -19,22 +23,555 @@
     <p class="sublead">Chiseled и alpine, non-root, <code>--cap-drop</code>, сканирование уязвимостей и
       фиксация версий</p>
     <p><span class="tag core">основная глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>План главы:</p>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Chiseled-образ весит 163 МБ, alpine — 160 МБ. Что выберете для сервиса
+        с русскими датами и часовыми поясами и почему?»</p>
+      <p><strong>Фокус ответа:</strong> Размер — не главный критерий: chiseled убирает shell и пакетный
+        менеджер, но в нём по умолчанию invariant-глобализация и нет ICU/tzdata, поэтому культуры и
+        часовые пояса падают с <code>CultureNotFoundException</code>/<code>TimeZoneNotFoundException</code>.
+        <em>(Антипаттерн, на котором сыплются: «chiseled новее и безопаснее — беру его, не проверяя культуры и часовые пояса»)</em></p>
+    </div>
+    <p class="sublead">Chiseled и alpine, non-root, <code>--cap-drop</code>, сканирование уязвимостей и
+      фиксация версий. Размеры и поведение проверены на Docker 29.9.3, .NET 8 и образах
+      <code>mcr.microsoft.com/dotnet/*:8.0*</code>.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Сколько весят варианты: <code>sdk</code>, <code>aspnet</code>, <code>alpine</code>, <code>chiseled</code></h2>
+    <p>Начнём с размеров. Вот что лежит локально после <code>docker pull</code> (Docker 29.9.3, linux/amd64,
+      размеры — как их показывает <code>docker images</code>):</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Показываем размеры образов .NET 8: SDK и три варианта рантайма
+docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E 'dotnet/(sdk|aspnet):8.0' | sort
+# mcr.microsoft.com/dotnet/aspnet:8.0 322MB
+# mcr.microsoft.com/dotnet/aspnet:8.0-alpine 160MB
+# mcr.microsoft.com/dotnet/aspnet:8.0-noble-chiseled 163MB
+# mcr.microsoft.com/dotnet/sdk:8.0-alpine 1.03GB</code></pre>
+    </div>
+    <table>
+      <thead><tr><th>Образ</th><th>Размер</th><th>Что внутри и кому подходит</th></tr></thead>
+      <tbody>
+        <tr><td><code>sdk:8.0-alpine</code></td><td>1.03 GB</td><td>SDK 8.0.428 и компиляторы — только
+          стадия сборки (глава 7), не для продакшена</td></tr>
+        <tr><td><code>aspnet:8.0</code></td><td>322 MB</td><td>Debian 12 bookworm: shell, ICU и
+          <code>/usr/share/zoneinfo</code>; по умолчанию работает от root (<code>User=</code> пуст)</td></tr>
+        <tr><td><code>aspnet:8.0-alpine</code></td><td>160 MB</td><td>Alpine: busybox <code>sh</code>,
+          <code>apk</code>, <code>wget</code>; ICU и <code>zoneinfo</code> нет; включён
+          <code>DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=true</code>; <code>User=</code> пуст</td></tr>
+        <tr><td><code>aspnet:8.0-noble-chiseled</code></td><td>163 MB</td><td>Ubuntu noble chiseled:
+          <code>User=1654</code>; нет shell, пакетного менеджера, ICU и <code>zoneinfo</code>; при этом
+          <code>DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=true</code></td></tr>
+      </tbody>
+    </table>
+    <p>Проверим пользователя и ключевые переменные у трёх рантайм-образов:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Debian: пользователь не задан, invariant-переменной нет
+docker image inspect mcr.microsoft.com/dotnet/aspnet:8.0 --format 'User={{.Config.User}}'
+# Смотрим только APP_UID и порт: invariant-переменной нет
+docker image inspect mcr.microsoft.com/dotnet/aspnet:8.0 --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E 'APP_UID|ASPNETCORE_HTTP_PORTS'
+# User=
+# APP_UID=1654
+# ASPNETCORE_HTTP_PORTS=8080
+# Alpine: пользователь не задан, включён invariant
+docker image inspect mcr.microsoft.com/dotnet/aspnet:8.0-alpine --format 'User={{.Config.User}}'
+# Смотрим переменные alpine: появляется DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=true
+docker image inspect mcr.microsoft.com/dotnet/aspnet:8.0-alpine --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E 'APP_UID|ASPNETCORE_HTTP_PORTS|DOTNET_SYSTEM_GLOBALIZATION_INVARIANT'
+# User=
+# APP_UID=1654
+# ASPNETCORE_HTTP_PORTS=8080
+# DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=true
+# Chiseled: уже не root, включён invariant
+docker image inspect mcr.microsoft.com/dotnet/aspnet:8.0-noble-chiseled --format 'User={{.Config.User}}'
+# Смотрим переменные chiseled: User=1654 и invariant=true
+docker image inspect mcr.microsoft.com/dotnet/aspnet:8.0-noble-chiseled --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E 'APP_UID|ASPNETCORE_HTTP_PORTS|DOTNET_SYSTEM_GLOBALIZATION_INVARIANT'
+# User=1654
+# APP_UID=1654
+# ASPNETCORE_HTTP_PORTS=8080
+# DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=true</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Chiseled не «меньше alpine», он «без лишнего»</span>
+      <p>В прогоне chiseled занял 163 MB против 160 MB у alpine — по размеру они почти равны. Его
+        выигрыш не в мегабайтах, а в поверхности атаки: нет shell, нет <code>apk</code>, нет пакетного
+        менеджера, процесс по умолчанию не root (<code>User=1654</code>). Зато в chiseled нельзя
+        <code>docker exec sh</code>, нет <code>wget</code>/<code>curl</code> и по умолчанию выключена
+        глобализация. Debian-образ <code>aspnet:8.0</code> вдвое больше (322 MB), но в нём есть ICU,
+        <code>tzdata</code> и оболочка.</p>
+    </div>
+
+    <h2>Chiseled/distroless: нет шелла и пакетного менеджера</h2>
+    <p>Проверим, что в chiseled действительно нечем зайти внутрь:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Пытаемся запустить sh в chiseled-образе: бинарника нет
+docker run --rm --entrypoint /bin/sh mcr.microsoft.com/dotnet/aspnet:8.0-noble-chiseled -c 'id' 2&gt;&amp;1 | grep -o 'exec:.*'
+# exec: "/bin/sh": stat /bin/sh: no such file or directory</code></pre>
+    </div>
+    <p>Пакетного менеджера тоже нет: <code>apk</code> и <code>apt</code> в chiseled отсутствуют, поэтому
+      доустановить <code>tzdata</code> или <code>icu-libs</code> в рантайме нельзя — только выбрать
+      подходящий базовый образ или пересобрать свой. Приложение при этом запускается: в нашем образе
+      <code>dk14-chiseled</code> (собран с <code>USER $APP_UID</code>) Kestrel слушает 8080, контейнер
+      работает от uid 1654. Образы <code>dk14-debian</code>, <code>dk14-alpine</code> и
+      <code>dk14-chiseled</code> собраны из одного <code>dotnet publish</code> и отличаются только
+      строкой <code>FROM</code> (и <code>USER $APP_UID</code> для alpine/Debian).</p>
+    <p>Что именно ломается из-за отсутствия ICU и <code>zoneinfo</code> — проверим на одном и том же
+      приложении, собранном для трёх базовых образов. У него есть <code>/culture/ru-RU</code> и
+      <code>/tz?id=Europe/Moscow</code>; запустим контейнеры и сравним ответы:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем одно приложение на Debian, alpine и chiseled
+docker run -d --name dk14-deb -p 18091:8080 dk14-debian &gt;/dev/null
+# Alpine-вариант того же приложения
+docker run -d --name dk14-alp -p 18092:8080 dk14-alpine &gt;/dev/null
+# Chiseled-вариант того же приложения
+docker run -d --name dk14-ch -p 18093:8080 dk14-chiseled &gt;/dev/null
+# Даём приложениям подняться
+sleep 2
+# Debian: культура ru-RU работает — ICU на месте
+curl -s -o /dev/null -w 'deb_culture=%{http_code}\n' http://localhost:18091/culture/ru-RU
+# deb_culture=200
+# Debian: часовой пояс Europe/Moscow находится — tzdata на месте
+curl -s -G -o /dev/null -w 'deb_tz=%{http_code}\n' --data-urlencode 'id=Europe/Moscow' http://localhost:18091/tz
+# deb_tz=200
+# Alpine: культура ru-RU недоступна — invariant-режим
+curl -s -o /dev/null -w 'alp_culture=%{http_code}\n' http://localhost:18092/culture/ru-RU
+# alp_culture=500
+# Alpine: часовой пояс не найден — нет zoneinfo
+curl -s -G -o /dev/null -w 'alp_tz=%{http_code}\n' --data-urlencode 'id=Europe/Moscow' http://localhost:18092/tz
+# alp_tz=500
+# Chiseled: те же две ошибки
+curl -s -o /dev/null -w 'ch_culture=%{http_code}\n' http://localhost:18093/culture/ru-RU
+# ch_culture=500
+curl -s -G -o /dev/null -w 'ch_tz=%{http_code}\n' --data-urlencode 'id=Europe/Moscow' http://localhost:18093/tz
+# ch_tz=500
+# Смотрим точный тип ошибки chiseled на культуре
+curl -s http://localhost:18093/culture/ru-RU | grep -o '"error":"[^"]*"'
+# "error":"CultureNotFoundException"
+# И точный тип ошибки chiseled на часовом поясе
+curl -s -G --data-urlencode 'id=Europe/Moscow' http://localhost:18093/tz | grep -o '"error":"[^"]*"'
+# "error":"TimeZoneNotFoundException"
+# Удаляем контейнеры
+docker rm -f dk14-deb dk14-alp dk14-ch &gt;/dev/null</code></pre>
+    </div>
+    <p>Попробуем «включить» полноценную глобализацию на chiseled — выключить invariant. Без ICU процесс
+      падает ещё до старта Kestrel:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Выключаем invariant на chiseled: падаем из-за отсутствия ICU (код 139)
+timeout 10 docker run --rm -e DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false dk14-chiseled &gt; /tmp/dk14inv.log 2&gt;&amp;1; echo rc=$?
+# rc=139
+# Показываем первую строку ошибки
+head -n 1 /tmp/dk14inv.log
+# Process terminated. Couldn't find a valid ICU package installed on the system. Please install libicu (or icu-libs) using your package manager and try again. Alternatively you can set the configuration flag System.Globalization.Invariant to true if you want to run with no globalization support. Please see https://aka.ms/dotnet-missing-libicu for more information.</code></pre>
+    </div>
+
+    <p>Это же происходит и в <code>aspnet:8.0-alpine</code>: ICU там нет, хотя <code>apk</code> есть;
+      в <code>aspnet:8.0</code> (Debian) ICU и <code>tzdata</code> есть, поэтому культура и часовой пояс
+      работают без дополнительных установок. Что делать, если нужны культуры и/или часовые пояса:</p>
+    <div class="codewrap">
+      <pre><code class="language-dockerfile"># Вариант 1: alpine + tzdata — часовые пояса работают, культура остаётся invariant
+FROM mcr.microsoft.com/dotnet/aspnet:8.0-alpine
+# Рабочая папка и файлы приложения
+WORKDIR /app
+COPY --chown=$APP_UID:$APP_UID publish/ .
+# tzdata ставим на этапе сборки от root
+USER root
+RUN apk add --no-cache tzdata
+# Возвращаем непривилегированного пользователя
+USER $APP_UID
+# Запускаем приложение
+ENTRYPOINT ["dotnet", "Dk14Probe.dll"]</code></pre>
+    </div>
+    <p>После установки <code>tzdata</code> поиск <code>Europe/Moscow</code> возвращает 200
+      (<code>display</code> — <code>(UTC+03:00) Europe/Moscow</code>), а <code>/culture/ru-RU</code> всё
+      ещё 500: для культур нужны ICU и выключенный invariant. Второй вариант:</p>
+    <div class="codewrap">
+      <pre><code class="language-dockerfile"># Вариант 2: alpine + ICU + tzdata и принудительно выключенный invariant
+FROM mcr.microsoft.com/dotnet/aspnet:8.0-alpine
+# Рабочая папка и файлы приложения
+WORKDIR /app
+COPY --chown=$APP_UID:$APP_UID publish/ .
+# Ставим ICU и tzdata на этапе сборки
+USER root
+RUN apk add --no-cache tzdata icu-libs
+# Возвращаем пользователя приложения
+USER $APP_UID
+# Без этой переменной останется invariant из базового образа
+ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false
+# Запускаем приложение
+ENTRYPOINT ["dotnet", "Dk14Probe.dll"]</code></pre>
+    </div>
+    <p>Проверено на собранном так образе: <code>/culture/ru-RU</code> отвечает 200
+      (<code>"display":"Russian (Russia)"</code>), <code>/tz?id=Europe/Moscow</code> — 200
+      (<code>"display":"(UTC+03:00) Moscow Time"</code>). В chiseled поставить пакеты нельзя — там выбор
+      только между invariant-режимом и другим базовым образом с ICU/tzdata (например, Debian
+      <code>aspnet:8.0</code>, где оба работают из коробки).</p>
+    <div class="box warn">
+      <span class="t">Что ломается и как это заметить</span>
+      <p>Признаки проблемы с глобализацией в минимальном образе: <code>CultureInfo.GetCultureInfo("ru-RU")</code>
+        бросает <code>CultureNotFoundException</code> («Only the invariant culture is supported in
+        globalization-invariant mode»), <code>TimeZoneInfo.FindSystemTimeZoneById("Europe/Moscow")</code> —
+        <code>TimeZoneNotFoundException</code>, а установка <code>DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false</code>
+        без ICU завершает процесс с сообщением «Couldn't find a valid ICU package» и кодом 139. Проверяйте
+        это тестом (как <code>/culture</code> и <code>/tz</code> здесь) до выкладки, а не в проде; в
+        chiseled вдобавок нет shell, поэтому <code>docker exec</code> для отладки не поможет — только
+        логи и HTTP-проверки.</p>
+    </div>
+
+    <h2>Trimming и Native AOT: размер против рефлексии</h2>
+    <p>Посмотрим, сколько весит одно и то же минимальное консольное приложение при трёх способах
+      публикации. Замеры — на локальном SDK 8.0.132, RID <code>linux-musl-x64</code>, размеры — вывод
+      <code>du -sk</code> (килобайты):</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># 1) Framework-dependent: только dll приложения, рантайм берётся из базового образа
+dotnet publish -c Release -o publish-fd
+# 4 секунды; 108 KB
+# 2) Self-contained: рантайм копируется рядом с приложением, без тримминга
+dotnet publish -c Release -r linux-musl-x64 --self-contained true -o publish-sc
+# 4 секунды; 72692 KB (~71 MiB)
+# 3) Self-contained + trimming: триммер удаляет неиспользуемые сборки
+dotnet publish -c Release -r linux-musl-x64 --self-contained true -p:PublishTrimmed=true -o publish-trim
+# первый запуск 43 с (37.7 с занял restore), повторный — 9 с; 20332 KB (~20 MiB)
+# Смотрим размеры трёх папок
+du -sk publish-fd publish-sc publish-trim
+# 108     publish-fd
+# 72692   publish-sc
+# 20332   publish-trim</code></pre>
+    </div>
+    <table>
+      <thead><tr><th>Публикация</th><th>Размер</th><th>Время</th><th>Что внутри</th></tr></thead>
+      <tbody>
+        <tr><td>framework-dependent</td><td>108 KB</td><td>4 с</td><td>только dll и json приложения;
+          рантайм — из <code>aspnet</code>/<code>aspnet:alpine</code></td></tr>
+        <tr><td>self-contained</td><td>72 692 KB</td><td>4 с</td><td>рантайм .NET целиком, без тримминга</td></tr>
+        <tr><td>self-contained + trimmed</td><td>20 332 KB</td><td>43 с (повторно 9 с)</td><td>рантайм
+          без неиспользуемых сборок; экономия 52 360 KB относительно self-contained</td></tr>
+      </tbody>
+    </table>
+    <p>Тримминг экономит размер, но не видит рефлексию. Проверим на приложении, которое сериализует
+      объект через reflection-based <code>JsonSerializer.Serialize</code>. При публикации с
+      <code>PublishTrimmed=true</code> триммер выдаёт предупреждение <code>IL2026</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Публикуем trimmed-версию приложения с рефлексией и смотрим предупреждения
+dotnet publish -c Release -r linux-musl-x64 --self-contained true -p:PublishTrimmed=true -o publish-trim
+# warning IL2026: Using member 'System.Text.Json.JsonSerializer.Serialize&lt;TValue&gt;(TValue, JsonSerializerOptions)'
+# which has 'RequiresUnreferencedCodeAttribute' can break functionality when trimming application code...
+# Запускаем trimmed-бинарник в aspnet:8.0-alpine
+docker run --rm -v /tmp/dk14refl/publish-trim:/app --entrypoint /app/ReflProbe mcr.microsoft.com/dotnet/aspnet:8.0-alpine
+# Unhandled exception. System.InvalidOperationException: Reflection-based serialization has been
+# disabled for this application. Either use the source generator APIs or explicitly configure the
+# 'JsonSerializerOptions.TypeInfoResolver' property.
+# (процесс завершился с кодом 139)</code></pre>
+    </div>
+    <p>Исправление — source-generated метаданные: <code>JsonSerializerContext</code> с атрибутом
+      <code>[JsonSerializable(typeof(Person))]</code>. В том же прогоне такой вариант собрался с
+      <code>0</code> предупреждениями <code>IL</code> и вывел
+      <code>{"Name":"Alex","Age":42}</code>; размер trimmed-сборки — 20 584 KB. Если в проекте есть
+      EF Core и другие библиотеки с рефлексией, смотрите их предупреждения триммера и проверяйте сценарии
+      отдельно: в нашем стенде EF Core не подключался.</p>
+
+    <p>У trimmed self-contained бинарника есть ещё одна зависимость — нативные библиотеки. Проверим его
+      в <code>aspnet:8.0-alpine</code> и в чистом <code>alpine:3.20</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># В aspnet:8.0-alpine есть libstdc++ и libgcc — trimmed-бинарник запускается
+docker run --rm -v /tmp/dk14aot/publish-trim:/app --entrypoint /app/AotProbe mcr.microsoft.com/dotnet/aspnet:8.0-alpine
+# hello from 8.0.32 on Unix 7.0.0.48
+# В чистом alpine:3.20 этих библиотек нет — ошибка загрузки
+docker run --rm -v /tmp/dk14aot/publish-trim:/app --entrypoint /app/AotProbe alpine:3.20
+# Error loading shared library libstdc++.so.6: No such file or directory (needed by /app/AotProbe)</code></pre>
+    </div>
+    <p>Обратите внимание на версию в выводе: self-contained принёс свой рантайм 8.0.32, а не рантайм
+      базового образа (<code>aspnet:8.0-alpine</code> содержит 8.0.34). Framework-dependent сборка
+      использует рантайм образа, self-contained — тот, что положил publish. Это ещё одна причина
+      фиксировать версии и проверять, что именно уехало в прод.</p>
+    <p>Native AOT — следующий шаг после trimming: вместо IL-сборок компилятор создаёт один нативный
+      бинарник без JIT. Команда публикации выглядит так:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Публикация Native AOT (в этом окружении не выполнялась)
+dotnet publish -c Release -r linux-musl-x64 -p:PublishAot=true -o publish-aot
+# Требуется clang и zlib-dev; локально clang отсутствует,
+# а apk add clang build-base zlib-dev в sdk:8.0-alpine не завершился за отведённое время</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Native AOT в этом прогоне не проверен — и вот почему</span>
+      <p>В окружении нет <code>clang</code> (есть только <code>gcc</code>), а установка
+        <code>clang</code> и <code>zlib-dev</code> в контейнере <code>sdk:8.0-alpine</code> не успела
+        завершиться; локальный <code>dotnet publish -p:PublishAot=true</code> не прошёл restore за 60
+        секунд. Поэтому цифр размера и памяти для AOT в главе нет — только проверенные числа trimming.
+        Если соберётесь на AOT, проверьте на своём проекте: AOT делает статический анализ и вырезает
+        код, поэтому рефлексия, динамическая загрузка сборок и часть библиотек (в том числе EF Core и
+        сериализаторы) требуют отдельных настроек и тестов; зато исчезают JIT и лишние IL-сборки, а
+        сборка обычно занимает заметно больше времени.</p>
+    </div>
+    <div class="box note">
+      <span class="t">Trimming — компромисс, а не бесплатная экономия</span>
+      <p>Цена тримминга: предупреждения <code>IL2026</code> при рефлексии, падение
+        reflection-based <code>System.Text.Json</code> (лечится <code>JsonSerializerContext</code>),
+        нативные зависимости (нужны <code>libstdc++</code>/<code>libgcc</code> в базовом образе) и рост
+        времени сборки: у нас 4 с → 9 с повторно (43 с с первой загрузкой runtime pack). Для
+        framework-dependent консольного hello-world выигрыш в размере вообще не нужен: 108 KB против
+        20 332 KB trimmed, если рантайм уже есть в образе.</p>
+    </div>
+
+    <h2>Безопасность рантайма: non-root, <code>--read-only</code>, <code>--cap-drop ALL</code>, <code>no-new-privileges</code></h2>
+    <p>Базовые <code>aspnet:8.0</code> и <code>aspnet:8.0-alpine</code> по умолчанию работают от root
+      (<code>User=</code> пуст), поэтому <code>USER $APP_UID</code> в Dockerfile обязателен. В
+      <code>chiseled</code> уже <code>User=1654</code>. Дальше — что даёт запуск с дополнительными
+      ограничениями. Сначала посмотрим на capabilities и <code>NoNewPrivs</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># По умолчанию Docker даёт контейнеру capabilities и NoNewPrivs=0
+docker run --rm alpine:3.20 sh -c 'grep CapEff /proc/self/status; grep NoNewPrivs /proc/self/status'
+# CapEff: 00000000a80425fb
+# NoNewPrivs: 0
+# С --cap-drop ALL эффективные capabilities обнуляются
+docker run --rm --cap-drop ALL alpine:3.20 sh -c 'grep CapEff /proc/self/status'
+# CapEff: 0000000000000000
+# С no-new-privileges:true процесс не может получить новые привилегии
+docker run --rm --security-opt no-new-privileges:true alpine:3.20 sh -c 'grep NoNewPrivs /proc/self/status'
+# NoNewPrivs: 1</code></pre>
+    </div>
+    <p>Теперь применим всё к нашему приложению: <code>--read-only</code>, <code>--cap-drop ALL</code>,
+      <code>no-new-privileges:true</code>, плюс <code>--tmpfs /tmp</code>. Сначала — без <code>/tmp</code>,
+      чтобы увидеть, что происходит с записью:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем приложение с read-only, без caps и с no-new-privileges (без tmpfs)
+docker run -d --name dk14-ro1 --read-only --cap-drop ALL --security-opt no-new-privileges:true -p 18097:8080 dk14-alpine &gt;/dev/null
+# Даём приложению подняться и проверяем, что оно отвечает
+sleep 2
+# Корневой запрос должен вернуть 200 даже с read-only и без capabilities
+curl -s -o /dev/null -w 'http=%{http_code}\n' http://localhost:18097/
+# http=200
+# Проверяем запись в /app и /tmp: оба не пишутся, потому что rootfs read-only
+curl -s http://localhost:18097/write/x
+# {"/app":"IOException","/tmp":"IOException"}
+# Теперь добавляем tmpfs на /tmp — временная запись работает
+docker run -d --name dk14-ro2 --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true -p 18098:8080 dk14-alpine &gt;/dev/null
+# Даём приложению подняться
+sleep 2
+# Смотрим результат записи: /app по-прежнему только для чтения, /tmp — на tmpfs
+curl -s http://localhost:18098/write/x
+# {"/app":"IOException","/tmp":"ok"}
+# Проверяем фактические флаги контейнера
+docker inspect --format 'Readonly={{.HostConfig.ReadonlyRootfs}} CapDrop={{json .HostConfig.CapDrop}} SecOpt={{json .HostConfig.SecurityOpt}} Tmpfs={{json .HostConfig.Tmpfs}}' dk14-ro2
+# Readonly=true CapDrop=["ALL"] SecOpt=["no-new-privileges:true"] Tmpfs={"/tmp":""}
+# Удаляем оба контейнера
+docker rm -f dk14-ro1 dk14-ro2 &gt;/dev/null</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t"><code>--read-only</code> — не «всё сломается», но проверьте запись</span>
+      <p>В прогоне приложение с <code>--read-only</code> стартует и отвечает 200: ему не нужен writable
+        rootfs, пока оно не пытается писать на диск. Но <code>/app</code> и <code>/tmp</code> стали
+        read-only — запись вернула <code>IOException</code>; добавление <code>--tmpfs /tmp</code> лечит
+        временные файлы. Если приложению нужны данные на диске (загрузки, ключи DataProtection,
+        логи), монтируйте том в конкретную папку (глава 9), а не отключайте <code>--read-only</code>.
+        В <code>chiseled</code> тот же набор флагов работает: в прогоне
+        <code>--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true</code> дал
+        <code>HTTP 200</code>, <code>User=1654</code>, <code>Readonly=true</code>,
+        <code>CapDrop=["ALL"]</code>.</p>
+    </div>
+    <p><code>no-new-privileges:true</code> выставляет <code>NoNewPrivs: 1</code> (в прогоне без флага —
+      <code>0</code>), а <code>--cap-drop ALL</code> обнуляет <code>CapEff</code> (в прогоне:
+      <code>00000000a80425fb</code> → <code>0000000000000000</code>). Приложению на 8080 capabilities
+      не нужны — оно работает и с нулём. Отдельно про <code>sshd</code>: в рантайм-образе его нет, и
+      ставить его внутрь контейнера не нужно:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Проверяем отсутствие sshd в рантайм-образе
+docker run --rm --entrypoint sh mcr.microsoft.com/dotnet/aspnet:8.0-alpine -c 'which sshd; echo exit=$?'
+# exit=1</code></pre>
+    </div>
+    <p>Отладка — через <code>docker logs</code>, <code>docker exec</code> с нужными инструментами
+      (в alpine они есть, в chiseled shell нет) и эфемерные debug-контейнеры оркестратора (глава 16), а
+      не через SSH-демон внутри образа: он добавляет процесс, порт, ключи и обновления, которых в
+      контейнере быть не должно. Для запуска проверенной конфигурации в Dockerfile достаточно
+      <code>USER $APP_UID</code>, а <code>--read-only</code>/<code>--cap-drop ALL</code>/
+      <code>no-new-privileges</code> задаются при запуске (или в оркестраторе).</p>
+
+    <h2>Сканирование: <code>trivy</code>, <code>docker scout</code></h2>
+    <p>Сканеры уязвимостей читают слои образа и сверяют пакеты с базой уязвимостей. В этом окружении
+      проверка сканера упёрлась в сеть: <code>trivy</code> 0.77.0 не смог скачать базу (mirror.gcr.io —
+      таймаут 180 с, ghcr.io — <code>DENIED</code>), а плагина <code>docker scout</code> нет
+      (<code>docker: unknown command: docker scout</code>). Ниже — команды для запуска там, где доступ к
+      базе есть, и что делать с отчётом; числовых результатов сканирования в этой главе нет, потому что
+      отчёт в нашем прогоне не получен.</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Версия Trivy, которой пытались сканировать образ
+docker run --rm aquasec/trivy:latest --version
+# Version: 0.77.0
+# Сканируем aspnet:8.0-alpine: только HIGH и CRITICAL, без прогресс-бара
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image --severity HIGH,CRITICAL --no-progress mcr.microsoft.com/dotnet/aspnet:8.0-alpine
+# В нашем окружении: FATAL ... failed to download vulnerability DB ... context canceled
+# (mirror.gcr.io — таймаут, ghcr.io — DENIED; отчёт не получен)
+# Альтернатива, если установлен Docker Scout (здесь команда недоступна)
+docker scout cves mcr.microsoft.com/dotnet/aspnet:8.0-alpine</code></pre>
+    </div>
+    <p>Как читать отчёт и что делать:</p>
+    <ul>
+      <li><strong>Смотрите на <code>Severity</code>, <code>Installed Version</code> и <code>Fixed
+        Version</code>.</strong> Если <code>Fixed Version</code> указана — обновляйте базовый образ
+        (новый тег/digest) и пересобирайте свой; патчить контейнер вручную в проде нельзя. После
+        пересборки прогоняйте сканирование снова.</li>
+      <li><strong>Уязвимость в базовом слое — это ответственность вашего образа.</strong> Она
+        приходит из Debian/Alpine/Ubuntu-пакетов базового образа; обновление базового образа до
+        актуального digest обычно закрывает большинство таких находок (дисциплина версий — ниже).</li>
+      <li><strong>Фикса нет — оценивайте риск.</strong> Есть ли пакет в вашем образе вообще (chiseled
+        и alpine меньше — в них меньше пакетов), достижим ли он из приложения, можно ли убрать
+        компонент или ограничить сеть/процесс; не игнорируйте находку только потому, что сканер
+        «не критичен».</li>
+      <li><strong>Сканируйте в CI и на своей сборке, а не только на базовом образе.</strong> Свой слой
+        тоже может принести пакеты; порог (<code>--severity HIGH,CRITICAL</code>) и падение пайплайна
+        выбирайте по политике, но результат сканирования должен быть виден до выкатки.</li>
+      <li><strong>Проверяйте и минимальные образы.</strong> У chiseled/alpine меньше пакетов, но это не
+        отменяет сканирование: база уязвимостей и там обновляется, а ваш слой добавляет зависимости.</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Сканер не работает без базы уязвимостей</span>
+      <p>В нашем прогоне Trivy не смог скачать базу (сеть), а <code>docker scout</code> не установлен —
+        поэтому отчёта нет. Это не повод пропускать сканирование: в CI нужен доступ к базе (или
+        зеркало/офлайн-база), иначе шаг сканирования будет либо падать, либо молча пропускаться.
+        Команда <code>docker scout cves …</code> в нашем окружении не проверена — приведена как
+        альтернатива для среды, где плагин есть.</p>
+    </div>
+
+    <h2>Дисциплина версий: тег и digest</h2>
+    <p>Тег <code>8.0-alpine</code> — подвижная ссылка: когда в MCR выходит обновление, тот же тег
+      указывает на новый образ. Digest фиксирует конкретный манифест. Посмотрим digest нашего образа и
+      закрепим его в Dockerfile:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Показываем digest образа aspnet:8.0-alpine
+docker image inspect mcr.microsoft.com/dotnet/aspnet:8.0-alpine --format '{{join .RepoDigests " "}}'
+# mcr.microsoft.com/dotnet/aspnet@sha256:862a092806bace0c5219879fdbc42da770ac4975a35499ecadc9ede79a21d244</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-dockerfile"># Фиксируем и тег, и digest: тег читается человеком, digest даёт точную версию
+FROM mcr.microsoft.com/dotnet/aspnet:8.0-alpine@sha256:862a092806bace0c5219879fdbc42da770ac4975a35499ecadc9ede79a21d244
+# Рабочая папка и файлы приложения
+WORKDIR /app
+COPY --chown=$APP_UID:$APP_UID publish/ .
+# Непривилегированный пользователь
+USER $APP_UID
+# Запуск приложения
+ENTRYPOINT ["dotnet", "Dk14Probe.dll"]</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Собираем образ с закреплённым digest — сборка проходит
+docker build -f Dockerfile.pinned -t dk14-pinned .
+# (сборка завершилась успешно)</code></pre>
+    </div>
+    <p>Порядок обновления: <code>docker pull mcr.microsoft.com/dotnet/aspnet:8.0-alpine</code> →
+      <code>docker image inspect --format '{{join .RepoDigests " "}}' …</code> → новый digest в Dockerfile →
+      сборка → сканирование → тесты → коммит. Так обновление базового образа становится осознанным
+      изменением в репозитории, а не неожиданностью на следующей сборке; в CI полезно собирать с
+      <code>--pull</code> только на шаге проверки обновлений, а прод собирать из закреплённого digest.
+      Если закрепить только тег, воспроизводимость теряется; если закрепить только digest без тега —
+      непонятно, какая это версия .NET. Пишите оба.</p>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем chiseled отличается от alpine и что в нём ломается?»</strong> — в chiseled нет
+        shell и пакетного менеджера, пользователь уже 1654, но по умолчанию включён
+        <code>DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=true</code> и нет ICU/tzdata: культуры дают
+        <code>CultureNotFoundException</code>, часовые пояса — <code>TimeZoneNotFoundException</code>;
+        по размеру в нашем прогоне 163 MB против 160 MB у alpine.</li>
+      <li><strong>«Что даёт trimming и почему он конфликтует с рефлексией?»</strong> — trimmed
+        self-contained уменьшился с 72 692 KB до 20 332 KB, но на reflection-based
+        <code>JsonSerializer.Serialize</code> триммер выдал <code>IL2026</code>, а trimmed-бинарник в
+        рантайме упал с «Reflection-based serialization has been disabled»; лечится
+        <code>JsonSerializerContext</code> (0 предупреждений <code>IL</code>).</li>
+      <li><strong>«Зачем <code>--read-only</code>, <code>--cap-drop ALL</code> и
+        <code>no-new-privileges</code>?»</strong> — read-only не даёт писать в rootfs (в прогоне
+        <code>/app</code> и <code>/tmp</code> вернули <code>IOException</code>), <code>--cap-drop
+        ALL</code> обнуляет <code>CapEff</code> (<code>00000000a80425fb</code> →
+        <code>0000000000000000</code>), а <code>no-new-privileges</code> выставляет
+        <code>NoNewPrivs: 1</code>; для <code>/tmp</code> добавляют <code>--tmpfs /tmp</code>.</li>
+      <li><strong>«Чем тег отличается от digest и что закреплять в Dockerfile?»</strong> — тег
+        <code>8.0-alpine</code> может переехать на новый образ, digest фиксирует конкретный манифест;
+        пишут оба: <code>aspnet:8.0-alpine@sha256:…</code>, а обновление digest — осознанное
+        изменение в репозитории с пересборкой и сканированием.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Сервис на chiseled: <code>/culture/ru-RU</code> отвечает 500
+        <code>CultureNotFoundException</code>, <code>/tz?id=Europe/Moscow</code> — 500
+        <code>TimeZoneNotFoundException</code>. Что произошло и что сделаете?»</strong>
+        <span class="tag lead">Middle</span> — в образе invariant-режим и нет ICU/tzdata; проверить
+        <code>DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=true</code> в <code>docker image inspect</code>;
+        если культуры/пояса нужны — alpine с
+        <code>apk add tzdata icu-libs</code> и <code>INVARIANT=false</code> (проверено: оба ответа 200)
+        либо Debian <code>aspnet:8.0</code>, где оба работают из коробки; в chiseled пакеты не
+        поставить; проверить тестом до выкатки.
+        <br><em>Добивка:</em> «Почему при этом <code>/</code> и обычные запросы отвечают 200?» —
+        базовому HTTP-обработчику культура и часовой пояс не нужны; ошибка возникает только при
+        обращении к ICU/zoneinfo.</li>
+      <li><strong>«Запустили сервис с <code>--read-only --cap-drop ALL --security-opt
+        no-new-privileges:true</code>. Он отвечает 200, но запись в <code>/tmp</code> даёт
+        <code>IOException</code>. Что делать?»</strong> <span class="tag lead">Middle</span> —
+        rootfs стал read-only, это ожидаемо; добавить <code>--tmpfs /tmp</code> (проверено:
+        <code>{"/tmp":"ok"}</code>) или том для постоянных данных, не отключать <code>--read-only</code>;
+        <code>docker inspect</code> подтверждает <code>Readonly=true</code>,
+        <code>CapDrop=["ALL"]</code>.
+        <br><em>Добивка:</em> «Почему <code>--cap-drop ALL</code> не сломал приложение на порту
+        8080?» — для высокого порта capabilities не нужны; в прогоне приложение работало с
+        <code>CapEff=0000000000000000</code>.</li>
+      <li><strong>«Self-contained trimmed-бинарник (20 MB) в <code>alpine:3.20</code> падает с
+        <code>Error loading shared library libstdc++.so.6</code>, а в <code>aspnet:8.0-alpine</code>
+        работает. Почему и что выберете?»</strong> <span class="tag core">Senior</span> — trimmed
+        бинарник зависит от нативных библиотек; в <code>aspnet:8.0-alpine</code> есть
+        <code>libstdc++</code> и <code>libgcc</code>, в чистом alpine их нет; выбирайте базовый образ
+        с нужными библиотеками или ставьте их в образ; framework-dependent сборка вообще использует
+        рантайм образа, а self-contained несёт свой (в прогоне — 8.0.32 против 8.0.34 в образе).
+        <br><em>Добивка:</em> «Что ещё может сломать trimming, кроме нативных библиотек?» —
+        рефлексию: предупреждения <code>IL2026</code> и отключённая reflection-сериализация JSON
+        (проверено падением), библиотеки вроде EF Core требуют отдельной проверки, время сборки
+        выросло с 4 до 43 с на первый запуск (9 с повторно).</li>
+      <li><strong>«В CI Trivy не может скачать базу уязвимостей, а <code>docker scout</code> не
+        установлен. Как не остаться без сканирования?»</strong> <span class="tag core">Senior</span> —
+        сканирование — обязательный шаг, а не украшение: обеспечить доступ к базе (зеркало,
+        офлайн-база, сеть для CI), иначе шаг будет падать или молча пропускаться; обновлять базовый
+        образ по digest и пересобирать; смотреть <code>Fixed Version</code>, а при её отсутствии —
+        оценивать наличие пакета, достижимость и уменьшать поверхность (chiseled/alpine).
+        <br><em>Добивка:</em> «Уязвимость в базовом слое, <code>Fixed Version</code> пуст — ваши
+        действия?» — проверить, есть ли пакет в образе и достижим ли он, убрать компонент/взять
+        минимальный образ, ограничить сеть и процесс, зафиксировать риск и ждать обновление вендора,
+        повторять сканирование после обновления digest.</li>
+    </ol>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
       <ul>
-        <li>Сколько весят варианты: <code>sdk</code>, <code>aspnet</code>, <code>aspnet:alpine</code>,
-          <code>chiseled</code> — и что внутри каждого.</li>
-        <li>Chiseled/distroless: нет шелла и пакетного менеджера, нужен
-          <code>InvariantGlobalization</code> и <code>tzdata</code> — что ломается и как это
-          заметить.</li>
-        <li>Trimming и Native AOT: экономия размера и памяти против рефлексии, EF Core и времени
-          сборки.</li>
-        <li>Безопасность рантайма: non-root, <code>--read-only</code>, <code>--cap-drop ALL</code>,
-          <code>no-new-privileges</code>, отказ от <code>sshd</code> внутри образа.</li>
-        <li>Сканирование: <code>trivy</code>, <code>docker scout</code>, как читать отчёт и что делать
-          с уязвимостями базового образа.</li>
-        <li>Дисциплина версий: фиксированный тег и digest, регулярное обновление базовых образов.</li>
+        <li><strong>Размеры (Docker 29.9.3, linux/amd64):</strong> <code>sdk:8.0-alpine</code> — 1.03 GB;
+          <code>aspnet:8.0</code> (Debian) — 322 MB; <code>aspnet:8.0-alpine</code> — 160 MB;
+          <code>aspnet:8.0-noble-chiseled</code> — 163 MB. Chiseled не меньше alpine, он без shell,
+          <code>apk</code> и с <code>User=1654</code> по умолчанию.</li>
+        <li><strong>Глобализация в минимальных образах:</strong> alpine и chiseled несут
+          <code>DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=true</code> и не имеют ICU/tzdata; культуры дают
+          <code>CultureNotFoundException</code>, часовые пояса — <code>TimeZoneNotFoundException</code>.
+          Debian <code>aspnet:8.0</code> работает из коробки; в alpine лечится
+          <code>apk add --no-cache tzdata icu-libs</code> + <code>INVARIANT=false</code>; в chiseled
+          пакетов не поставить. <code>INVARIANT=false</code> без ICU — падение с кодом 139.</li>
+        <li><strong>Trimming:</strong> self-contained 72 692 KB → trimmed 20 332 KB; сборка 4 с → 43 с
+          (37.7 с restore), повторно 9 с. Рефлексия даёт <code>IL2026</code>, а reflection-JSON падает с
+          «Reflection-based serialization has been disabled»; <code>JsonSerializerContext</code> — 0
+          предупреждений <code>IL</code> и рабочий вывод. Trimmed-бинарник требует
+          <code>libstdc++</code>/<code>libgcc</code>: в <code>aspnet:8.0-alpine</code> они есть, в чистом
+          <code>alpine:3.20</code> — нет. Native AOT в этом окружении не проверен (нет <code>clang</code>,
+          сеть не дала установить/восстановить ILCompiler) — цифр AOT нет.</li>
+        <li><strong>Безопасность:</strong> <code>aspnet:8.0</code> и alpine по умолчанию root — нужен
+          <code>USER $APP_UID</code>; <code>--cap-drop ALL</code> превращает <code>CapEff</code>
+          <code>00000000a80425fb</code> в <code>0000000000000000</code>;
+          <code>no-new-privileges</code> даёт <code>NoNewPrivs: 1</code>; <code>--read-only</code> ломает
+          запись в <code>/app</code>/<code>/tmp</code> (<code>IOException</code>), лечится
+          <code>--tmpfs /tmp</code>; chiseled с полным набором флагов отвечает 200; <code>sshd</code> в
+          образе нет.</li>
+        <li><strong>Сканеры:</strong> Trivy 0.77.0 в нашем окружении не скачал базу
+          (mirror.gcr.io — таймаут, ghcr.io — DENIED), <code>docker scout</code> не установлен — отчёта
+          нет. В CI обеспечьте базу/зеркало; смотрите <code>Severity</code>,
+          <code>Installed Version</code>, <code>Fixed Version</code>; обновляйте базовый образ по
+          digest и пересобирайте, а не патчьте контейнер вручную.</li>
+        <li><strong>Версии:</strong> тег <code>8.0-alpine</code> подвижен, digest фиксирует манифест;
+          пишите <code>FROM aspnet:8.0-alpine@sha256:862a0928…</code> (сборка с этим digest проверена).
+          Обновление — осознанное изменение: pull → новый digest → сборка → скан → тесты → коммит.</li>
       </ul>
     </div>
     <div class="pager">
@@ -43,5 +580,6 @@
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>
