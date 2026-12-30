@@ -16,22 +16,381 @@
   <div class="chapter">
     <div class="part">Docker · Часть IV · Поставка и практика</div>
     <h1>Глава 17. Как отвечать на интервью по Docker</h1>
-    <p class="sublead">Двадцать вопросов с короткими ответами и структура ответа</p>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Вы говорите, что контейнер — это процесс. Тогда почему .NET-сервис
+        в нём падает с кодом 137, а образ на 160 МБ оказывается меньше, чем «обычный» на 322 МБ?
+        Объясните механизм и назовите цену решения».</p>
+      <p><strong>Фокус ответа:</strong> Показать связку «namespaces + cgroups + слои»: процесс видит
+        своё окружение, лимиты задаёт cgroup (<code>--memory</code> 256 МиБ → куча GC 192 МиБ, OOM —
+        <code>OOMKilled=true 137</code>), а размер образа — производная от базового слоя и содержимого
+        (Debian <code>aspnet:8.0</code> — 322 МБ против <code>aspnet:8.0-alpine</code> — 160 МБ).
+        <em>(Антипаттерн, на котором сыплются: «контейнер — маленькая виртуалка, поэтому и падает как
+        виртуалка»)</em></p>
+    </div>
+    <p class="sublead">Двадцать вопросов с короткими ответами и структура ответа. Каждая цифра и
+      команда в ответах взяты из проверенных глав 1–16 этой книги; ссылка на главу — в последнем
+      столбце.</p>
     <p><span class="tag core">основная глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>План главы:</p>
+    <h2>Структура ответа: определение → механизм → число и граница → прод → подводные камни</h2>
+    <p>На интервью проверяют не память, а умение объяснить механизм и назвать цену. Один и тот же
+      каркас подходит почти к любому вопросу по Docker:</p>
+    <table>
+      <thead><tr><th>Шаг</th><th>Что сказать</th><th>Пример для «чем контейнер отличается от виртуалки»</th></tr></thead>
+      <tbody>
+        <tr><td>1. Определение</td><td>Одно предложение: о чём речь</td><td>Контейнер — это процесс
+          на хосте, которому ядро показало своё окружение</td></tr>
+        <tr><td>2. Механизм</td><td>Что происходит внутри, по шагам</td><td>Namespaces изолируют
+          pid/net/mnt/uts, cgroups считают и ограничивают CPU и память, overlayfs даёт слоистую ФС;
+          ядро у контейнера общее с хостом</td></tr>
+        <tr><td>3. Число и граница</td><td>Проверяемый факт и где он перестаёт работать</td>
+          <td>У виртуалки своё ядро, поэтому она может загрузить модуль ядра; контейнер не может
+          (в главе 2 <code>uname</code> показал ту же версию ядра <code>6.8.0-45-generic</code>).
+          Цена — зависимость от ядра хоста и Linux-механизмов</td></tr>
+        <tr><td>4. Прод</td><td>Что с этим делают в реальной системе</td><td>Поэтому образ собирают
+          один раз, а на сервере запускают много контейнеров; лимиты задают cgroup, а не «размер
+          виртуалки» (главы 2, 12)</td></tr>
+        <tr><td>5. Подводные камни</td><td>Что чаще всего ломается</td><td>Контейнер видит лимиты
+          cgroup: <code>--memory 256m</code> даёт куче GC 192 МиБ (<code>TotalAvailableMemoryBytes=201326592</code>),
+          а превышение памяти вне кучи заканчивается <code>OOMKilled=true 137</code> (главы 12, 16)</td></tr>
+      </tbody>
+    </table>
+    <div class="box note">
+      <span class="t">Собранный ответ вслух (примерно 40 секунд)</span>
+      <p>«Контейнер — это не мини-виртуалка, а обычный процесс на хосте Linux, которому ядро дало
+        отдельное представление о мире: свои PID (внутри первый процесс — PID 1), своя сеть и свой
+        корень файловой системы. Ядро при этом общее: в главе 2 <code>uname -r</code> внутри и снаружи
+        показал одну версию, и загрузить модуль ядра из контейнера нельзя. Это и есть первое отличие
+        от виртуалки, где своё ядро и своя ОС. Второе — цена и лимиты: ресурсы считают cgroups, и
+        <code>--memory 256m</code> — это потолок, а не резерв; при превышении процесс .NET может получить
+        <code>OutOfMemoryException</code> или процесс убьют с <code>OOMKilled=true</code> и кодом 137.
+        На практике мы собираем образ один раз, а запускаем много контейнеров, поэтому лимиты и способ
+        сборки важнее, чем «размер виртуалки». А главная ловушка для .NET — считать, что
+        <code>--memory</code> задаёт памяти на старте: это только верхний предел». Подробно — главы 2,
+        12 и 16.</p>
+    </div>
+    <div class="box warn">
+      <span class="t">Три привычки, которые ломают ответ</span>
       <ul>
-        <li>Структура ответа: определение → как работает внутри → как применяю в проекте → подводные
-          камни.</li>
-        <li>Базовые вопросы: образ и контейнер, отличие от виртуалки, слои, тег и digest, реестр.</li>
-        <li>Dockerfile: <code>CMD</code> против <code>ENTRYPOINT</code>, <code>COPY</code> против
-          <code>ADD</code>, зачем multi-stage, как работает кэш.</li>
-        <li>Эксплуатация: порты и DNS, тома, переменные и секреты, compose, лимиты памяти, graceful
-          shutdown.</li>
-        <li>.NET-специфика: почему 8080, почему OOMKilled, как влияет GC, как уменьшить образ.</li>
-        <li>Как отвечать про опыт, если Docker использовался мало: что читал, что запускал, что
-          понимаю в устройстве.</li>
+        <li><strong>«Контейнер — это лёгкая виртуалка».</strong> Сразу скажите про общее ядро и
+          namespaces/cgroups; иначе следующий вопрос «что такое cgroup» выявит пустоту.</li>
+        <li><strong>«Код 137 — всегда OOM».</strong> Смотрите <code>docker inspect .State.OOMKilled</code>:
+          <code>137</code> бывает и от <code>docker kill</code>/таймаута <code>docker stop</code>, а
+          управляемая память .NET может упасть с <code>OutOfMemoryException</code> раньше (код 139,
+          <code>OOMKilled=false</code>) — проверено в главах 12 и 16.</li>
+        <li><strong>«Лимит — это резерв».</strong> <code>--memory</code> и <code>--cpus</code> — верхние
+          потолки; для приоритета при дефиците есть <code>--memory-reservation</code> и
+          <code>--cpu-shares</code>, для привязки к ядрам — <code>--cpuset-cpus</code> (глава 2).</li>
+      </ul>
+    </div>
+
+    <h2>Двадцать вопросов: короткие ответы</h2>
+    <p>Формат ответа: механизм → число или граница → что делаю в проекте. В таблицах — по одной
+      закрывающей фразе на вопрос; если нужна вторая, идите по ссылке в главу.</p>
+
+    <h3>Основы: образ, контейнер, слои, реестр</h3>
+    <table>
+      <thead><tr><th>№</th><th>Вопрос</th><th>Короткий ответ</th><th>Глава</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>Образ и контейнер — в чём разница?</td><td>Образ — неизменяемый набор слоёв и
+          настроек; контейнер — запущенный экземпляр образа со своим записываемым слоем и метаданными.
+          После остановки процесс завершён, но объект контейнера остаётся: логи и код выхода целы;
+          удаляет его <code>docker rm</code>, а образ остаётся на месте.</td>
+          <td><a href="dk02-how-container-works.html">2</a>, <a href="dk03-images-layers-registry.html">3</a></td></tr>
+        <tr><td>2</td><td>Чем контейнер отличается от виртуальной машины?</td><td>У контейнера общее с
+          хостом ядро: namespaces изолируют pid/net/mnt/uts, cgroups считают и ограничивают ресурсы,
+          overlayfs даёт слоистую ФС. У виртуалки своё ядро и своя ОС; контейнер не может загрузить
+          модуль ядра (в главе 2 <code>uname</code> внутри и снаружи показал одну версию
+          <code>6.8.0-45-generic</code>).</td>
+          <td><a href="dk02-how-container-works.html">2</a></td></tr>
+        <tr><td>3</td><td>Что такое слои образа и copy-on-write?</td><td>Слои образа только для чтения,
+          сверху — один записываемый слой контейнера; туда попадают только изменения
+          (<code>docker diff</code> показывает <code>A</code>/<code>C</code>/<code>D</code>). Удаление
+          контейнера стирает записываемый слой; данные, которые должны пережить удаление, держат в
+          томе (глава 9).</td><td><a href="dk02-how-container-works.html">2</a>,
+          <a href="dk09-volumes.html">9</a></td></tr>
+        <tr><td>4</td><td>Чем тег отличается от digest?</td><td>Тег — подвижный указатель, digest —
+          хеш конкретного манифеста. В прогоне главы 15 <code>latest</code> переехал с v1
+          (<code>sha256:4c5c006c…</code>) на v2 (<code>sha256:6a11d817…</code>), а запуск по старому
+          digest всё ещё давал v1. В продакшене образ фиксируют digest, откат — на предыдущий digest.</td>
+          <td><a href="dk03-images-layers-registry.html">3</a>, <a href="dk15-delivery-cicd-k8s.html">15</a></td></tr>
+        <tr><td>5</td><td>Зачем реестр и как он работает?</td><td>Реестр — хранилище образов по
+          имени: <code>docker push</code> кладёт слои и теги, <code>docker pull</code> забирает;
+          локальный <code>registry:2</code> в главе 15 принимал
+          <code>localhost:5001/orders-api:sha-e81a79f</code> и отдавал список тегов и digest. Вход в
+          реестр — через <code>docker login</code>/секреты CI, пароль в Dockerfile не пишут.</td>
+          <td><a href="dk03-images-layers-registry.html">3</a>, <a href="dk15-delivery-cicd-k8s.html">15</a></td></tr>
+      </tbody>
+    </table>
+
+    <h3>Dockerfile и сборка</h3>
+    <table>
+      <thead><tr><th>№</th><th>Вопрос</th><th>Короткий ответ</th><th>Глава</th></tr></thead>
+      <tbody>
+        <tr><td>6</td><td><code>CMD</code> против <code>ENTRYPOINT</code> — что выбрать?</td>
+          <td><code>ENTRYPOINT</code> задаёт исполняемый файл («что запускаем»), <code>CMD</code> —
+          аргументы по умолчанию, которые пользователь может переопределить в <code>docker run</code>.
+          Для .NET пишут <code>ENTRYPOINT ["dotnet", "OrdersApi.dll"]</code> в exec-форме: процесс
+          получает SIGTERM напрямую, а не через <code>/bin/sh -c</code>. В shell-форме сигнал идёт
+          оболочке — это ломает graceful shutdown (главы 13, 7).</td>
+          <td><a href="dk05-dockerfile.html">5</a>, <a href="dk07-dotnet-multistage.html">7</a></td></tr>
+        <tr><td>7</td><td><code>COPY</code> против <code>ADD</code>?</td><td><code>COPY</code> просто
+          копирует файлы из контекста — предсказуемо и безопасно; <code>ADD</code> умеет ещё
+          скачивать по URL и распаковывать локальный tar-архив, поэтому для обычных файлов его не
+          берут. Для non-root образа используют <code>COPY --chown=$APP_UID:$APP_UID</code>, чтобы
+          файлы принадлежали пользователю приложения (главы 7, 14).</td>
+          <td><a href="dk05-dockerfile.html">5</a>, <a href="dk07-dotnet-multistage.html">7</a></td></tr>
+        <tr><td>8</td><td>Зачем multi-stage сборка?</td><td>Собираем в <code>sdk</code>-образе (компилятор
+          и SDK), а в финальный образ копируем только <code>publish</code> на базе <code>aspnet</code>:
+          в проде не нужны SDK и исходники. В главе 14 размеры: <code>sdk:8.0-alpine</code> — 1.03 GB,
+          <code>aspnet:8.0-alpine</code> — 160 MB, Debian <code>aspnet:8.0</code> — 322 MB; финальный
+          образ меньше в разы и без инструментов сборки (глава 7).</td>
+          <td><a href="dk07-dotnet-multistage.html">7</a>, <a href="dk14-image-size-security.html">14</a></td></tr>
+        <tr><td>9</td><td>Как работает кэш слоёв и как его не сломать?</td><td>Слой пересобирается,
+          если изменилась инструкция или её входные файлы. Поэтому сначала <code>COPY *.csproj</code> и
+          <code>RUN dotnet restore</code>, потом <code>COPY . .</code> и <code>publish</code>;
+          <code>.dockerignore</code> исключает <code>bin/</code>, <code>obj/</code>,
+          <code>publish/</code>. В CI кэш переносят в реестр: registry cache и inline cache в главе 15
+          дали <code>importing cache manifest</code> и <code>CACHED</code> на повторной сборке.</td>
+          <td><a href="dk06-build-cache.html">6</a>, <a href="dk15-delivery-cicd-k8s.html">15</a></td></tr>
+      </tbody>
+    </table>
+
+    <h3>Эксплуатация: порты, тома, секреты, compose, лимиты, диагностика</h3>
+    <table>
+      <thead><tr><th>№</th><th>Вопрос</th><th>Короткий ответ</th><th>Глава</th></tr></thead>
+      <tbody>
+        <tr><td>10</td><td>Почему контейнер не должен работать от root и как это сделать?</td>
+          <td>Базовые <code>aspnet:8.0</code> и <code>aspnet:8.0-alpine</code> по умолчанию root
+          (<code>User=</code> пуст), а <code>chiseled</code> уже <code>User=1654</code>. В Dockerfile —
+          <code>USER $APP_UID</code> и <code>COPY --chown</code>; при запуске — <code>--read-only</code>
+          (запись в <code>/app</code>/<code>/tmp</code> даёт <code>IOException</code>, лечится
+          <code>--tmpfs /tmp</code>), <code>--cap-drop ALL</code> (<code>CapEff</code> становится
+          <code>0000000000000000</code>), <code>no-new-privileges</code> (<code>NoNewPrivs: 1</code>).
+          <code>sshd</code> в образ не ставят.</td>
+          <td><a href="dk14-image-size-security.html">14</a></td></tr>
+        <tr><td>11</td><td>Как работают порты и DNS в Docker?</td><td><code>-p 18081:8080</code>
+          публикует порт 8080 контейнера на 18081 хоста; <code>localhost</code> внутри контейнера —
+          это сам контейнер, а не хост. Имя соседнего контейнера резолвится в пользовательской сети:
+          <code>getent hosts dk16-web</code> дал <code>172.20.0.2</code> и <code>getent_rc=0</code>, а в
+          default bridge — <code>getent_rc=2</code>. <code>docker port</code> показывает проброс, а не
+          порт, который слушает приложение (nginx слушал 80, проброс 18080→8080 дал curl 000).</td>
+          <td><a href="dk08-network.html">8</a>, <a href="dk16-diagnostics.html">16</a></td></tr>
+        <tr><td>12</td><td>Том (volume) против bind mount — что и когда?</td><td>Именованный том живёт
+          вне контейнера и переживает <code>docker rm</code>; bind mount монтирует каталог хоста и
+          приносит его UID: в прогоне uid 1654 получил <code>Permission denied</code> при записи в
+          каталог хоста uid 1000, а <code>--user 1000</code> записал. В dev удобен bind mount, в проде
+          — том; <code>docker compose down -v</code> удаляет именованные тома (глава 11).</td>
+          <td><a href="dk09-volumes.html">9</a>, <a href="dk11-compose.html">11</a></td></tr>
+        <tr><td>13</td><td>Как передать конфигурацию и секреты?</td><td>Переменные окружения
+          превращаются в <code>IConfiguration</code>; вложенность задают двойным подчёркиванием:
+          <code>ConnectionStrings__Default</code>. В образ секреты не кладут и в Git не коммитят: в
+          compose — <code>env_file</code>/переменные (при этом <code>environment</code> перекрывает
+          <code>env_file</code>), в Kubernetes — <code>Secret</code> + внешний менеджер (Vault, ESO,
+          Sealed Secrets); в проде — секреты CI/CD.</td>
+          <td><a href="dk10-config-secrets.html">10</a>, <a href="dk15-delivery-cicd-k8s.html">15</a></td></tr>
+        <tr><td>14</td><td>Зачем Docker Compose и чем он не является?</td><td>Compose описывает
+          несколько сервисов одной машины: сети, тома, <code>depends_on</code> с
+          <code>condition: service_healthy</code>, healthcheck. Это не оркестратор: он не делает
+          rolling update, автоскейлинг и перезапуск на другом узле; для этого — Kubernetes
+          (глава 15). В нашем прогоне сервис ждал healthcheck базы через
+          <code>condition: service_healthy</code>.</td>
+          <td><a href="dk11-compose.html">11</a>, <a href="dk15-delivery-cicd-k8s.html">15</a></td></tr>
+        <tr><td>15</td><td>Как задать лимиты CPU и памяти и что будет при превышении?</td>
+          <td><code>--memory</code> и <code>--cpus</code> — верхние потолки, а не резерв: в простое
+          контейнер занимает минимум памяти и 0% CPU; превышение CPU притормаживается планировщиком,
+          превышение памяти убивает процесс (<code>OOMKilled=true</code>, код 137). В прогоне
+          <code>--memory 16m</code> и запись 64 МиБ в <code>/dev/shm</code> дали
+          <code>true 137</code>; для приоритета при дефиците есть <code>--memory-reservation</code> и
+          <code>--cpu-shares</code>, для привязки к ядрам — <code>--cpuset-cpus</code>.</td>
+          <td><a href="dk02-how-container-works.html">2</a>, <a href="dk12-dotnet-in-container.html">12</a>,
+          <a href="dk16-diagnostics.html">16</a></td></tr>
+        <tr><td>16</td><td>Контейнер не стартует или упал — с чего начать?</td><td>Порядок:
+          <code>docker ps -a</code> → <code>docker logs</code> → <code>docker inspect .State</code>
+          (<code>ExitCode</code>, <code>OOMKilled</code>, <code>Error</code>) → <code>.Config</code>/
+          <code>.HostConfig</code> → сеть → файлы. Коды: 0 — успех, 1 — ошибка приложения, 127 —
+          нет команды/ENTRYPOINT, 137 — SIGKILL (OOM — <code>OOMKilled=true</code>, иначе
+          <code>false</code>), 143 — SIGTERM; у .NET 139 — исключение, 145 — нет DLL.</td>
+          <td><a href="dk16-diagnostics.html">16</a></td></tr>
+      </tbody>
+    </table>
+
+    <h3>.NET в контейнере: порт, память и GC, остановка, размер образа</h3>
+    <table>
+      <thead><tr><th>№</th><th>Вопрос</th><th>Короткий ответ</th><th>Глава</th></tr></thead>
+      <tbody>
+        <tr><td>17</td><td>Почему .NET 8 в контейнере слушает 8080, а не 80?</td><td>Базовый образ
+          <code>aspnet:8.0-alpine</code> задаёт <code>APP_UID=1654</code> и
+          <code>ASPNETCORE_HTTP_PORTS=8080</code>; Kestrel слушает 8080. <code>ASPNETCORE_URLS</code>
+          перекрывает <code>HTTP_PORTS</code> с предупреждением <code>Overriding HTTP_PORTS…</code>.
+          В нашем Docker uid 1654 смог занять и 80, потому что
+          <code>ip_unprivileged_port_start=0</code>, но полагаться на это не стоит: 8080 — договорённость
+          образа под non-root.</td>
+          <td><a href="dk13-start-stop.html">13</a></td></tr>
+        <tr><td>18</td><td>Почему .NET-контейнер падает с OOMKilled и как на это влияет GC?</td>
+          <td>Память ограничивает cgroup: <code>--memory 256m</code> даёт куче GC 75% —
+          <code>TotalAvailableMemoryBytes=201326592</code> (192 МиБ); <code>--cpus 0.5</code> даёт
+          <code>ProcessorCount=1</code>, <code>--cpus 4</code> — 4. <code>DOTNET_gcServer=1</code>
+          включает Server GC, но при одном CPU <code>IsServerGC=False</code>. Управляемая память может
+          упасть с <code>OutOfMemoryException</code> (139, <code>OOMKilled=false</code>); нативные
+          буферы вне GC-кучи дают <code>OOMKilled=true 137</code> (глава 12).</td>
+          <td><a href="dk12-dotnet-in-container.html">12</a></td></tr>
+        <tr><td>19</td><td>Как проходит graceful shutdown и почему <code>docker stop</code> иногда
+          убивает запрос?</td><td><code>docker stop</code> шлёт SIGTERM: <code>ApplicationStopping</code>,
+          Kestrel перестаёт принимать новое, ждёт текущие запросы. <code>ShutdownTimeout</code> .NET по
+          умолчанию 30 с (<code>ShutdownTimeout=00:00:30</code>), но Docker ждёт <code>-t</code> = 10 с,
+          потом SIGKILL. В прогоне запрос 5 с доработал (<code>curl_http=200</code>, ExitCode 0), а
+          <code>docker stop -t 1</code> и запрос 12 с при обычном <code>stop</code> дали
+          <code>curl_http=000</code> и <code>137</code>; лечится <code>-t</code>/<code>stop_grace_period</code>
+          и readiness.</td>
+          <td><a href="dk13-start-stop.html">13</a></td></tr>
+        <tr><td>20</td><td>Как уменьшить образ .NET и чем за это платят?</td><td>Multi-stage: SDK на
+          сборке, <code>aspnet</code> в финале; базы: <code>sdk:8.0-alpine</code> — 1.03 GB,
+          <code>aspnet:8.0</code> — 322 MB, <code>aspnet:8.0-alpine</code> — 160 MB,
+          <code>chiseled</code> — 163 MB (не меньше alpine, но без shell/apk, <code>User=1654</code>).
+          Chiseled: invariant-режим без ICU/tzdata — культуры и часовые пояса дают
+          <code>CultureNotFoundException</code>/<code>TimeZoneNotFoundException</code>. Trimming:
+          self-contained 72 692 KB → 20 332 KB, но <code>JsonSerializer</code> с рефлексией даёт
+          <code>IL2026</code> и падает (лечится <code>JsonSerializerContext</code>); AOT в книге не
+          проверялся (нет clang).</td>
+          <td><a href="dk14-image-size-security.html">14</a></td></tr>
+      </tbody>
+    </table>
+
+    <h2>Если Docker использовали мало: как ответить честно и по делу</h2>
+    <p>«Я почти не работал с Docker» — слабое начало, но и придумывать прод-опыт нельзя: интервьюер
+      проверит деталями. Работает та же структура из пяти шагов, только вместо «в проде мы…» —
+      «что запускал, что понимаю в устройстве и как быстро проверю на месте»:</p>
+    <ol>
+      <li><strong>Честный факт опыта.</strong> «В продакшене контейнеры под моей ответственностью не
+        эксплуатировал; локально собирал образы, запускал сервисы и разбирал, как устроены namespaces,
+        cgroups и слои». Не преувеличивайте и не извиняйтесь — просто назовите границу.</li>
+      <li><strong>Что именно запускали.</strong> Перечислите реальные действия: писали Dockerfile с
+        multi-stage, запускали <code>docker build</code>/<code>run</code>/<code>logs</code>, поднимали
+        compose с базой, проверяли лимиты памяти или смотрели <code>docker inspect</code> упавшего
+        контейнера. Это проверяемые вещи, о которых можно говорить уверенно.</li>
+      <li><strong>Механизм.</strong> Объясните, <em>почему</em> так работает: общее ядро, namespaces,
+        cgroups, overlayfs; почему <code>--memory</code> — потолок, а не резерв; что такое
+        <code>OOMKilled=true</code> и почему <code>137</code> бывает и без OOM (главы 2, 12, 16). Это
+        отличает «запускал по инструкции» от «понимаю».</li>
+      <li><strong>Что не делали — и как бы проверили.</strong> «В Kubernetes не деплоил; знаю, что
+        Deployment/Service/Ingress/probes/HPA описаны в манифестах, а деплой по digest — в главе 15;
+        если бы пришлось, начал бы с манифеста и проверки readiness». Честное «не делал, но знаю, где
+        смотреть и как проверять» сильнее уверенного пересказа.</li>
+      <li><strong>Связь с вашей основной темой.</strong> Для .NET-разработчика особенно ценны ответы
+        про 8080 и <code>ASPNETCORE_HTTP_PORTS</code>, <code>ShutdownTimeout</code> против 10 секунд
+        Docker, <code>HeapHardLimit</code> и GC в cgroup — они показывают, что вы понимаете не только
+        «команды Docker», но и как в контейнере живёт CLR (главы 12, 13).</li>
+    </ol>
+    <div class="box note">
+      <span class="t">Шаблон ответа на «а с Docker вы работали?»</span>
+      <p>«В проде эксплуатировать не приходилось, но я собирал и запускал .NET-образы: multi-stage
+        Dockerfile, <code>docker run</code> с лимитами памяти и портами, <code>docker logs</code> и
+        <code>docker inspect</code>, когда контейнер падал. Понимаю, что контейнер — это процесс с
+        общим ядром и cgroups; поэтому <code>--memory 256m</code> даёт куче GC 192 МиБ, а превышение
+        памяти вне кучи убивает процесс с <code>OOMKilled=true</code> и кодом 137. Если нужен прод, я
+        бы проверил readiness и <code>ShutdownTimeout</code> против таймаута Docker, а деплой делал по
+        digest, а не по <code>latest</code>». Главное — каждое слово здесь можно подтвердить: числа
+        взяты из глав 12–16, а не из головы.</p>
+    </div>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Чем контейнер отличается от виртуалки — ответьте в трёх предложениях»</strong> —
+        контейнер — процесс на хосте с общим ядром: namespaces изолируют pid/net/mnt/uts, cgroups
+        считают и ограничивают CPU/память, overlayfs даёт слоистую ФС; у виртуалки своё ядро и своя
+        ОС, поэтому она может загрузить модуль ядра, а контейнер — нет (в главе 2 <code>uname</code>
+        внутри и снаружи показал одну версию <code>6.8.0-45-generic</code>).</li>
+      <li><strong>«<code>CMD</code> и <code>ENTRYPOINT</code> — в чём разница?»</strong> —
+        <code>ENTRYPOINT</code> задаёт исполняемый файл, <code>CMD</code> — аргументы по умолчанию,
+        переопределяемые в <code>docker run</code>; для .NET пишут exec-форму
+        <code>ENTRYPOINT ["dotnet", "OrdersApi.dll"]</code>, чтобы SIGTERM шёл процессу, а не
+        оболочке (главы 5, 7, 13).</li>
+      <li><strong>«Чем тег отличается от digest и что писать в манифесте деплоя?»</strong> — тег —
+        подвижный указатель, digest — хеш манифеста; в прогоне главы 15 <code>latest</code> переехал
+        с <code>4c5c006c…</code> на <code>6a11d817…</code>, а старый digest по-прежнему запускал v1;
+        в продакшене фиксируют digest, откат — на предыдущий digest (главы 3, 15).</li>
+      <li><strong>«Почему <code>docker stop</code> иногда убивает запрос, хотя <code>ShutdownTimeout</code>
+        .NET — 30 секунд?»</strong> — Docker по умолчанию ждёт <code>-t</code> 10 секунд и потом шлёт
+        SIGKILL; в прогоне запрос 5 с доработал (<code>curl_http=200</code>, ExitCode 0), а запрос 12 с
+        при обычном <code>stop</code> получил <code>000</code> и <code>137</code>; таймаут задают
+        <code>-t</code>/<code>stop_grace_period</code> (глава 13).</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Сервис с <code>--memory 256m</code> упал с кодом 137. Как понять причину и что
+        проверить?»</strong> <span class="tag lead">Middle</span> — <code>docker inspect
+        .State.OOMKilled</code>: <code>true</code> — cgroup убила за память, <code>false</code> — kill
+        или таймаут <code>docker stop</code>; при <code>true</code> смотреть
+        <code>HostConfig.Memory</code> и <code>docker stats</code>, помнить, что
+        <code>--memory 256m</code> даёт куче GC 192 МиБ (<code>TotalAvailableMemoryBytes=201326592</code>),
+        а память вне GC-кучи не входит в этот предел.
+        <br><em>Добивка:</em> «Почему управляемая память может упасть с 139, а не с OOMKilled?» —
+        <code>OutOfMemoryException</code> в .NET завершает процесс с <code>OOMKilled=false</code>;
+        <code>OOMKilled=true 137</code> — это превышение лимита cgroup (глава 12).</li>
+      <li><strong>«В Compose API не находит базу по имени <code>db</code>, хотя контейнеры
+        запущены. Что проверить?»</strong> <span class="tag lead">Middle</span> — находятся ли
+        сервисы в одной пользовательской сети (DNS по имени работает там, в default bridge
+        <code>getent_rc=2</code>), резолвится ли имя (<code>getent hosts db</code>), открыт ли порт
+        изнутри (<code>nc</code>/<code>wget</code>) и прошёл ли <code>healthcheck</code> базы с
+        <code>depends_on: condition: service_healthy</code> (главы 8, 11, 16).
+        <br><em>Добивка:</em> «Почему <code>localhost:5432</code> внутри API не работает?» —
+        <code>localhost</code> внутри контейнера — это сам контейнер, а не база; нужен адрес/имя
+        сервиса <code>db</code> и общая сеть (глава 8).</li>
+      <li><strong>«Образ .NET-сервиса занимает 1 GB. Как уменьшить и чем за это придётся
+        заплатить?»</strong> <span class="tag core">Senior</span> — multi-stage: <code>sdk</code> на
+        сборке (1.03 GB), в финале <code>aspnet:8.0-alpine</code> (160 MB) или
+        <code>aspnet:8.0</code> (322 MB); chiseled (163 MB) убирает shell/apk, но по умолчанию
+        invariant без ICU/tzdata; trimming уменьшает self-contained с 72 692 KB до 20 332 KB, но
+        рефлексия даёт <code>IL2026</code> и падение <code>JsonSerializer</code> (лечится
+        <code>JsonSerializerContext</code>); AOT в книге не проверялся (нет clang).
+        <br><em>Добивка:</em> «Что проверить перед переходом на chiseled?» — культуры и часовые
+        пояса (<code>CultureInfo</code>, <code>TimeZoneInfo</code>), отсутствие shell для отладки,
+        healthcheck без curl/wget и сканирование образа (глава 14).</li>
+      <li><strong>«В проде Deployment смотрит на <code>latest</code>; выкатили v2, сервис сломался. Как
+        откатиться и что поменять в процессе?»</strong> <span class="tag core">Senior</span> —
+        вернуть в манифесте предыдущий digest (или revert коммита в GitOps), после чего закрепить в
+        манифесте digest и публиковать тег по SHA; в прогоне главы 15 <code>latest</code> отвечал
+        <code>"orders-api-v2"</code>, а старый digest — <code>"orders-api"</code>; старые digest
+        должны храниться в реестре.
+        <br><em>Добивка:</em> «Почему нельзя просто перетегировать <code>latest</code> обратно?» —
+        это подвижный указатель: нельзя доказать, какой образ на узлах, и не будет
+        воспроизводимости; digest фиксирует конкретный манифест (глава 15).</li>
+    </ol>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
+      <ul>
+        <li><strong>Каркас ответа:</strong> определение → механизм (namespaces, cgroups, overlayfs) →
+          число и граница → прод → подводные камни. Один и тот же каркас для любого вопроса; ответ
+          вслух — примерно 40 секунд.</li>
+        <li><strong>Основа:</strong> контейнер — процесс с общим ядром; образ — неизменяемые слои,
+          контейнер — экземпляр с записываемым слоем, который исчезает при удалении (данные — в
+          томе); тег — подвижный указатель, digest — хеш манифеста (в прогоне <code>latest</code>
+          переехал с <code>4c5c006c…</code> на <code>6a11d817…</code>, старый digest остался рабочим).</li>
+        <li><strong>Dockerfile:</strong> <code>ENTRYPOINT</code> — что запускаем,
+          <code>CMD</code> — аргументы по умолчанию; exec-форма нужна для SIGTERM; <code>COPY</code>
+          вместо <code>ADD</code>; multi-stage убирает SDK из прода (1.03 GB → 160/322 MB); кэш ломает
+          частый <code>COPY . .</code>, поэтому сначала <code>csproj</code> и <code>restore</code>.</li>
+        <li><strong>Эксплуатация:</strong> <code>-p host:container</code> — проброс, DNS по имени — в
+          пользовательской сети (default bridge <code>getent_rc=2</code>); bind mount приносит UID
+          хоста; секреты — вне образа и Git; Compose — одна машина, не оркестратор;
+          <code>--memory</code>/<code>--cpus</code> — потолки, не резерв, при превышении памяти —
+          <code>OOMKilled=true 137</code>.</li>
+        <li><strong>.NET:</strong> <code>ASPNETCORE_HTTP_PORTS=8080</code> и <code>APP_UID=1654</code> в
+          базовом образе; <code>--memory 256m</code> → куче GC 192 МиБ
+          (<code>TotalAvailableMemoryBytes=201326592</code>); <code>OutOfMemoryException</code> —
+          139 и <code>OOMKilled=false</code>, нативный перерасход — <code>true 137</code>;
+          <code>ShutdownTimeout</code> 30 с против 10 с Docker (нужны <code>-t</code>/
+          <code>stop_grace_period</code>); уменьшение образа — chiseled/alpine (помнить про ICU/tzdata и
+          invariant) и trimming (20 332 KB против 72 692 KB, но <code>IL2026</code> и рефлексия).</li>
+        <li><strong>Честность:</strong> если опыта мало — не выдумывать прод, а сказать, что запускал,
+          что понимает в устройстве и как проверит; каждую цифру можно подтвердить главой 1–16.</li>
       </ul>
     </div>
     <div class="pager">
