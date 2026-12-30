@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 11 · Compose: весь стек одной командой</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dockerfile.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -17,31 +21,309 @@
     <div class="part">Docker · Часть II · Каждый день</div>
     <h1>Глава 11. Compose: весь стек одной командой</h1>
     <p class="sublead">API + PostgreSQL + healthcheck и <code>depends_on</code> — и почему это не
-      «прод-оркестратор»</p>
+      «прод-оркестратор». Команды и выводы проверены на Docker 29.9.3 и Docker Compose v5.7.0.</p>
     <p><span class="tag core">основная глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>План главы:</p>
+
+    <h2>Что такое <code>compose.yaml</code></h2>
+    <p>До сих пор каждый контейнер запускался отдельной командой <code>docker run</code> с десятком флагов:
+      имя, порт, переменные окружения, том, сеть, зависимости. Для стека из API и базы это уже две длинные
+      команды, которые нужно помнить и повторять; <code>compose.yaml</code> заменяет их <strong>одним файлом
+      описания сервисов</strong>, а <code>docker compose</code> читает его и создаёт всё сам: сеть, тома,
+      контейнеры и порядок запуска.</p>
+    <table>
+      <thead><tr><th>Действие</th><th>Флагами <code>docker run</code></th><th>В Compose</th></tr></thead>
+      <tbody>
+        <tr><td>Имя и образ/сборка</td><td><code>--name</code>, <code>--build</code>…</td>
+          <td><code>services.api.build</code>, <code>services.db.image</code></td></tr>
+        <tr><td>Порт</td><td><code>-p 8080:8080</code></td><td><code>ports: ["8080:8080"]</code></td></tr>
+        <tr><td>Настройки</td><td><code>-e KEY=VALUE</code></td><td><code>environment:</code></td></tr>
+        <tr><td>Том</td><td><code>-v pgdata:/var/lib/postgresql/data</code></td>
+          <td><code>volumes:</code> сервиса + корневой <code>volumes:</code></td></tr>
+        <tr><td>Порядок запуска</td><td>руками: ждать, пока поднимется база</td>
+          <td><code>depends_on</code> (и <code>healthcheck</code>)</td></tr>
+      </tbody>
+    </table>
+    <p><strong>Проект</strong> (project) — все сервисы из одного <code>compose.yaml</code>; Compose даёт им общую
+      сеть по умолчанию, поэтому сервисы ходят друг к другу по именам (глава 8). Имя проекта задаёт флаг
+      <code>-p</code> или каталог; от него зависят имена контейнеров, сети и томов (например,
+      <code>dk11test_db_1</code> и <code>dk11test_pgdata</code>).</p>
+
+    <h2>Полный пример: <code>api</code> и <code>db</code></h2>
+    <p>Соберём минимальный стек: ASP.NET Core API и PostgreSQL. В примере API при старте проверяет TCP-порт
+      базы и пишет в лог <code>db-ready</code> или <code>db-not-ready</code>, а на <code>GET /</code> возвращает
+      прочитанную строку подключения; <code>GET /health</code> отвечает <code>ok</code>. Для простоты Dockerfile
+      копирует уже опубликованные файлы (в настоящем проекте — multi-stage из главы 7):</p>
+    <div class="codewrap">
+      <pre><code class="language-dockerfile">FROM mcr.microsoft.com/dotnet/aspnet:8.0-alpine   # рантайм ASP.NET Core 8
+WORKDIR /app                                       # рабочий каталог контейнера
+COPY publish/ .                                    # опубликованные файлы API
+ENV ASPNETCORE_URLS=http://+:8080                  # Kestrel слушает 8080
+ENTRYPOINT ["dotnet", "ComposeApi.dll"]            # запуск приложения</code></pre>
+    </div>
+    <p>Теперь <code>compose.yaml</code> рядом с Dockerfile — весь стек в одном файле:</p>
+    <div class="codewrap">
+      <pre><code class="language-yaml">services:
+  api:
+    build: .                              # Dockerfile в этом же каталоге
+    ports:
+      - "8080:8080"                       # порт хоста → порт контейнера
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production  # окружение .NET
+      ConnectionStrings__Default: Host=db;Database=shop;Username=postgres;Password=secret # строка подключения
+    depends_on:
+      db:
+        condition: service_healthy        # ждать healthcheck базы, а не просто старт контейнера
+  db:
+    image: postgres:16                    # официальный образ Postgres
+    environment:
+      POSTGRES_PASSWORD: secret           # пароль для стенда
+      POSTGRES_DB: shop                   # база shop
+    volumes:
+      - pgdata:/var/lib/postgresql/data   # данные переживают пересоздание
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]  # проверка готовности базы
+      interval: 5s                        # как часто проверять
+      timeout: 3s                         # сколько ждать ответа
+      retries: 5                          # сколько неудач до unhealthy
+volumes:
+  pgdata:                                 # именованный том</code></pre>
+    </div>
+
+    <p>Разбор полей: <code>build: .</code> — собрать образ из Dockerfile в этом каталоге (вместо
+      <code>image</code>); <code>ports</code> — опубликовать порт (как <code>-p</code>); <code>environment</code> —
+      переменные окружения (глава 10; <code>ConnectionStrings__Default</code> с двойным подчёркиванием);
+      <code>depends_on</code> — порядок запуска; <code>healthcheck</code> — команда, которая проверяет готовность
+      базы; <code>volumes</code> сервиса + корневой <code>volumes</code> — именованный том (глава 9).</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Первый запуск: Compose собирает api, создаёт сеть, том и контейнеры
+docker compose -p dk11test up -d --build
+# ...
+# Container dk11test-db-1 Created
+# Container dk11test-db-1 Healthy
+# Container dk11test-api-1 Started
+
+# Смотрим сервисы: db — healthy, api — up; видно и порт
+docker compose -p dk11test ps
+# NAME             IMAGE          COMMAND                  SERVICE   STATUS                    PORTS
+# dk11test-api-1   dk11test-api   "dotnet ComposeApi.d…"   api       Up ...                    0.0.0.0:8080->8080/tcp
+# dk11test-db-1    postgres:16    "docker-entrypoint.s…"   db        Up ... (healthy)          5432/tcp
+
+# Лог api: при старте база уже принимала подключения (db-ready)
+docker compose -p dk11test logs api --no-log-prefix | grep db-ready
+# db-ready
+# (добавьте -f, чтобы следить за логом в реальном времени: docker compose logs -f api)
+
+# API отвечает и показывает прочитанную строку подключения из environment
+curl -s http://localhost:8080/
+# {"connection":"Host=db;Database=shop;Username=postgres;Password=secret"}
+
+# Команда в контейнере базы: psql через exec
+docker compose -p dk11test exec -T db psql -U postgres -d shop -c 'create table notes(id int primary key);' -c 'insert into notes values (1);' -c 'select * from notes;'
+# CREATE TABLE
+# INSERT 0 1
+#  id
+# ----
+#   1
+# (1 row)</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Почему <code>psql</code> сработал сразу</span>
+      <p>Потому что <code>api</code> (и ваши команды после <code>up</code>) стартуют, когда сервис
+        <code>db</code> прошёл <code>healthcheck</code>: Compose с <code>condition: service_healthy</code> ждёт
+        строку <code>(healthy)</code> в <code>docker compose ps</code>. Без healthcheck контейнер базы был бы
+        <em>запущен</em>, но мог ещё не принимать подключения — база инициализирует каталог данных несколько
+        секунд.</p>
+    </div>
+
+
+    <h2><code>depends_on</code>: порядок запуска и <code>condition: service_healthy</code></h2>
+    <p><code>depends_on</code> без условия задаёт только <strong>порядок запуска</strong>: Compose сначала
+      запустит контейнер <code>db</code>, а потом <code>api</code>, но не будет ждать, пока Postgres внутри
+      <code>db</code> начнёт принимать подключения. В нашем API проверка порта при старте это показывает:</p>
+    <div class="codewrap">
+      <pre><code class="language-yaml">services:
+  api:
+    # ...
+    depends_on:
+      - db                              # только «сначала запусти db», без ожидания готовности
+  db:
+    image: postgres:16
+    # ...</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Поднимаем тот же стек, но с depends_on без condition (проект dk11race)
+docker compose -p dk11race -f compose.race.yaml up -d --build
+# Смотрим лог api: база ещё стартовала — подключение отклонено
+docker compose -p dk11race -f compose.race.yaml logs api --no-log-prefix | head -n 1
+# db-not-ready: Connection refused
+docker compose -p dk11race -f compose.race.yaml down -v</code></pre>
+    </div>
+    <p>С <code>condition: service_healthy</code> (полный <code>compose.yaml</code> выше) тот же API пишет
+      <code>db-ready</code>: Compose дождался, пока healthcheck базы станет успешным, и только потом стартовал
+      <code>api</code>. Сравнение:</p>
+    <table>
+      <thead><tr><th><code>depends_on</code></th><th>Чего ждёт Compose</th><th>Что видит приложение</th></tr></thead>
+      <tbody>
+        <tr><td><code>- db</code></td><td>контейнер <code>db</code> <em>запущен</em></td>
+          <td>порт 5432 может быть ещё не готов — <code>Connection refused</code></td></tr>
+        <tr><td><code>db: condition: service_healthy</code></td><td>healthcheck <code>db</code> успешен
+          (<code>pg_isready</code>)</td><td>база принимает подключения — <code>db-ready</code></td></tr>
+      </tbody>
+    </table>
+    <p>Условие работает только если у сервиса <code>db</code> есть <code>healthcheck</code>: без него статус
+      <code>healthy</code> не появится. И ещё: <code>depends_on</code> — про <em>старт</em>, а не про
+      восстановление: если база упадёт позже, Compose не перезапустит её автоматически (для этого есть
+      <code>restart</code>, но это уже про один хост; см. «Границы» ниже).</p>
+
+    <h2>Команды: <code>up</code>, <code>ps</code>, <code>logs</code>, <code>exec</code>, <code>down</code></h2>
+    <p>Повседневный набор с проектом <code>dk11test</code> (флаг <code>-p</code> задаёт имя проекта):</p>
+    <ul>
+      <li><code>docker compose -p dk11test up -d --build</code> — собрать образы и поднять в фоне;
+        <code>--build</code> пересобирает даже при наличии старого образа.</li>
+      <li><code>docker compose -p dk11test ps</code> — что запущено и здорово ли; колонка <code>STATUS</code>
+        показывает <code>(healthy)</code>.</li>
+      <li><code>docker compose -p dk11test logs -f api</code> — логи сервиса; <code>-f</code> следит в
+        реальном времени, <code>--no-log-prefix</code> убирает префикс имени контейнера.</li>
+      <li><code>docker compose -p dk11test exec -T db psql -U postgres -d shop</code> — команда внутри
+        работающего контейнера (<code>-T</code> без TTY — удобно для скриптов и CI).</li>
+      <li><code>docker compose -p dk11test down</code> — остановить и удалить контейнеры и сеть; том
+        остаётся.</li>
+      <li><code>docker compose -p dk11test down -v</code> — то же плюс удалить объявленные тома (данные
+        базы пропадут).</li>
+    </ul>
+    <div class="codewrap">
+      <pre><code class="language-bash"># down без -v: контейнеры и сеть удалены, том с данными остался
+docker compose -p dk11test down
+# Проверяем, что том остался после down
+docker volume ls --filter name=dk11test --format '{{.Name}}'
+# dk11test_pgdata
+
+# Снова up: данные на месте (таблица notes из прошлого запуска)
+docker compose -p dk11test up -d
+# Ждём готовности базы после повторного up
+for i in $(seq 1 30); do docker compose -p dk11test exec -T db pg_isready -U postgres &gt;/dev/null 2&gt;&amp;1 &amp;&amp; break; sleep 1; done
+# Читаем таблицу: данные пережили down без -v
+docker compose -p dk11test exec -T db psql -U postgres -d shop -c 'select * from notes;'
+#  id
+# ----
+#   1
+# (1 row)
+
+# down -v: удаляет и объявленный том вместе с данными
+docker compose -p dk11test down -v
+# Проверяем, что томов проекта больше нет
+docker volume ls --filter name=dk11test --format '{{.Name}}' | wc -l
+# 0</code></pre>
+    </div>
+
+
+    <h2>Профили, <code>.env</code> и <code>compose.override.yaml</code></h2>
+    <p>Три механизма, которые делают один <code>compose.yaml</code> гибким для разных окружений и задач:</p>
+    <ul>
+      <li><strong><code>.env</code></strong> рядом с <code>compose.yaml</code> — значения для подстановки
+        <code>${ПЕРЕМЕННАЯ}</code> в самом файле Compose (не путать с <code>env_file</code> сервиса из главы 10:
+        <code>env_file</code> передаёт переменные в контейнер, а <code>.env</code> подставляет значения в
+        <code>compose.yaml</code>).</li>
+      <li><strong><code>compose.override.yaml</code></strong> — файл, который Compose <em>автоматически</em>
+        подхватывает и объединяет с <code>compose.yaml</code> в том же каталоге: удобно для локальных
+        особенностей (другие порты, режим отладки), не меняя основной файл.</li>
+      <li><strong>Профили</strong> (<code>profiles: ["tools"]</code>) — сервисы, которые не запускаются обычным
+        <code>up</code>, пока не указан <code>--profile tools</code>: например, мигратор, админка, отладочный
+        контейнер.</li>
+    </ul>
+    <div class="codewrap">
+      <pre><code class="language-yaml">services:
+  app:
+    image: alpine
+    command: ["sh", "-c", "echo DB_PASSWORD=$$DB_PASSWORD; echo APP_MODE=$$APP_MODE"] # $$ — чтобы переменные раскрыл shell контейнера
+    environment:
+      DB_PASSWORD: ${DB_PASSWORD}       # значение подставится из .env
+  tools:
+    image: alpine
+    profiles: ["tools"]                 # сервис виден только с --profile tools
+    command: ["echo", "tools profile"]</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-bash"># .env рядом с compose.yaml: DB_PASSWORD=from-dotenv
+# compose.override.yaml добавляет сервису app переменную APP_MODE=override-mode
+# Без профиля сервис tools скрыт: config --services показывает только app
+docker compose -p dk11env config --services
+# app
+# С --profile tools в списке появляется и он
+docker compose -p dk11env --profile tools config --services
+# tools
+# app
+# Запуск app: .env подставил DB_PASSWORD, override добавил APP_MODE
+docker compose -p dk11env run --rm app
+# DB_PASSWORD=from-dotenv
+# APP_MODE=override-mode
+# Сервис из профиля запускается только с --profile
+docker compose -p dk11env --profile tools run --rm tools
+# tools profile</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Почему в команде <code>$$DB_PASSWORD</code></span>
+      <p>Compose подставляет <code>$ПЕРЕМЕННАЯ</code> и <code>${ПЕРЕМЕННАЯ}</code> в самом
+        <code>compose.yaml</code> ещё до запуска контейнера. Если нужно, чтобы переменную раскрыл shell
+        <em>внутри</em> контейнера, пишут <code>$$</code> — Compose превращает его в один <code>$</code>. В
+        примере <code>$$APP_MODE</code> и <code>$$DB_PASSWORD</code> остаются для <code>sh -c</code>, а
+        <code>${DB_PASSWORD}</code> в <code>environment</code> подставляется из <code>.env</code>.</p>
+    </div>
+
+
+    <h2>Границы: одна машина и никакого rolling update</h2>
+    <p>Compose — инструмент для <strong>одного Docker-демона</strong> (одной машины): он создаёт контейнеры
+      рядом, в общей сети и с общей файловой системой хоста. Этого достаточно для локальной разработки, тестов,
+      CI и простого односерверного деплоя, но это <strong>не прод-оркестратор</strong>:</p>
+    <table>
+      <thead><tr><th>Что нужно в проде</th><th>Compose</th><th>Кто даёт</th></tr></thead>
+      <tbody>
+        <tr><td>Несколько машин и планирование контейнеров</td><td>нет — только этот хост</td>
+          <td>Kubernetes, Docker Swarm, Nomad</td></tr>
+        <tr><td>Rolling update без простоя</td><td>нет — <code>up</code> пересоздаёт контейнеры</td>
+          <td>Deployment/ReplicaSet в Kubernetes (глава 15)</td></tr>
+        <tr><td>Самовосстановление и желаемое состояние</td><td>частично: <code>restart:</code> поднимает
+          упавший контейнер на том же хосте</td><td>оркестратор следит за репликами и переносит их</td></tr>
+        <tr><td>Балансировка между репликами</td><td>нет</td><td>Service/Ingress, балансировщик</td></tr>
+      </tbody>
+    </table>
+    <p><code>restart: unless-stopped</code> помогает, если процесс упал на той же машине, но не заменяет
+      оркестратор: если упал сам хост или нужен нулевой простой при обновлении — это уже задача Kubernetes
+      (глава 15 «Поставка: CI/CD, теги и граница с Kubernetes»). <code>depends_on</code> тоже не «следит» за
+      базой: он ждёт её старта (или healthcheck), но если база упадёт позже, приложение это почувствует.</p>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
       <ul>
-        <li>Что такое <code>compose.yaml</code> и как он заменяет десяток <code>docker run</code> с
-          флагами.</li>
-        <li>Полный пример для .NET: сервис <code>api</code> (<code>build</code>,
-          <code>ports</code>, <code>environment</code>), сервис <code>db</code>
-          (<code>postgres:16</code>, том, healthcheck <code>pg_isready</code>).</li>
-        <li><code>depends_on</code> с <code>condition: service_healthy</code> — и почему без условия он
-          не спасает от «база ещё стартует».</li>
-        <li>Команды: <code>up -d --build</code>, <code>ps</code>, <code>logs -f api</code>,
-          <code>exec db psql</code>, <code>down</code>, <code>down -v</code>.</li>
-        <li>Профили, <code>.env</code>, переопределение файлов
-          (<code>compose.override.yaml</code>).</li>
-        <li>Границы: одна машина, нет rolling update и самовосстановления — что дальше (глава 15).</li>
+        <li><strong><code>compose.yaml</code> описывает сервисы декларативно:</strong> <code>build</code> или
+          <code>image</code>, <code>ports</code>, <code>environment</code>, <code>volumes</code>,
+          <code>healthcheck</code>, <code>depends_on</code>; <code>docker compose up -d --build</code> заменяет
+          десяток <code>docker run</code>, а <code>-p</code> задаёт имя проекта (префикс контейнеров, сети и
+          томов).</li>
+        <li><strong><code>depends_on</code> без условия — только порядок запуска:</strong> контейнер
+          <code>db</code> запущен, но Postgres может ещё не принимать подключения — проверено:
+          <code>db-not-ready: Connection refused</code>. С <code>condition: service_healthy</code> Compose ждёт
+          успешный <code>healthcheck</code> (<code>pg_isready -U postgres</code>) — тогда API пишет
+          <code>db-ready</code>.</li>
+        <li><strong>Команды на каждый день:</strong> <code>up -d --build</code>, <code>ps</code> (статус
+          <code>(healthy)</code>), <code>logs -f api</code>, <code>exec -T db psql …</code>, <code>down</code>
+          (том остаётся), <code>down -v</code> (том и данные удаляются).</li>
+        <li><strong><code>.env</code>, override и профили:</strong> <code>.env</code> подставляет
+          <code>${…}</code> в <code>compose.yaml</code>; <code>compose.override.yaml</code> автоматически
+          объединяется с основным файлом; <code>profiles: ["tools"]</code> скрывает сервис до
+          <code>--profile tools</code>.</li>
+        <li><strong>Compose — не оркестратор:</strong> одна машина, нет rolling update и переноса реплик;
+          <code>restart:</code> поднимает контейнер только на этом хосте. Дальше — Kubernetes (глава 15).</li>
       </ul>
     </div>
+
     <div class="pager">
       <a href="dk10-config-secrets.html">← <span class="sp">Глава 10. Конфигурация и секреты</span></a>
       <a href="dk12-dotnet-in-container.html"><span class="sp">Глава 12. .NET в контейнере: память, CPU и GC</span> →</a>
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>
+
