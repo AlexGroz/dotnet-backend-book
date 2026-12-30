@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 15 · Поставка: CI/CD, теги и граница с Kubernetes</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -18,20 +21,553 @@
     <h1>Глава 15. Поставка: CI/CD, теги и граница с Kubernetes</h1>
     <p class="sublead">Сборка в пайплайне, <code>latest</code> и digest, и что Docker уже не делает</p>
     <p><span class="tag core">основная глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>План главы:</p>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «В проде запущен образ с тегом <code>latest</code>, после выкатки
+        сервис сломался. Как откатиться и что поменять в процессе, чтобы следующий откат был
+        предсказуемым?»</p>
+      <p><strong>Фокус ответа:</strong> Откатываться на предыдущий зафиксированный digest (или
+        предыдущий тег/коммит в Git), а в процессе перейти на неизменяемые ссылки: digest в манифесте
+        и тег по SHA; <code>latest</code> — подвижный указатель, и после перезаписи тега нельзя
+        доказать, что запущено. <em>(Антипаттерн, на котором сыплются: «перетегировать latest обратно
+        тем же тегом и надеяться, что на всех узлах окажется старая версия»)</em></p>
+    </div>
+    <p class="sublead">Сборка в пайплайне, <code>latest</code> и digest, и что Docker уже не делает.
+      Команды пайплайна, реестра, кэша и <code>PublishContainer</code> проверены на Docker 29.9.3,
+      buildx 0.38.1 и .NET SDK 8.0.132; Kubernetes-манифесты проверены парсером YAML, но не
+      применялись — в окружении нет <code>kubectl</code> и кластера.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Пайплайн: тест → сборка → push с тегом по git SHA</h2>
+    <p>Пайплайн — это повторяемая последовательность шагов, которую CI выполняет на каждый коммит:
+      тесты → сборка образа → публикация в реестр. Локальный прогон ниже повторяет эти шаги на
+      тестовом реестре <code>localhost:5001</code> (в CI вместо него — ваш реестр, логин через
+      секреты пайплайна).</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># 1) Тесты: в тестовом проекте один smoke-тест
+dotnet test --configuration Release --nologo
+# Passed!  - Failed:     0, Passed:     1, Skipped:     0, Total:     1, Duration: &lt; 1 ms - OrdersApi.Tests.dll (net8.0)
+# 2) Короткий SHA коммита: по нему видно, из какого кода собран образ
+SHA=$(git rev-parse --short HEAD)
+# В нашем репозитории SHA коммита v1 равен e81a79f; печатаем его
+echo $SHA
+# e81a79f
+# 3) Сборка: один образ, три тега — SHA, semver и latest
+docker build -t localhost:5001/orders-api:sha-$SHA -t localhost:5001/orders-api:1.0.0 -t localhost:5001/orders-api:latest .
+# 4) Публикация тегов в реестр (в CI — после docker login)
+docker push localhost:5001/orders-api:sha-$SHA
+# Публикуем semver-тег
+docker push localhost:5001/orders-api:1.0.0
+# Публикуем latest (только для dev; в проде будет digest)
+docker push localhost:5001/orders-api:latest
+# 5) Реестр показывает, какие теги у него есть
+curl -s http://localhost:5001/v2/orders-api/tags/list
+# {"name":"orders-api","tags":["test","latest","1.0.0","sha-e81a79f"]}
+# 6) После push Docker знает digest опубликованного образа
+docker image inspect localhost:5001/orders-api:sha-$SHA --format '{{json .RepoDigests}}'
+# ["localhost:5001/orders-api@sha256:4c5c006cc2421b79cfee7fa649772bbf088d6800ad43a1ce70d88a1948ca42d1"]</code></pre>
+    </div>
+    <p>Тег по git SHA решает вопрос «из какого коммита этот образ»: в реестре и в логах деплоя видно
+      соответствие коммиту. Semver-тег (<code>1.0.0</code>) удобен людям, <code>latest</code> — только
+      для разработки и локальных запусков; в продакшене ссылаются на digest (почему — в разделе про
+      теги). В CI логин в реестр делают через секреты пайплайна, а не в Dockerfile; пароль в Git не
+      коммитят.</p>
+
+    <p>Тот же пайплайн в GitHub Actions (YAML проверен парсером; сам workflow в этом окружении не
+      запускался — локальные шаги выше проверены вручную):</p>
+    <div class="codewrap">
+      <pre><code class="language-yaml"># Имя workflow — видно в списке Actions
+name: orders-api-ci
+# Триггер: запуск на push в main
+on:
+  push:
+    branches: [main]
+# Минимальные права: читать код, публиковать пакеты в реестр
+permissions:
+  contents: read
+  packages: write
+# Общие переменные для шагов
+env:
+  IMAGE: registry.example.com/orders-api
+jobs:
+  # Одна job: тесты и сборка образа
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      # Клонируем репозиторий
+      - uses: actions/checkout@v4
+      # Ставим .NET 8 SDK
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      # Шаг 1: тесты; при падении пайплайн останавливается
+      - run: dotnet test --configuration Release
+      # Шаг 2: логин в реестр через секреты, а не пароль в файле
+      - uses: docker/login-action@v3
+        with:
+          registry: registry.example.com
+          username: ${{ secrets.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+      # Включаем BuildKit/buildx для кэша в реестре
+      - uses: docker/setup-buildx-action@v3
+      # Шаг 3: сборка и push; тег по SHA и latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+          # Читаем кэш из реестра и пишем обратно
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max</code></pre>
+    </div>
+    <p>Кэш сборки в CI. В первом варианте (inline-кэш) метаданные кэша кладутся в тот же образ, что
+      и приложение; во втором (registry cache) кэш лежит в реестре отдельным тегом и доступен даже
+      при другом теге приложения. Оба варианта проверены на локальном реестре:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Inline-кэш: пишем метаданные кэша в образ и публикуем его
+docker build --build-arg BUILDKIT_INLINE_CACHE=1 -t localhost:5001/orders-api:cache .
+# Публикуем образ, чтобы второй билд мог взять кэш из реестра
+docker push localhost:5001/orders-api:cache
+# Второй билд читает кэш из опубликованного образа: все шаги CACHED
+docker build --cache-from localhost:5001/orders-api:cache -t localhost:5001/orders-api:cache2 .
+# #7 importing cache manifest from localhost:5001/orders-api:cache
+# #9 CACHED
+# #10 CACHED
+# #11 CACHED
+# Registry cache: экспорт кэша в отдельный тег реестра (mode=max — все слои)
+docker buildx build --cache-to type=registry,ref=localhost:5001/orders-api:buildcache,mode=max --cache-from type=registry,ref=localhost:5001/orders-api:buildcache --push -t localhost:5001/orders-api:buildx-cache .
+# #17 writing cache image manifest sha256:9b2c89eb... done
+# #17 sending cache export done
+# Повторный запуск импортирует кэш из реестра и получает CACHED
+docker buildx build --cache-to type=registry,ref=localhost:5001/orders-api:buildcache,mode=max --cache-from type=registry,ref=localhost:5001/orders-api:buildcache --push -t localhost:5001/orders-api:buildx-cache .
+# #7 importing cache manifest from localhost:5001/orders-api:buildcache
+# #9 CACHED
+# #10 CACHED
+# #11 CACHED</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Кэш в CI не отменяет <code>--pull</code> и обновление базы</span>
+      <p>Кэш ускоряет повторную сборку, но слой <code>FROM</code> может указывать на старый digest
+        базового образа: обновление базового образа — отдельное осознанное изменение (глава 14).
+        В registry cache <code>mode=max</code> экспортирует и промежуточные слои стадий; тегу
+        <code>buildcache</code> нужны права на push в реестр, как и тегу образа.</p>
+    </div>
+
+    <h2>Схема тегов: semver, SHA, <code>latest</code> и digest</h2>
+    <p>Тег — это <strong>подвижный указатель</strong> в реестре, digest — содержимое образа. В нашем
+      прогоне мы опубликовали версию v1 с тегами <code>sha-e81a79f</code>, <code>1.0.0</code>,
+      <code>latest</code>, а затем версию v2 с <code>sha-fefa851</code>, <code>1.1.0</code>,
+      <code>latest</code>. Тег <code>latest</code> переехал на новый digest, а старый digest остался
+      рабочим — это и есть основа отката:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># После выкатки v2 тег latest указывает на новый digest
+docker image inspect localhost:5001/orders-api:latest --format '{{index .RepoDigests 0}}'
+# localhost:5001/orders-api@sha256:6a11d8171c47599f2bfe9e3cc30a9b6c08dda7b022b0edc27cd4ce17e5a44821
+# Запускаем latest — работает версия v2
+docker run -d --name dk15-v2 -p 18013:8080 localhost:5001/orders-api:latest > /dev/null
+# Даём контейнеру подняться
+sleep 2
+# Проверяем версию: это v2
+curl -s http://localhost:18013/
+# "orders-api-v2"
+# Удаляем контейнер
+docker rm -f dk15-v2 > /dev/null
+# Старый digest v1 по-прежнему запускает старую версию — откат по digest
+docker run -d --name dk15-v1b -p 18014:8080 localhost:5001/orders-api@sha256:4c5c006cc2421b79cfee7fa649772bbf088d6800ad43a1ce70d88a1948ca42d1 > /dev/null
+# Даём контейнеру подняться
+sleep 2
+# Проверяем версию: снова v1
+curl -s http://localhost:18014/
+# "orders-api"
+# Удаляем контейнер
+docker rm -f dk15-v1b > /dev/null</code></pre>
+    </div>
+    <p>Что из этого следует для практики:</p>
+    <ul>
+      <li><strong><code>latest</code> не годится для продакшена.</strong> Он не говорит, какая версия
+        запущена; после перезаписи тега нельзя доказать, что на сервере именно тот образ, который
+        проверяли. В Kubernetes-манифесте указывайте
+        <code>image: registry/orders-api@sha256:…</code> (или неизменяемый тег, если реестр
+        гарантирует неизменность).</li>
+      <li><strong>Тег по git SHA — для трассировки.</strong> <code>sha-e81a79f</code> в реестре и в
+        логах деплоя связывает образ с коммитом; semver (<code>1.1.0</code>) удобен людям для
+        релизов; оба тега можно перевыпустить, поэтому продакшен закрепляет digest.</li>
+      <li><strong>Откат — на предыдущий digest или тег.</strong> Digest неизменен: пока реестр хранит
+        старый манифест, <code>docker pull …@sha256:4c5c…</code> и деплой с этим digest возвращают
+        v1 даже после того, как <code>latest</code> и <code>1.1.0</code> указывают на v2. Держите
+        старые digest в реестре (политика хранения), иначе откатываться будет не на что.</li>
+    </ul>
+
+    <h2><code>dotnet publish /t:PublishContainer</code>: без Dockerfile и без Docker-демона</h2>
+    <p>В .NET SDK 8 есть цель <code>PublishContainer</code>, которая собирает OCI-образ и
+      отправляет его в реестр сама, без Dockerfile и без обращения к Docker-демону. Проверим это с
+      заведомо неверным <code>DOCKER_HOST</code> — если бы SDK звал Docker, команда бы упала:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Сборка и push образа прямо из dotnet publish; DOCKER_HOST намеренно неверный
+DOCKER_HOST=unix:///tmp/no-docker.sock dotnet publish -c Release /t:PublishContainer -p:ContainerRegistry=localhost:5001 -p:ContainerRepository=orders-api-sdk -p:ContainerImageTag=no-daemon -p:ContainerBaseImage=mcr.microsoft.com/dotnet/aspnet:8.0-alpine
+# Pushed image 'orders-api-sdk:no-daemon' to registry 'localhost:5001'.
+# Забираем образ из реестра и запускаем
+docker pull localhost:5001/orders-api-sdk:no-daemon
+# Запускаем контейнер из образа, который собрал SDK
+docker run -d --name dk15-sdk -p 18012:8080 localhost:5001/orders-api-sdk:no-daemon > /dev/null
+# Даём контейнеру подняться
+sleep 2
+# Проверяем ответ приложения
+curl -s http://localhost:18012/
+# "orders-api"
+# Удаляем контейнер
+docker rm -f dk15-sdk > /dev/null
+# Смотрим, от кого работает образ и что у него в Entrypoint
+docker image inspect localhost:5001/orders-api-sdk:sha-e81a79f --format 'User={{.Config.User}} Entrypoint={{json .Config.Entrypoint}}'
+# User=1654 Entrypoint=["dotnet","OrdersApi.dll"]</code></pre>
+    </div>
+    <p>Что это значит: для простого сервиса без дополнительных слоёв можно вообще не писать
+      Dockerfile — SDK берёт базовый образ из <code>ContainerBaseImage</code>, добавляет опубликованные
+      файлы и пушит результат в <code>ContainerRegistry/ContainerRepository:ContainerImageTag</code>.
+      Пользователь <code>1654</code> и Entrypoint <code>dotnet OrdersApi.dll</code> при этом
+      получились такие же, как в обычном Dockerfile (проверено выше). Ограничения: свои
+      <code>RUN apk add</code>, дополнительные файлы и нестандартные шаги сборки в Dockerfile так не
+      описать (для этого остаётся Dockerfile, глава 7); базовый образ всё равно нужно уметь получить
+      из реестра; сканирование и проверки тегов/digest остаются на вас.</p>
+
+    <h2>Что дальше: Kubernetes, Helm и граница с Docker</h2>
+    <p>Docker заканчивается на образе: собрать, проверить, опубликовать. Всё, что происходит после
+      <code>docker push</code> — где запускать контейнеры, как их перезапускать, балансировать,
+      масштабировать и обновлять без простоя — это задача оркестратора. Ниже — как выглядит переход от
+      Compose к Kubernetes на том же сервисе <code>orders-api</code>. В окружении, где писалась глава,
+      нет <code>kubectl</code> и кластера, поэтому манифесты проверены только парсером YAML (пять
+      документов разбираются без ошибок), но не применялись; значения полей — стандартные для
+      Kubernetes.</p>
+    <p>Главный объект — <strong>Deployment</strong>: он описывает желаемое состояние (сколько реплик,
+      какой образ, какие probes и лимиты), а контроллер Deployment сам создаёт ReplicaSet и Pod'ы,
+      перезапускает упавшие и делает rolling update. Обратите внимание: образ здесь закреплён
+      digest'ом, а не тегом <code>latest</code> (digest — из нашего локального прогона; в вашем
+      реестре будет свой):</p>
+    <div class="codewrap">
+      <pre><code class="language-yaml"># Deployment: три реплики и rolling update без недоступных подов
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-api
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: orders-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: orders-api
+    spec:
+      # Сколько ждать корректной остановки (аналог stop_grace_period, глава 13)
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: orders-api
+          # Digest, а не latest: на всех узлах запустится один и тот же образ
+          image: registry.example.com/orders-api@sha256:6a11d8171c47599f2bfe9e3cc30a9b6c08dda7b022b0edc27cd4ce17e5a44821
+          ports:
+            - containerPort: 8080
+          env:
+            # Секрет приходит из Secret-объекта, а не из образа
+            - name: ConnectionStrings__Default
+              valueFrom:
+                secretKeyRef:
+                  name: orders-api-secrets
+                  key: default-connection
+          # Readiness: пока 503 — трафик на под не идёт (глава 13)
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8080
+            periodSeconds: 5
+          # Liveness: процесс жив; провал — перезапуск контейнера
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8080
+            periodSeconds: 10
+          # Лимиты и запросы ресурсов: requests — для планировщика, limits — потолок
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          # Те же ограничения, что давали флаги Docker в главе 14
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # read-only rootfs: временная папка на emptyDir (аналог --tmpfs /tmp)
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}</code></pre>
+    </div>
+    <p>Остальные объекты — <strong>Service</strong> (стабильное имя и балансировка запросов между
+      подами), <strong>Ingress</strong> (вход снаружи по HTTP-хосту), <strong>HorizontalPodAutoscaler</strong>
+      (масштабирование по CPU) и <strong>Secret</strong> (значение для <code>secretKeyRef</code>):</p>
+    <div class="codewrap">
+      <pre><code class="language-yaml"># Service: внутренний балансировщик; port 80 -> targetPort 8080
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders-api
+spec:
+  selector:
+    app: orders-api
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+# Ingress: внешний HTTP-вход по домену на Service
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: orders-api
+spec:
+  rules:
+    - host: orders.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: orders-api
+                port:
+                  number: 80</code></pre>
+    </div>
+
+    <div class="codewrap">
+      <pre><code class="language-yaml"># HPA: от 2 до 10 подов при загрузке CPU выше 70% от requests
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: orders-api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: orders-api
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+# Secret: пример структуры; реальные значения в Git не коммитят
+apiVersion: v1
+kind: Secret
+metadata:
+  name: orders-api-secrets
+type: Opaque
+stringData:
+  default-connection: "Host=db;Database=orders;Username=orders;Password=CHANGE_ME"</code></pre>
+    </div>
+    <p><strong>Helm</strong> — это шаблонизатор для тех же YAML-манифестов: вместо копирования
+      Deployment для dev/stage/prod вы держите один chart с шаблонами и <code>values.yaml</code> на
+      окружение. В окружении главы <code>helm</code> не установлен, поэтому команда ниже не
+      проверялась; структура chart обычно такая:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">charts/orders-api/
+  Chart.yaml
+  values.yaml            # image.repository, image.digest, replicas, resources...
+  templates/
+    deployment.yaml
+    service.yaml
+    ingress.yaml
+    hpa.yaml</code></pre>
+    </div>
+    <p>В CI/CD Helm не собирает образ — он только рендерит манифесты с нужным digest и репликами;
+      например, <code>helm upgrade --install orders-api ./charts/orders-api --set
+      image.digest=sha256:…</code> (команда для справки, не проверялась). <strong>Где живут
+      секреты:</strong> Kubernetes <code>Secret</code> — это не хранилище с шифрованием «из коробки»:
+      значения в нём обычно base64, а не зашифрованы, и доступ к ним определяется RBAC. Реальные
+      пароли в Git не коммитят: используют внешние менеджеры секретов (Vault, облачные secret
+      manager, External Secrets Operator, Sealed Secrets/SOPS) и передают в под через
+      <code>secretKeyRef</code>/<code>envFrom</code>/volume; тот же принцип, что «секреты вне образа»
+      в главе 10. В нашем манифесте <code>CHANGE_ME</code> — заглушка, а не настоящий пароль.</p>
+    <p><strong>Что Docker уже не делает.</strong> Docker — формат образа и рантайм на одном узле: он
+      не планирует поды на разные машины, не делает rolling update между узлами, не масштабирует по
+      CPU, не даёт Service/Ingress с балансировкой и не ведёт политику секретов и доступа. Это задачи
+      оркестратора (Kubernetes) и GitOps-доставки.</p>
+
+    <h2>Docker Compose против Kubernetes</h2>
+    <table>
+      <thead><tr><th>Критерий</th><th>Docker Compose</th><th>Kubernetes</th></tr></thead>
+      <tbody>
+        <tr><td>Где работает</td><td>Одна машина с Docker-демоном</td><td>Кластер из нескольких
+          узлов; планировщик выбирает узел</td></tr>
+        <tr><td>Единица запуска</td><td>Сервис compose-проекта (контейнер)</td><td>Pod в
+          Deployment/ReplicaSet</td></tr>
+        <tr><td>Упал контейнер</td><td><code>restart:</code> поднимает на том же хосте</td>
+          <td>Контроллер перезапускает под, при необходимости на другом узле</td></tr>
+        <tr><td>Обновление версии</td><td><code>docker compose up -d</code> пересоздаёт контейнеры;
+          rolling update нет</td><td>Deployment RollingUpdate, история и
+          <code>rollout undo</code></td></tr>
+        <tr><td>Масштабирование</td><td><code>--scale</code> в пределах одного хоста; автоскейла
+          нет</td><td><code>replicas</code>, HPA, автомасштабирование</td></tr>
+        <tr><td>Сеть и вход</td><td>bridge-сеть, DNS compose, <code>ports:</code></td>
+          <td>Service, Ingress, CNI, DNS кластера</td></tr>
+        <tr><td>Проверки</td><td><code>healthcheck</code>, <code>depends_on</code> (глава 11)</td>
+          <td><code>readinessProbe</code>, <code>livenessProbe</code>, <code>startupProbe</code></td></tr>
+        <tr><td>Секреты</td><td><code>env_file</code>/переменные окружения (глава 10)</td>
+          <td>Secret + внешний менеджер секретов, RBAC</td></tr>
+        <tr><td>Конфигурация</td><td><code>compose.yml</code></td><td>YAML-манифесты, Helm,
+          Kustomize, GitOps</td></tr>
+        <tr><td>Когда выбирать</td><td>Dev, одна машина, небольшой стек</td><td>Много узлов,
+          нулевой простой при выкатке, автомасштабирование</td></tr>
+      </tbody>
+    </table>
+
+    <h2>GitOps и откат</h2>
+    <p><strong>GitOps</strong> — подход, при котором желаемое состояние кластера описано в Git, а
+      доставкой занимается агент в кластере (например, Argo CD или Flux): он следит за репозиторием
+      и приводит кластер к тому, что записано в манифестах/Helm-values. Роль CI и CD при этом
+      разделяется: CI собирает и публикует образ (тесты, сборка, скан, тег по SHA), а изменение
+      версии в проде — это коммит с новым digest в манифесте (или в values для Helm).</p>
+    <p>Схема получается такой:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">коммит в приложении → CI: тесты → build → push (sha-тег + digest) → скан
+           → коммит в репозиторий деплоя: image: ...@sha256:… → CD-агент синхронизирует → rolling update
+откат: revert коммита в Git с прошлым digest (или новый коммит с прошлым digest) → CD синхронизирует → старая версия</code></pre>
+    </div>
+    <p>Почему «предыдущий digest» — самый быстрый способ вернуть рабочую версию: образ уже в реестре,
+      скачивать и собирать ничего не нужно, а <code>Deployment</code> умеет обновлять поды по мере
+      готовности новых. В нашем локальном прогоне это видно буквально: после перезаписи
+      <code>latest</code> на v2 запуск по старому digest
+      <code>sha256:4c5c006c…</code> вернул <code>"orders-api"</code> (v1), а <code>latest</code> дал
+      <code>"orders-api-v2"</code>. В продакшене поэтому и фиксируют digest: откат — это смена
+      digest в манифесте на предыдущий проверенный, а не перезапись тега.</p>
+    <p>Если кластер под рукой, аварийный ручной откат можно сделать командой
+      <code>kubectl rollout undo deployment/orders-api</code>; в нашем окружении <code>kubectl</code> и
+      кластера нет, поэтому эта команда не проверялась. В GitOps-модели ручной откат — временная мера:
+      его нужно зафиксировать в Git (иначе агент синхронизации снова применит сломанный digest), а
+      лучше сразу сделать revert коммита с плохой версией. И помните про хранение: откатываться можно
+      только на digest, который ещё лежит в реестре; политика очистки реестра должна это учитывать.</p>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Из каких шагов состоит CI/CD-пайплайн .NET-сервиса и зачем тег по git SHA?»</strong> —
+        тесты (<code>dotnet test</code>), сборка образа, push в реестр; тег <code>sha-e81a79f</code>
+        связывает образ с коммитом, semver удобен людям, <code>latest</code> — подвижный указатель, а в
+        проде фиксируют digest.</li>
+      <li><strong>«Чем тег отличается от digest и как откатиться на предыдущую версию?»</strong> — тег
+        можно перевесить: в прогоне <code>latest</code> перешёл с digest
+        <code>4c5c006c…</code> (v1) на <code>6a11d817…</code> (v2), а старый digest по-прежнему
+        запускает v1; откат — деплой с предыдущим digest (или revert коммита в GitOps), пока реестр
+        его хранит.</li>
+      <li><strong>«Что делает <code>dotnet publish /t:PublishContainer</code> и когда всё же нужен
+        Dockerfile?»</strong> — SDK 8 сам собирает OCI-образ и пушит в реестр без Dockerfile и без
+        Docker-демона (проверено с неверным <code>DOCKER_HOST</code>); Dockerfile остаётся, когда нужны
+        свои слои: <code>RUN apk add</code>, дополнительные файлы, нестандартная сборка.</li>
+      <li><strong>«Чем Compose отличается от Kubernetes и что Docker уже не делает?»</strong> — Compose
+        работает на одной машине (restart, healthcheck, depends_on), Kubernetes — кластер: планирует
+        поды, перезапускает на других узлах, делает rolling update, probes, HPA, Service/Ingress,
+        Secret/RBAC; Docker заканчивается на образе и рантайме.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«В проде Deployment смотрит на <code>latest</code>; выкатили v2, сервис сломался.
+        Как откатиться и что поменять?»</strong> <span class="tag lead">Middle</span> — вернуть в
+        манифесте предыдущий digest (из истории деплоя/реестра) или сделать revert коммита в GitOps;
+        после стабилизации закрепить в манифесте digest и публиковать тег по SHA; в нашем прогоне
+        откат по старому digest вернул <code>"orders-api"</code>, тогда как <code>latest</code> дал
+        <code>"orders-api-v2"</code>.
+        <br><em>Добивка:</em> «Почему после отката по digest нельзя просто перетегировать
+        <code>latest</code>?» — <code>latest</code> — подвижный указатель, его перезапись не
+        гарантирует, что на всех узлах окажется нужный образ, и не даёт воспроизводимости; digest
+        фиксирует конкретный манифест.</li>
+      <li><strong>«CI собирает образ с registry cache; после обновления базового образа в MCR сборка
+        всё равно использует старую базу. Почему и как правильно обновляться?»</strong>
+        <span class="tag lead">Middle</span> — кэш ускоряет слои, но <code>FROM</code> тянет то, что
+        указано в Dockerfile: если там тег, а не digest, или сборка идёт из кэша, обновление базы не
+        произойдёт; обновление базового образа — отдельный коммит с новым digest (глава 14), после
+        которого сборка, скан и тесты; в прогоне повторная сборка с registry cache показала
+        <code>CACHED</code> на всех шагах.
+        <br><em>Добивка:</em> «Чем registry cache отличается от inline cache?» — inline-кэш кладётся
+        метаданными в сам образ, registry cache — отдельным тегом/манифестом в реестре с
+        <code>mode=max</code>, доступен при другом теге приложения.</li>
+      <li><strong>«У вас API и PostgreSQL в Compose на одной машине; нужно выдержать падение узла и
+        выкатку без простоя. Что изменится при переходе на Kubernetes?»</strong>
+        <span class="tag core">Senior</span> — Compose остаётся для dev/одной машины; в Kubernetes
+        появляются Deployment/ReplicaSet и планировщик (поды могут подниматься на другом узле),
+        rolling update с <code>maxUnavailable: 0</code>, readiness/liveness probes, Service/Ingress,
+        HPA, Secret и RBAC; в манифесте — digest, ресурсы requests/limits, securityContext; Helm
+        шаблонизирует окружения; секреты — во внешнем менеджере, не в Git.
+        <br><em>Добивка:</em> «Почему readiness-проба важна для rolling update без простоя?» — пока
+        новый под не готов (прогрев, 503), трафик на него не идёт; с
+        <code>maxUnavailable: 0</code> старые поды живут, пока новые не станут ready (глава 13).</li>
+      <li><strong>«Команда хочет вообще отказаться от Dockerfile и публиковать все сервисы через
+        <code>dotnet publish /t:PublishContainer</code>. Где это сломается?»</strong>
+        <span class="tag core">Senior</span> — цель подходит простым сервисам (в прогоне образ
+        получился с <code>User=1654</code>, <code>Entrypoint=["dotnet","OrdersApi.dll"]</code> и
+        запустился), но она не описывает свои слои: <code>RUN apk add</code>, дополнительные файлы,
+        нестандартные шаги сборки, тонкую настройку образа; базовый образ всё равно тянется из
+        реестра; сканирование и политика digest остаются; для сложных образов — Dockerfile
+        (глава 7).
+        <br><em>Добивка:</em> «Как в таком пайплайне откатываться и что фиксировать?» — публиковать
+        неизменяемые теги/digest, хранить старые digest в реестре, деплоить по digest и откатываться
+        на предыдущий digest или revert коммита в GitOps.</li>
+    </ol>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
       <ul>
-        <li>Пайплайн: <code>dotnet test</code> → <code>docker build</code> → <code>docker push</code>
-          с тегом по git SHA; кэш сборки в CI (registry cache, inline cache).</li>
-        <li>Схема тегов: semver, SHA, <code>latest</code>; почему в проде фиксируют digest и как
-          откатываться.</li>
-        <li><code>dotnet publish /t:PublishContainer</code> — сборка образа без Dockerfile и без
-          Docker-демона (кратко).</li>
-        <li>Что дальше: Kubernetes Deployment/Service/Ingress, probes, HPA; Helm; где живут секреты.</li>
-        <li>Docker Compose против Kubernetes: таблица — одна машина против кластера, нет rolling
-          update против есть.</li>
-        <li>GitOps и откат: «предыдущий тег» как самый быстрый способ вернуть рабочую версию.</li>
+        <li><strong>Пайплайн:</strong> <code>dotnet test</code> → <code>docker build</code> →
+          <code>docker push</code> с тегом по git SHA (<code>sha-e81a79f</code>), плюс semver
+          (<code>1.0.0</code>) и <code>latest</code>. Локально проверено: 1 тест прошёл, образ
+          опубликован, digest <code>sha256:4c5c006c…</code>; workflow GitHub Actions — YAML проверен
+          парсером, но не запускался.</li>
+        <li><strong>Кэш сборки:</strong> registry cache
+          (<code>--cache-to type=registry,…,mode=max</code> и <code>--cache-from</code>) и inline cache
+          (<code>BUILDKIT_INLINE_CACHE=1</code> + <code>--cache-from</code>) проверены на локальном
+          реестре: повторная сборка импортирует кэш и показывает <code>CACHED</code>. Кэш не
+          обновляет базовый образ — digest базы меняют отдельным коммитом (глава 14).</li>
+        <li><strong>Теги и digest:</strong> <code>latest</code> перевешен с v1 (<code>4c5c006c…</code>)
+          на v2 (<code>6a11d817…</code>); <code>latest</code> отвечает <code>"orders-api-v2"</code>, а
+          старый digest — <code>"orders-api"</code>. В проде указывают digest; откат — предыдущий
+          digest или revert в GitOps; старые digest должны храниться в реестре.</li>
+        <li><strong><code>PublishContainer</code>:</strong> <code>dotnet publish -c Release
+          /t:PublishContainer -p:ContainerRegistry=… -p:ContainerRepository=… -p:ContainerImageTag=…</code>
+          собрал и запушил образ даже с неверным <code>DOCKER_HOST</code> — Docker-демон не нужен;
+          образ: <code>User=1654</code>, <code>Entrypoint=["dotnet","OrdersApi.dll"]</code>. Свои слои
+          (<code>RUN apk add</code>, файлы) так не описать — нужен Dockerfile.</li>
+        <li><strong>Kubernetes:</strong> манифесты Deployment (3 реплики, <code>maxUnavailable: 0</code>,
+          <code>maxSurge: 1</code>, digest в <code>image</code>, readiness/liveness probes,
+          requests/limits, securityContext, <code>terminationGracePeriodSeconds: 30</code>),
+          Service, Ingress, HPA (2–10 подов, CPU 70% от requests) и Secret — пять документов,
+          проверены парсером YAML, но не применялись (нет <code>kubectl</code>/кластера). Helm в
+          окружении не установлен; Secret — не шифрование, реальные секреты во внешнем менеджере.</li>
+        <li><strong>Compose vs Kubernetes:</strong> Compose — одна машина, пересоздание контейнеров,
+          нет rolling update и автоскейла; Kubernetes — кластер, планировщик, RollingUpdate, probes,
+          HPA, Service/Ingress, Secret/RBAC. Docker заканчивается на образе и рантайме.</li>
+        <li><strong>GitOps:</strong> Git — источник желаемого состояния, CD-агент синхронизирует
+          digest; откат — revert коммита или предыдущий digest; <code>kubectl rollout undo</code>
+          приведена для справки (не проверялась), а ручной откат без фиксации в Git агент отменит
+          обратно.</li>
       </ul>
     </div>
     <div class="pager">
@@ -40,5 +576,6 @@
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>
