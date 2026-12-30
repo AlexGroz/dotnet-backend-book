@@ -5,6 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 13 · Запуск и остановка: порт, SIGTERM, healthcheck</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dockerfile.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/csharp.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -17,24 +22,513 @@
     <div class="part">Docker · Часть III · .NET в контейнере</div>
     <h1>Глава 13. Запуск и остановка: порт, SIGTERM, healthcheck</h1>
     <p class="sublead">Почему .NET 8 слушает 8080, куда приходит <code>SIGTERM</code> и как не рвать
-      запросы при выкатке</p>
+      запросы при выкатке. Команды и выводы проверены на Docker 29.9.3, .NET 8 и образе
+      <code>mcr.microsoft.com/dotnet/aspnet:8.0-alpine</code>.</p>
     <p><span class="tag core">основная глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>План главы:</p>
+
+    <h2>Порт: почему .NET 8 слушает 8080</h2>
+    <p>Базовый образ <code>mcr.microsoft.com/dotnet/aspnet:8.0-alpine</code> уже содержит пользователя
+      <code>app</code> и переменную <code>ASPNETCORE_HTTP_PORTS=8080</code>. Kestrel при таком образе
+      слушает порт <strong>8080</strong>, а не 80 и не 5000. Проверим метаданные образа и лог приложения:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Смотрим переменные окружения базового образа .NET 8
+docker image inspect mcr.microsoft.com/dotnet/aspnet:8.0-alpine --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E 'APP_UID|ASPNETCORE_HTTP_PORTS'
+# APP_UID=1654
+# ASPNETCORE_HTTP_PORTS=8080
+
+# Проверяем EXPOSE: в образе .NET 8 порт не объявлен — EXPOSE только документирует порт
+docker image inspect mcr.microsoft.com/dotnet/aspnet:8.0-alpine --format '{{json .Config.ExposedPorts}}'
+# null
+
+# Запускаем приложение из образа: Kestrel берёт ASPNETCORE_HTTP_PORTS=8080
+docker run -d --name dk13-api -p 18081:8080 dk13-api
+# Смотрим, на каком адресе слушает Kestrel
+docker logs dk13-api | grep -m1 'Now listening'
+#       Now listening on: http://[::]:8080
+# Удаляем тестовый контейнер
+docker rm -f dk13-api</code></pre>
+    </div>
+    <p>В Dockerfile это выглядит так: переменную можно задать явно, хотя базовый образ уже задаёт её сам.
+      Заодно добавим не-root пользователя и healthcheck:</p>
+    <div class="codewrap">
+      <pre><code class="language-dockerfile"># Базовый образ рантайма .NET 8: в нём уже есть пользователь app (APP_UID=1654)
+FROM mcr.microsoft.com/dotnet/aspnet:8.0-alpine
+# Рабочая папка внутри контейнера
+WORKDIR /app
+# Копируем опубликованные файлы и сразу отдаём их пользователю APP_UID
+COPY --chown=$APP_UID:$APP_UID publish/ .
+# Переключаемся на непривилегированного пользователя app
+USER $APP_UID
+# Явно фиксируем HTTP-порт: Kestrel слушает 8080
+ENV ASPNETCORE_HTTP_PORTS=8080
+# Docker проверяет liveness через wget: curl в образе нет
+HEALTHCHECK --interval=2s --timeout=1s --retries=3 CMD wget -qO- http://localhost:8080/health/live &gt; /dev/null || exit 1
+# Запускаем приложение
+ENTRYPOINT ["dotnet", "StartStopProbe.dll"]</code></pre>
+    </div>
+
+    <p>Если задать <code>ASPNETCORE_URLS</code>, он перекрывает <code>ASPNETCORE_HTTP_PORTS</code>:
+      Kestrel пишет предупреждение и слушает адрес из <code>URLS</code>. Проверим это на порту 80:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Задаём ASPNETCORE_URLS=http://+:80 — он перекрывает ASPNETCORE_HTTP_PORTS
+docker run -d --name dk13-p80 -e ASPNETCORE_URLS=http://+:80 -p 18080:80 dk13-api
+# Смотрим предупреждение и адрес: -B1 захватывает строки warn/info над ними
+docker logs dk13-p80 2&gt;&amp;1 | grep -B1 -E 'Overriding|Now listening'
+# warn: Microsoft.AspNetCore.Hosting.Diagnostics[15]
+#       Overriding HTTP_PORTS '8080' and HTTPS_PORTS ''. Binding to values defined by URLS instead 'http://+:80'.
+# info: Microsoft.Hosting.Lifetime[14]
+#       Now listening on: http://[::]:80
+# Удаляем тестовый контейнер
+docker rm -f dk13-p80</code></pre>
+    </div>
+    <p>Почему официальный образ выбирает 8080, а не 80? В обычном Linux порт меньше 1024
+      <strong>привилегированный</strong>: без root или <code>CAP_NET_BIND_SERVICE</code> занять 80 нельзя.
+      Но в контейнерах Docker по умолчанию ставит <code>net.ipv4.ip_unprivileged_port_start=0</code> — и в
+      нашем прогоне приложение под uid 1654 <em>смогло</em> слушать 80 (в логе выше). Проверить значение
+      можно так:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Показываем, с какого порта в этом контейнере разрешены непривилегированные порты
+docker run --rm --entrypoint sh dk13-api -c 'cat /proc/sys/net/ipv4/ip_unprivileged_port_start'
+# 0</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">8080 — договорённость образа, а не магия</span>
+      <p>Официальный образ .NET 8 задаёт <code>ASPNETCORE_HTTP_PORTS=8080</code>, и этот порт работает под
+        non-root без дополнительных capabilities. На порт 80 в контейнере можно наткнуться на ограничение
+        прав: Docker в нашем прогоне выставил <code>ip_unprivileged_port_start=0</code>, поэтому uid 1654
+        занял 80, но полагаться на это в переносимом образе не стоит — в другом окружении настройка может
+        быть другой. Если меняете порт через <code>ASPNETCORE_HTTP_PORTS</code> или <code>ASPNETCORE_URLS</code>,
+        не забудьте сопоставить его в <code>-p host:container</code>: <code>-p 18081:8080</code> работает,
+        только пока Kestrel слушает 8080. <code>EXPOSE</code> порт не публикует — это документация образа.</p>
+    </div>
+
+    <h2><code>USER $APP_UID</code>: что меняется в правах</h2>
+    <p>В образе .NET 8 есть пользователь <code>app</code> с uid/gid <strong>1654</strong>, а переменная
+      <code>APP_UID</code> хранит его uid (мы видели <code>APP_UID=1654</code> в метаданных выше). Строка
+      <code>USER $APP_UID</code> в Dockerfile переключает на него процесс приложения. Проверим, от кого
+      работает контейнер и что доступно на запись:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Проверяем пользователя контейнера и запись в /app и /tmp
+docker run --rm --entrypoint sh dk13-api -c 'id; test -w /app &amp;&amp; echo app-writable || echo app-readonly; touch /app/x 2&gt;&amp;1; touch /tmp/x &amp;&amp; echo tmp-write-ok'
+# uid=1654(app) gid=1654(app) groups=1654(app),1654(app)
+# app-readonly
+# touch: /app/x: Permission denied
+# tmp-write-ok</code></pre>
+    </div>
+    <p>Что из этого следует:</p>
+    <ul>
+      <li><strong>Процесс не root.</strong> В <code>docker exec</code> по умолчанию тоже попадём в
+        пользователя <code>app</code>; для отладки под root нужен явный <code>docker exec -u root …</code>.</li>
+      <li><strong><code>/app</code> только для чтения.</strong> Приложение читает свои dll и JSON, но не
+        может создать файл рядом с собой (<code>Permission denied</code>). Для временных файлов
+        используйте <code>/tmp</code> (в прогоне запись туда работает).</li>
+      <li><strong>Файлы и папки должны принадлежать <code>APP_UID</code>.</strong> Поэтому в Dockerfile
+        стоит <code>COPY --chown=$APP_UID:$APP_UID</code>: без <code>--chown</code> файлы будут
+        root-овыми, приложение сможет их читать (права <code>644</code>/<code>755</code>), но не изменять.</li>
+      <li><strong>Bind mount приносит права хоста.</strong> Если в контейнер монтируют каталог хоста,
+        uid 1654 может не иметь прав на запись — это решается либо владельцем каталога на хосте, либо
+        томом (глава 9), а не «запуском под root».</li>
+      <li><strong><code>USER</code> действует на всё, что после него.</strong> Инструкции <code>RUN</code>
+        после <code>USER $APP_UID</code> выполняются уже от <code>app</code>; установка пакетов должна идти
+        до переключения пользователя.</li>
+    </ul>
+
+    <h2><code>docker stop</code> → <code>SIGTERM</code> → <code>ApplicationStopping</code> → <code>ShutdownTimeout</code></h2>
+    <p><code>docker stop</code> посылает главному процессу контейнера (PID 1) сигнал <code>SIGTERM</code>.
+      В .NET-приложении его перехватывает стандартный хост: срабатывает
+      <code>IHostApplicationLifetime.ApplicationStopping</code>, затем Kestrel перестаёт принимать новое и
+      ждёт текущие запросы, после чего срабатывает <code>ApplicationStopped</code>. Вот минимальный сервис,
+      на котором это видно (он же отдаёт liveness/readiness и медленный запрос для проверки):</p>
+    <div class="codewrap">
+      <pre><code class="language-csharp">// IOptions и HostOptions — чтобы прочитать ShutdownTimeout хоста
+using Microsoft.Extensions.Options;
+
+// Создаём приложение ASP.NET Core
+var builder = WebApplication.CreateBuilder(args);
+// Собираем приложение: сервисы и конвейер уже созданы
+var app = builder.Build();
+// Флаг готовности: 0 — не готова, 1 — готова принимать трафик
+var ready = 0;
+// Получаем события жизненного цикла хоста
+var lifetime = app.Services.GetRequiredService&lt;IHostApplicationLifetime&gt;();
+// Логируем момент, когда приложение стартовало
+lifetime.ApplicationStarted.Register(() =&gt; Console.WriteLine("ApplicationStarted"));
+// Печатаем ShutdownTimeout хоста: по умолчанию 30 секунд
+Console.WriteLine($"ShutdownTimeout={app.Services.GetRequiredService&lt;IOptions&lt;HostOptions&gt;&gt;().Value.ShutdownTimeout}");
+// При SIGTERM: снимаем готовность и пишем в лог
+lifetime.ApplicationStopping.Register(() =&gt;
+{
+    // Readiness больше не зелёная: новый трафик не нужен
+    Volatile.Write(ref ready, 0);
+    // Видно в логе: сигнал получен, начинается остановка
+    Console.WriteLine("ApplicationStopping");
+});
+// После остановки сервера пишем в лог
+lifetime.ApplicationStopped.Register(() =&gt; Console.WriteLine("ApplicationStopped"));
+// Liveness: процесс жив и отвечает, к прогреву не привязан
+app.MapGet("/health/live", () =&gt; Results.Ok("live"));
+// Readiness: 200 только после прогрева, иначе 503
+app.MapGet("/health/ready", () =&gt; Volatile.Read(ref ready) == 1 ? Results.Ok("ready") : Results.StatusCode(503));
+// Медленный запрос для проверки ожидания при остановке
+app.MapGet("/slow", async (int ms, CancellationToken ct) =&gt;
+{
+    // Начало запроса — видно в логе
+    Console.WriteLine($"slow-start {ms}");
+    // Имитируем полезную работу заданное число миллисекунд
+    await Task.Delay(ms, ct);
+    // Работа закончилась — видно в логе
+    Console.WriteLine("slow-done");
+    // Отвечаем 200 с телом slow
+    return Results.Ok("slow");
+});
+// Прогрев запускаем в фоне, не блокируя app.Run()
+_ = Task.Run(async () =&gt;
+{
+    // Начало прогрева — видно в логе
+    Console.WriteLine("warmup-start");
+    // В реальном приложении здесь JIT, пулы, EF-модель, прогрев кэша
+    await Task.Delay(2000);
+    // Прогрев закончен — readiness становится 200
+    Volatile.Write(ref ready, 1);
+    // Конец прогрева — видно в логе
+    Console.WriteLine("warmup-done");
+});
+// Запускаем Kestrel и ждём SIGTERM/SIGINT
+app.Run();</code></pre>
+    </div>
+    <p>Сколько ждёт сам .NET? По умолчанию <code>HostOptions.ShutdownTimeout</code> равен <strong>30
+      секундам</strong> — это подтверждает строка, которую приложение печатает при старте:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем сервис в фоне и смотрим его стартовые строки
+docker run -d --name dk13-timeout dk13-api
+# Достаём ShutdownTimeout из лога: по умолчанию 30 секунд
+docker logs dk13-timeout | grep -E 'ShutdownTimeout|warmup'
+# ShutdownTimeout=00:00:30
+# warmup-start
+# Удаляем контейнер
+docker rm -f dk13-timeout</code></pre>
+    </div>
+    <p>Но у <code>docker stop</code> свой таймаут — по умолчанию <strong>10 секунд</strong>: если процесс не
+      завершился за это время, Docker посылает <code>SIGKILL</code>. Поэтому <code>ShutdownTimeout</code>
+      приложения 30 секунд само по себе не даст 30 секунд ожидания — Docker убьёт контейнер раньше.
+      Проверим три сценария: медленный запрос 5 секунд при обычном <code>docker stop</code>; тот же запрос
+      при <code>-t 1</code>; запрос 12 секунд при обычном <code>docker stop</code>.</p>
+
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем сервис и ждём, пока прогрев завершится
+docker run -d --name dk13-slow -p 18082:8080 dk13-api
+# Ждём 2,5 секунды: прогрев занимает 2 секунды
+sleep 2.5
+# Запускаем медленный запрос на 5 секунд в фоне
+curl -s -o /dev/null -w 'curl_http=%{http_code}\n' 'http://localhost:18082/slow?ms=5000' &gt; /tmp/dk13curl.log 2&gt;&amp;1 &amp;
+# Даём запросу начаться
+sleep 0.5
+# Останавливаем контейнер штатно: SIGTERM и ожидание 10 секунд по умолчанию
+docker stop dk13-slow &gt;/dev/null
+# Ждём завершения curl и смотрим код ответа
+wait
+# Печатаем результат curl: HTTP-код ответа
+cat /tmp/dk13curl.log
+# curl_http=200
+# Смотрим события приложения: остановка, завершение запроса, остановлено
+docker logs dk13-slow | grep -E '^Application|slow-'
+# ApplicationStarted
+# slow-start 5000
+# ApplicationStopping
+# slow-done
+# ApplicationStopped
+# Код выхода 0 — приложение завершилось штатно
+docker inspect --format '{{.State.ExitCode}}' dk13-slow
+# 0
+# Удаляем контейнер
+docker rm -f dk13-slow</code></pre>
+    </div>
+    <p>Что произошло: <code>docker stop</code> отправил <code>SIGTERM</code>, приложение выставило
+      <code>ready=0</code> и записало <code>ApplicationStopping</code>, Kestrel перестал принимать новое, но
+      дал текущему запросу доработать. Через ~4 секунды запрос завершился (<code>slow-done</code>,
+      <code>curl_http=200</code>), после чего приложение записало <code>ApplicationStopped</code> и вышло с
+      кодом 0. Docker не пришлось убивать контейнер. Теперь тот же запрос, но с таймаутом остановки 1
+      секунда:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем новый контейнер для проверки короткого таймаута
+docker run -d --name dk13-short -p 18083:8080 dk13-api
+# Ждём прогрев
+sleep 2.5
+# Запускаем медленный запрос на 5 секунд в фоне
+curl -s -o /dev/null -w 'curl_http=%{http_code}\n' 'http://localhost:18083/slow?ms=5000' &gt; /tmp/dk13curl2.log 2&gt;&amp;1 &amp;
+# Даём запросу начаться
+sleep 0.5
+# Останавливаем с таймаутом 1 секунда: Docker не ждёт ShutdownTimeout приложения
+docker stop -t 1 dk13-short &gt;/dev/null
+# Ждём завершения curl
+wait
+# Печатаем результат curl: HTTP-код ответа (000 — запрос оборван)
+cat /tmp/dk13curl2.log
+# curl_http=000  ← запрос оборван
+# В логе есть ApplicationStopping, но нет slow-done и ApplicationStopped
+docker logs dk13-short | grep -E '^Application|slow-'
+# ApplicationStarted
+# slow-start 5000
+# ApplicationStopping
+# Код 137 — контейнер убит SIGKILL после истечения -t 1
+docker inspect --format '{{.State.ExitCode}}' dk13-short
+# 137
+# Удаляем контейнер
+docker rm -f dk13-short</code></pre>
+    </div>
+    <p>А теперь запрос на 12 секунд и обычный <code>docker stop</code> без <code>-t</code>: Docker ждёт 10
+      секунд, хотя <code>ShutdownTimeout</code> приложения — 30. Значит, именно таймаут Docker определяет,
+      успеет ли приложение доработать запрос:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем контейнер для проверки запроса дольше 10 секунд
+docker run -d --name dk13-long -p 18084:8080 dk13-api
+# Ждём прогрев
+sleep 2.5
+# Запускаем медленный запрос на 12 секунд в фоне
+curl -s -o /dev/null -w 'curl_http=%{http_code}\n' 'http://localhost:18084/slow?ms=12000' &gt; /tmp/dk13curl3.log 2&gt;&amp;1 &amp;
+# Даём запросу начаться
+sleep 0.5
+# docker stop без -t ждёт 10 секунд, затем посылает SIGKILL
+docker stop dk13-long &gt;/dev/null
+# Ждём завершения curl
+wait
+# Печатаем результат curl: HTTP-код ответа (000 — запрос не успел)
+cat /tmp/dk13curl3.log
+# curl_http=000  ← запрос не успел завершиться
+# В логе есть ApplicationStopping, но нет slow-done и ApplicationStopped
+docker logs dk13-long | grep -E '^Application|slow-'
+# ApplicationStarted
+# slow-start 12000
+# ApplicationStopping
+# Код 137: процесс убит, хотя ShutdownTimeout приложения — 30 секунд
+docker inspect --format '{{.State.ExitCode}}' dk13-long
+# 137
+# Удаляем контейнер
+docker rm -f dk13-long</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t"><code>ShutdownTimeout</code> приложения не спасает от 10 секунд Docker</span>
+      <p>В прогоне <code>ShutdownTimeout=00:00:30</code>, но обычный <code>docker stop</code> всё равно убил
+        контейнер через 10 секунд (ExitCode 137, <code>OOMKilled=false</code> — это не OOM, а SIGKILL от
+        Docker; подробнее в главе 12). Таймаут остановки задаётся <strong>снаружи</strong>:</p>
       <ul>
-        <li>Порт: <code>ASPNETCORE_HTTP_PORTS=8080</code> в образах .NET 8, <code>ASPNETCORE_URLS</code>,
-          почему 80 не подходит non-root пользователю.</li>
-        <li><code>USER $APP_UID</code>: что меняется в правах и какие файлы становятся недоступны.</li>
-        <li><code>docker stop</code> → <code>SIGTERM</code> → <code>ApplicationStopping</code> →
-          <code>ShutdownTimeout</code> (30 с) против 10 с у Docker; <code>stop_grace_period</code> и
-          <code>-t</code>.</li>
-        <li>Как выглядит корректная остановка: перестать принимать новое, дождаться текущих запросов,
-          закрыть соединения.</li>
-        <li>Liveness и readiness: зачем два разных эндпоинта, как их проверять без <code>curl</code>
-          внутри образа.</li>
-        <li>Прогрев после старта: JIT и пулы (глава 21 книги по .NET) — почему readiness не должен быть
-          «сразу зелёным».</li>
+        <li>CLI: <code>docker stop -t 20</code> (или <code>--time 20</code>) — ждать 20 секунд;</li>
+        <li>Compose: <code>stop_grace_period: 20s</code> у сервиса; в прогоне с <code>stop_grace_period: 2s</code>
+          и запросом 5 секунд <code>docker compose stop</code> вернулся через 2 секунды, ExitCode 137,
+          <code>curl_http=000</code>;</li>
+        <li>Kubernetes: <code>terminationGracePeriodSeconds</code> (глава 15) — граница та же.</li>
+      </ul>
+      <p>Практическое правило: <code>-t</code>/<code>stop_grace_period</code> должно быть больше времени
+        корректной остановки приложения, а <code>ShutdownTimeout</code> — не больше этого внешнего таймаута.
+        Если наоборот — Docker пришлёт <code>SIGKILL</code> раньше, и приложение не успеет ни завершить
+        запросы, ни закрыть соединения.</p>
+    </div>
+
+    <h2>Как выглядит корректная остановка</h2>
+    <p>Хорошая остановка — это последовательность, а не «просто выйти». По логам и замерам выше она
+      складывается из пяти шагов:</p>
+    <ol>
+      <li><strong>Получить сигнал.</strong> <code>docker stop</code> посылает <code>SIGTERM</code>;
+        .NET-хост запускает <code>ApplicationStopping</code>. В нашем приложении этот обработчик сразу
+        выставил <code>ready=0</code> — readiness перестала быть зелёной.</li>
+      <li><strong>Перестать принимать новое.</strong> Kestrel закрывает слушающий сокет и не берёт новые
+        запросы. В прогоне запрос к <code>/health/ready</code> во время остановки получил
+        <code>000</code> (соединение не принято), а не 200. В оркестраторе к этому моменту под уже
+        выведена из балансировки по readiness.</li>
+      <li><strong>Дождаться текущих запросов.</strong> Пока идёт запрос, приложение живёт: в первом сценарии
+        <code>/slow?ms=5000</code> доработал, <code>curl_http=200</code>, в логе <code>slow-done</code>, и
+        только потом <code>ApplicationStopped</code>. На это даётся <code>ShutdownTimeout</code>, но
+        фактическое ожидание ограничено таймаутом <code>docker stop</code>.</li>
+      <li><strong>Завершить фоновые задачи.</strong> Фоновые сервисы получают токен остановки
+        (<code>BackgroundService</code>, глава 27 книги по .NET): прекращают читать очередь и
+        дорабатывают текущую единицу работы. В <code>ApplicationStopping</code> можно выставить флаг
+        «не готов», но не стоит начинать там долгую работу — она съест тот же таймаут.</li>
+      <li><strong>Закрыть ресурсы.</strong> После <code>ApplicationStopped</code> хост освобождает
+        DI-контейнер: соединения с БД, Redis, клиенты HTTP закрываются. Если процесс убит
+        <code>SIGKILL</code> (код 137), эти шаги не выполняются — поэтому и важен запас в
+        <code>-t</code>/<code>stop_grace_period</code>.</li>
+    </ol>
+    <div class="box note">
+      <span class="t">Три команды — три разных сигнала</span>
+      <p><code>docker stop</code> — <code>SIGTERM</code>, подождать таймаут, потом <code>SIGKILL</code>;
+        <code>docker kill</code> без флага — сразу <code>SIGKILL</code> (код 137, <code>OOMKilled=false</code>);
+        <code>docker rm -f</code> тоже сначала <code>SIGKILL</code>. Для штатной выкатки нужен именно
+        <code>docker stop</code> (или <code>docker compose stop</code> / оркестратор), а не
+        <code>docker kill</code>.</p>
+    </div>
+
+    <h2>Liveness и readiness: зачем два разных эндпоинта</h2>
+    <p>Оба эндпоинта — обычные HTTP-маршруты приложения, но отвечают на разные вопросы:</p>
+    <table>
+      <thead><tr><th>Проба</th><th>Что проверяет</th><th>Что делает оркестратор при провале</th><th>Чем не должна быть</th></tr></thead>
+      <tbody>
+        <tr><td><code>liveness</code></td><td>Процесс жив и может отвечать</td><td>Перезапускает контейнер</td>
+          <td>Проверкой БД или прогрева: иначе сбой БД перезапустит все реплики</td></tr>
+        <tr><td><code>readiness</code></td><td>Готов принимать трафик: прогрев, зависимости, не в остановке</td>
+          <td>Убирает из балансировки, но не перезапускает</td>
+          <td>Тяжёлой проверкой на каждый запрос балансировщика</td></tr>
+      </tbody>
+    </table>
+    <p>В тестовом приложении <code>/health/live</code> всегда возвращает 200, а <code>/health/ready</code> —
+      503, пока идёт прогрев. Проверим сразу после запуска и после прогрева:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем сервис и сразу проверяем liveness и readiness
+docker run -d --name dk13-api -p 18081:8080 dk13-api
+# Даём Kestrel начать слушать: прогрев ещё идёт
+sleep 0.5
+# Liveness: процесс жив — 200 сразу
+curl -s -o /dev/null -w 'live=%{http_code}\n' http://localhost:18081/health/live
+# live=200
+# Readiness: прогрев не закончен — 503
+curl -s -o /dev/null -w 'ready=%{http_code}\n' http://localhost:18081/health/ready
+# ready=503
+# Ждём окончания прогрева (2 секунды) и проверяем снова
+sleep 3
+# Теперь readiness отдаёт 200
+curl -s -o /dev/null -w 'ready=%{http_code}\n' http://localhost:18081/health/ready
+# ready=200
+# Смотрим ShutdownTimeout в логе приложения
+docker logs dk13-api | grep ShutdownTimeout
+# ShutdownTimeout=00:00:30
+# Смотрим начало и конец прогрева
+docker logs dk13-api | grep warmup
+# warmup-start
+# warmup-done
+# Удаляем контейнер
+docker rm -f dk13-api</code></pre>
+    </div>
+    <p>Внутри рантайм-образа <code>curl</code> нет — проверять healthcheck им нельзя. Зато в
+      <code>aspnet:8.0-alpine</code> есть <code>wget</code> и <code>nc</code> из busybox:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Проверяем, какие HTTP-клиенты есть в рантайм-образе
+docker run --rm --entrypoint sh dk13-api -c 'which curl wget nc; true'
+# /usr/bin/wget
+# /usr/bin/nc</code></pre>
+    </div>
+    <p><code>wget -qO-</code> возвращает 0 при 200 и 1 при 503 (и пишет ошибку в stderr), поэтому он
+      подходит для healthcheck. Проверим оба состояния:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем контейнер для проверки wget изнутри
+docker run -d --name dk13-wget -p 18085:8080 dk13-api
+# Ловим момент до окончания прогрева: response ещё 503
+sleep 0.4
+# wget получает 503 и возвращает код 1
+docker exec dk13-wget wget -qO- http://localhost:8080/health/ready &gt;/dev/null; echo exit=$?
+# wget: server returned error: HTTP/1.1 503 Service Unavailable
+# exit=1
+# Ждём прогрев
+sleep 3
+# После прогрева wget получает 200 и печатает тело ответа
+docker exec dk13-wget wget -qO- http://localhost:8080/health/ready
+# "ready"
+# Удаляем контейнер
+docker rm -f dk13-wget</code></pre>
+    </div>
+
+    <p>В Dockerfile выше <code>HEALTHCHECK</code> проверяет liveness через <code>wget</code>. Проверим, что
+      Docker действительно считает такой контейнер здоровым:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем образ с HEALTHCHECK из Dockerfile
+docker run -d --name dk13-hc -p 18086:8080 dk13-api
+# Ждём, пока Docker выполнит первую проверку (interval 2s)
+sleep 4
+# Смотрим статус здоровья, который посчитал Docker
+docker inspect --format '{{.State.Health.Status}}' dk13-hc
+# healthy
+# Удаляем контейнер
+docker rm -f dk13-hc</code></pre>
+    </div>
+    <p>Но <code>HEALTHCHECK</code> в Dockerfile — это только <em>статус</em> контейнера: в одиночном Docker он
+      не перезапускает контейнер при <code>unhealthy</code>. Для readiness в Compose используют отдельный
+      <code>healthcheck</code> с проверкой <code>/health/ready</code>, а
+      <code>depends_on: condition: service_healthy</code> ждёт именно его (глава 11). Например:</p>
+    <div class="codewrap">
+      <pre><code class="language-yaml"># compose.yml: readiness-проверка через wget и запас на остановку
+services:
+  api:
+    # Образ с нашим приложением
+    image: dk13-api
+    # Публикуем порт 8080 на хост
+    ports:
+      - "18085:8080"
+    # Даём приложению 20 секунд на корректную остановку
+    stop_grace_period: 20s
+    # Проверяем readiness: wget вернёт 1 на 503 и 0 на 200
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health/ready &gt; /dev/null || exit 1"]
+      # Как часто проверять
+      interval: 2s
+      # Сколько ждать ответа
+      timeout: 1s
+      # Сколько неудач подряд считать unhealthy
+      retries: 3</code></pre>
+    </div>
+
+    <h2>Прогрев после старта: почему readiness не «сразу зелёный»</h2>
+    <p>Приложение начинает слушать порт раньше, чем готово обслуживать нагрузку: первый запрос платит за
+      JIT-компиляцию методов, инициализацию пула потоков, построение модели EF Core, открытие соединений с
+      БД и Redis, заполнение кэша. Если readiness отвечает 200 сразу, балансировщик отправит на новую
+      реплику трафик, и первые пользователи получат медленные ответы или таймауты. В нашем прогоне прогрев
+      занимает 2 секунды искусственно; в реальном приложении это JIT и пулы (глава 21 книги по .NET), а
+      также прогретые зависимости — см. раздел «Прогрев» в главе 29 книги по .NET. Временная шкала
+      прогона:</p>
+    <div class="codewrap">
+      <pre><code class="language-text">0,0 с   контейнер стартовал; Kestrel слушает :8080
+        /health/live → 200 (процесс жив)
+        /health/ready → 503 (warmup-start, прогрев ещё идёт)
+2,0 с   warmup-done; /health/ready → 200; трафик можно пускать
+SIGTERM ApplicationStopping: ready=0; Kestrel перестаёт принимать новые соединения</code></pre>
+    </div>
+    <p>Поэтому в приложении (<code>Program.cs</code> выше) readiness — это не константа, а флаг:
+      <code>ready=0</code> при старте, <code>ready=1</code> после прогрева, <code>ready=0</code> при
+      <code>ApplicationStopping</code>. Liveness при этом остаётся 200: процесс жив, просто ещё не готов
+      или уже останавливается. Для Kubernetes та же идея выражается через <code>readinessProbe</code> и
+      <code>startupProbe</code> (глава 15); для Compose — через <code>healthcheck</code> и
+      <code>depends_on: condition: service_healthy</code> (глава 11).</p>
+    <div class="box warn">
+      <span class="t">Не делайте readiness проверкой БД «на каждом запросе»</span>
+      <p>Readiness может учитывать зависимости, но проверка должна быть дешёвой и не ронять все реплики
+        одновременно. Liveness не должна зависеть от БД и прогрева: если база недоступна, перезапуск
+        контейнера не поможет, а оркестратор начнёт перезапускать все реплики по кругу. И не путайте
+        <code>HEALTHCHECK</code> Docker с readiness: в одиночном Docker <code>unhealthy</code> не вызывает
+        перезапуск и не убирает контейнер из трафика — это делают оркестратор или балансировщик.</p>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
+      <ul>
+        <li><strong>Порт .NET 8 — 8080.</strong> Базовый образ задаёт <code>APP_UID=1654</code> и
+          <code>ASPNETCORE_HTTP_PORTS=8080</code>; Kestrel слушает 8080. <code>ASPNETCORE_URLS</code>
+          перекрывает <code>ASPNETCORE_HTTP_PORTS</code> и пишет предупреждение
+          <code>Overriding HTTP_PORTS…</code>. В нашем Docker <code>ip_unprivileged_port_start=0</code>, поэтому uid 1654
+          смог занять и 80, но полагаться на это не стоит: официальный образ рассчитан на 8080 под non-root.
+          <code>EXPOSE</code> порт не публикует.</li>
+        <li><strong><code>USER $APP_UID</code>:</strong> процесс работает от uid 1654 (<code>app</code>);
+          <code>/app</code> только для чтения (<code>Permission denied</code> на <code>touch /app/x</code>),
+          <code>/tmp</code> доступен на запись. Файлы копируют с
+          <code>COPY --chown=$APP_UID:$APP_UID</code>, а bind mount приносит права хоста.</li>
+        <li><strong>Остановка:</strong> <code>docker stop</code> → <code>SIGTERM</code> →
+          <code>ApplicationStopping</code> → Kestrel перестаёт принимать новое → ждёт текущие запросы →
+          <code>ApplicationStopped</code>. <code>ShutdownTimeout</code> приложения по умолчанию 30 с
+          (<code>ShutdownTimeout=00:00:30</code>), но <code>docker stop</code> по умолчанию ждёт 10 с и
+          затем шлёт <code>SIGKILL</code> (код 137, <code>OOMKilled=false</code>).</li>
+        <li><strong>Таймаут снаружи:</strong> <code>docker stop -t 20</code> или Compose
+          <code>stop_grace_period: 20s</code> (проверено с <code>2s</code>: <code>docker compose stop</code>
+          вернулся через 2 с, ExitCode 137); в Kubernetes —
+          <code>terminationGracePeriodSeconds</code>. Внешний таймаут должен быть больше времени остановки
+          приложения, а <code>ShutdownTimeout</code> — не больше внешнего.</li>
+        <li><strong>Liveness ≠ readiness:</strong> <code>/health/live</code> — 200 сразу (процесс жив);
+          <code>/health/ready</code> — 503 до конца прогрева и 200 после (в прогоне:
+          <code>live=200</code>, <code>ready=503</code>, затем <code>ready=200</code>). Liveness не должна
+          зависеть от БД/прогрева, readiness не должна перезапускать контейнер.</li>
+        <li><strong>Проверка без curl:</strong> в <code>aspnet:8.0-alpine</code> <code>curl</code> нет, есть
+          <code>/usr/bin/wget</code> и <code>/usr/bin/nc</code>. <code>wget -qO- URL</code> возвращает 0 на
+          200 и 1 на 503; <code>HEALTHCHECK</code> в Dockerfile с <code>wget</code> даёт статус
+          <code>healthy</code>. Для readiness в Compose — отдельный <code>healthcheck</code> на
+          <code>/health/ready</code>.</li>
+        <li><strong>Прогрев:</strong> readiness становится зелёной только после JIT, пулов и прогрева
+          зависимостей; в прогоне <code>warmup-start</code> → 2 с → <code>warmup-done</code>, всё это время
+          liveness 200, readiness 503. На <code>ApplicationStopping</code> readiness снова 0.</li>
       </ul>
     </div>
     <div class="pager">
@@ -43,5 +537,6 @@
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>
