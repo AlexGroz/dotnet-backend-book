@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 16 · Диагностика: OOMKilled, коды выхода, inspect</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -18,21 +21,468 @@
     <h1>Глава 16. Диагностика: OOMKilled, коды выхода, inspect</h1>
     <p class="sublead">Контейнер не стартует или умер — алгоритм разбора по шагам</p>
     <p><span class="tag core">основная глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>План главы:</p>
+    <div class="box gold">
+      <span class="t">Как это спрашивают на интервью</span>
+      <p><strong>Вопрос:</strong> «Контейнер завершился с кодом 137. Как за минуту понять, это OOM,
+        ручной <code>docker kill</code> или таймаут <code>docker stop</code>, и что смотреть дальше?»</p>
+      <p><strong>Фокус ответа:</strong> Сначала <code>docker ps -a</code> и <code>docker inspect
+        .State</code>: <code>OOMKilled=true</code> при 137 — убийство cgroup за память, <code>false</code> —
+        SIGKILL от <code>docker kill</code>/<code>docker stop</code>/<code>docker rm -f</code>; затем
+        логи, лимит памяти (<code>HostConfig.Memory</code>) и <code>docker stats</code>.
+        <em>(Антипаттерн, на котором сыплются: «код 137 — значит всегда OOM»)</em></p>
+    </div>
+    <p class="sublead">Контейнер не стартует или умер — алгоритм разбора по шагам: коды выхода,
+      <code>State</code>, сеть, файлы и образ. Команды и выводы проверены на Docker 29.9.3,
+      <code>alpine:3.20</code>, <code>nginx:alpine</code> и <code>aspnet:8.0-alpine</code>.</p>
+    <p><span class="tag core">основная глава</span></p>
+
+    <h2>Порядок действий: <code>ps -a</code> → <code>logs</code> → <code>inspect</code> → сеть → файлы</h2>
+    <p>Диагностика идёт от общего к частному, и первые три шага отвечают на большинство вопросов:</p>
+    <ol>
+      <li><strong><code>docker ps -a</code></strong> — что вообще было: имя, образ, статус
+        <code>Exited (код)</code> или <code>Up</code>, когда упал. Без <code>-a</code> остановленный
+        контейнер не виден (глава 2).</li>
+      <li><strong><code>docker logs &lt;имя&gt;</code></strong> — что приложение успело написать в
+        stdout/stderr до падения: исключение .NET, «port already in use», «no such file».</li>
+      <li><strong><code>docker inspect</code></strong> — машинные факты: <code>.State.ExitCode</code>,
+        <code>.State.OOMKilled</code>, <code>.State.Error</code>, <code>.State.Status</code>,
+        <code>.Config.Entrypoint</code>/<code>Cmd</code>, <code>.HostConfig.Memory</code> и
+        <code>PortBindings</code>, <code>.NetworkSettings</code>.</li>
+      <li><strong>Сеть</strong> — если контейнер жив, но не отвечает или не видит соседа: DNS
+        (<code>getent hosts</code>), порт изнутри, <code>docker network inspect</code>.</li>
+      <li><strong>Файлы и права</strong> — <code>docker diff</code> (что изменилось в записываемом
+        слое), bind mount и UID.</li>
+      <li><strong>Образ</strong> — <code>exec format error</code>, неверный <code>ENTRYPOINT</code>,
+        отсутствующая DLL, несовпадение порта внутри и <code>-p</code>.</li>
+    </ol>
+    <p>Пример «свода фактов» по упавшему контейнеру: <code>docker ps -a</code> с фильтром по имени
+      (вывод обрезан до имени и статуса, без времени) и <code>docker inspect .State</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Список всех контейнеров, включая остановленные; оставляем имя и код выхода
+docker ps -a --filter name=dk16 --format '{{.Names}} {{.Status}}' | awk '{print $1, $2, $3}' | sort
+# dk16-127 Exited (127)
+# dk16-kill Exited (137)
+# dk16-one Exited (1)
+# dk16-oom Exited (137)
+# dk16-term Exited (143)
+# dk16-zero Exited (0)
+# Факты по упавшему контейнеру: статус, код выхода, OOMKilled и Error
+docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' dk16-oom
+# exited exit=137 oom=true error=</code></pre>
+    </div>
+
+    <h2>Коды выхода: 0, 1, 127, 137, 143</h2>
+    <p>Код выхода процесса — 8-битное значение; при гибели от сигнала Docker показывает
+      <code>128 + номер сигнала</code> (SIGKILL = 9 → 137, SIGTERM = 15 → 143). Вот что означают
+      частые коды:</p>
+    <table>
+      <thead><tr><th>Код</th><th>Что произошло</th><th>Куда смотреть</th></tr></thead>
+      <tbody>
+        <tr><td><code>0</code></td><td>Процесс завершился успешно</td><td>Это нормальный конец
+          одноразовой команды; для сервиса — повод проверить, не должен ли он работать постоянно</td></tr>
+        <tr><td><code>1</code></td><td>Ошибка приложения/скрипта: программа сама вернула 1</td>
+          <td><code>docker logs</code>: исключение, сообщение валидации, упавшая миграция</td></tr>
+        <tr><td><code>127</code></td><td>Команды нет: оболочка не нашла исполняемый файл, либо
+          <code>ENTRYPOINT</code>/<code>CMD</code> указывает на отсутствующий файл</td>
+          <td><code>docker logs</code>, <code>docker inspect .State.Error</code>,
+          <code>.Config.Entrypoint</code> и <code>.Config.Cmd</code></td></tr>
+        <tr><td><code>137</code></td><td><code>SIGKILL</code> (128 + 9): убийство cgroup за память
+          (<code>OOMKilled=true</code>) <em>или</em> <code>docker kill</code>/<code>docker stop</code>
+          по таймауту/<code>docker rm -f</code> (<code>OOMKilled=false</code>)</td>
+          <td><code>docker inspect .State.OOMKilled</code>, лимит памяти, <code>docker stats</code>
+          (раздел ниже)</td></tr>
+        <tr><td><code>143</code></td><td><code>SIGTERM</code> (128 + 15): процесс завершился по
+          сигналу остановки; часто это <code>docker stop</code>, когда процесс не перехватывает
+          SIGTERM</td><td><code>docker logs</code> и <code>ApplicationStopping</code> (глава 13)</td></tr>
+      </tbody>
+    </table>
+    <p>Проверим коды на маленьких контейнерах:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># 0 — успешное завершение
+docker run --name dk16-zero alpine true
+# Смотрим код выхода и OOMKilled
+docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' dk16-zero
+# 0 false
+# 1 — программа вернула ошибку
+docker run --name dk16-one alpine sh -c 'exit 1'
+# Смотрим код выхода и OOMKilled
+docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' dk16-one
+# 1 false
+# 127 — команды нет внутри образа
+docker run --name dk16-127 alpine sh -c 'nosuchcmd'
+# sh: nosuchcmd: not found
+# Смотрим код выхода и OOMKilled
+docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' dk16-127
+# 127 false
+# 143 — ловим SIGTERM в оболочке и завершаемся с кодом 143
+docker run -d --name dk16-term alpine sh -c 'trap "exit 143" TERM; while :; do sleep 1; done' &gt;/dev/null
+# Даём контейнеру запуститься
+sleep 0.3
+# docker stop посылает SIGTERM; trap завершает процесс
+docker stop dk16-term &gt;/dev/null
+# Смотрим код выхода и OOMKilled
+docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' dk16-term
+# 143 false
+# 137 — SIGKILL: пока это ручной docker kill, OOMKilled=false
+docker run -d --name dk16-kill alpine sleep 1000 &gt;/dev/null
+# Ждём запуск
+sleep 0.3
+# Убиваем контейнер снаружи (SIGKILL)
+docker kill dk16-kill &gt;/dev/null
+# Смотрим код выхода и OOMKilled
+docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' dk16-kill
+# 137 false</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">137 — не всегда OOM, и 143 — не всегда «плохо»</span>
+      <p>Код 137 говорит только «убит SIGKILL». Если <code>.State.OOMKilled=true</code> — это cgroup
+        убила процесс за превышение лимита памяти; если <code>false</code> — сигнал послали снаружи:
+        <code>docker kill</code>, <code>docker rm -f</code> или <code>docker stop</code>, когда процесс
+        не завершился за <code>-t</code> (по умолчанию 10 с; глава 13). В нашем прогоне
+        <code>docker stop</code> для <code>alpine sleep 1000</code> дал именно <code>137 false</code>:
+        <code>sleep</code> не обработал SIGTERM, и Docker добил его через таймаут. Код 143, наоборот,
+        означает, что процесс завершился по SIGTERM — это штатная остановка, если приложение не
+        перехватило сигнал и не вернуло свой код. У .NET бывают и свои коды: 139 — необработанное
+        исключение (глава 12), 145 — не найдена входная DLL (проверено ниже).</p>
+    </div>
+
+    <h2>OOM или ручной kill: <code>State.OOMKilled</code>, лимит и <code>docker stats</code></h2>
+    <p>Код 137 одинаков у OOM и у <code>docker kill</code>, различает их флаг
+      <code>OOMKilled</code> в <code>docker inspect</code>. Проверим OOM: контейнеру дан лимит
+      16 МиБ, а он пишет 64 МиБ в <code>/dev/shm</code> (tmpfs внутри контейнера, память тоже
+      считается по cgroup):</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># OOM: лимит 16 МиБ, запись 64 МиБ в /dev/shm — ядро убивает процесс
+docker run --name dk16-oom --memory 16m alpine sh -c 'dd if=/dev/zero of=/dev/shm/fill bs=1M count=64' &gt;/dev/null 2&gt;&amp;1; echo rc=$?
+# rc=137
+# Смотрим State.OOMKilled и ExitCode
+docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}}' dk16-oom
+# true 137
+# Для сравнения: ручной kill даёт тот же 137, но OOMKilled=false
+docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}}' dk16-kill
+# false 137
+# Живой контейнер с лимитом 32 МиБ: сколько он реально потребляет
+docker run -d --name dk16-stats --memory 32m alpine sleep 1000 &gt;/dev/null
+# Даём контейнеру запуститься
+sleep 0.5
+# docker stats показывает потребление и лимит
+docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.MemPerc}}' dk16-stats
+# dk16-stats 376KiB / 32MiB 1.15%
+# Лимит, который Docker записал в HostConfig (в байтах)
+docker inspect --format '{{.HostConfig.Memory}}' dk16-stats
+# 33554432</code></pre>
+    </div>
+    <p>Что видно из этих команд:</p>
+    <ul>
+      <li><strong><code>OOMKilled=true</code></strong> — контейнер убит именно из-за нехватки памяти
+        (cgroup); лимит был <code>--memory 16m</code>, <code>HostConfig.Memory</code> =
+        <code>16777216</code> байт. Это ответ на вопрос «почему 137»: сначала смотрим
+        <code>OOMKilled</code>, а не гадаем по коду.</li>
+      <li><strong><code>OOMKilled=false</code></strong> при 137 — убийство сигналом снаружи:
+        <code>docker kill</code>, <code>docker rm -f</code> или истёкший таймаут
+        <code>docker stop</code>. В нашем <code>dk16-kill</code> — ровно <code>false 137</code>.</li>
+      <li><strong><code>docker stats --no-stream</code></strong> показывает <code>MEM USAGE / LIMIT</code>
+        и процент: в прогоне <code>376KiB / 32MiB</code> (1.15%) — это текущее потребление, а не
+        «зарезервировано». Если <code>MEM %</code> подходит к 100% — следующий шаг, скорее всего,
+        <code>OOMKilled=true</code> и 137.</li>
+      <li><strong>Проверьте <code>.State.Error</code> и <code>.HostConfig.Memory</code></strong>:
+        <code>docker inspect --format '{{.State.Error}}'</code> покажет ошибку запуска, а
+        <code>.HostConfig.Memory</code> — был ли лимит вообще (0 = без лимита). Для .NET помните:
+        управляемая память может упасть с <code>OutOfMemoryException</code> (139, <code>OOMKilled=false</code>)
+        раньше, чем cgroup убьёт процесс (глава 12).</li>
+    </ul>
+    <div class="box warn">
+      <span class="t">Смотреть нужно на <code>OOMKilled</code>, а не только на 137</span>
+      <p>Вопрос «код 137 — это OOM?» не имеет ответа без <code>docker inspect</code>: в нашем прогоне
+        <code>dk16-oom</code> дал <code>true 137</code>, а <code>dk16-kill</code> — <code>false 137</code>.
+        <code>docker stats</code> полезен, пока контейнер жив (или сразу после), но факт убийства
+        фиксируется в <code>.State.OOMKilled</code>; после перезапуска контейнера состояние может
+        обновиться, поэтому смотрите остановленный контейнер до его удаления.</p>
+    </div>
+
+    <h2>Сеть: <code>getent hosts</code>, порт изнутри и <code>docker network inspect</code></h2>
+    <p>Если контейнер запущен, но «не видит» базу или по порту ничего не отвечает, проверяйте сеть
+      изнутри контейнера, а не с хоста. Имя сервиса резолвится в пользовательской сети (user-defined
+      network): создадим сеть <code>dk16-net</code>, поднимем в ней <code>nginx</code> под именем
+      <code>dk16-web</code> и проверим DNS, HTTP и два порта из другого контейнера той же сети:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Создаём пользовательскую сеть и контейнер web в ней
+docker network create dk16-net
+# Запускаем nginx, который слушает 80 внутри сети
+docker run -d --name dk16-web --network dk16-net nginx:alpine &gt;/dev/null
+# Проверяем из другого контейнера той же сети: DNS, HTTP и порты 80 и 5432
+docker run --rm --network dk16-net alpine:3.20 sh -c 'getent hosts dk16-web; echo getent_rc=$?; wget -qO- http://dk16-web/ | head -n 1; nc -zv -w 2 dk16-web 80; echo nc80=$?; nc -zv -w 2 dk16-web 5432; echo nc5432=$?'
+# 172.20.0.2        dk16-web  dk16-web
+# getent_rc=0
+# &lt;!DOCTYPE html&gt;
+# dk16-web (172.20.0.2:80) open
+# nc80=0
+# nc5432=1
+# Кто в сети и какие у них IP-адреса
+docker network inspect dk16-net --format '{{range .Containers}}{{.Name}}={{.IPv4Address}} {{end}}'
+# dk16-web=172.20.0.2/16
+# Убираем тестовые контейнеры и сеть
+docker rm -f dk16-web &gt;/dev/null
+# Удаляем пользовательскую сеть
+docker network rm dk16-net &gt;/dev/null</code></pre>
+    </div>
+    <p>Что означают результаты: <code>getent hosts dk16-web</code> вернул IP и
+      <code>getent_rc=0</code> — DNS работает; <code>wget</code> получил HTML (порт 80 открыт);
+      <code>nc -zv -w 2</code> до порта 80 вернул 0 и строку <code>open</code>, а до 5432 — код 1
+      (порт закрыт/никто не слушает; ориентируйтесь на код возврата, а не на текст вывода).
+      <code>docker network inspect</code> показывает контейнеры и их
+      <code>IPv4Address</code> в этой сети. В <strong>default bridge</strong> автоматического DNS по
+      имени контейнера нет — проверим это:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Контейнер в default bridge (без --network)
+docker run -d --name dk16-web2 nginx:alpine &gt;/dev/null
+# Из другого контейнера default bridge имя не резолвится
+docker run --rm alpine:3.20 sh -c 'getent hosts dk16-web2; echo getent_rc=$?'
+# getent_rc=2
+# Удаляем контейнер
+docker rm -f dk16-web2 &gt;/dev/null</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Порт с хоста и порт внутри — разные вещи</span>
+      <p><code>-p 18080:80</code> публикует порт 80 контейнера на 18080 хоста; <code>docker port</code>
+        показывает именно проброс, а не то, что приложение слушает этот порт. Проверять доступность
+        сервиса нужно изнутри сети (<code>getent</code>, <code>nc</code>, <code>wget</code>) и
+        смотреть, на каком порту слушает приложение (лог «Now listening on…», глава 13); если порт
+        внутри не тот — см. раздел про образ ниже.</p>
+    </div>
+
+    <h2>Файлы и права: <code>docker diff</code>, bind mount, UID</h2>
+    <p>Когда контейнер жив, но что-то не так с файлами, смотрят два места: что изменилось в его
+      записываемом слое (<code>docker diff</code>) и права на примонтированные каталоги. Сначала
+      <code>docker diff</code>:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем контейнер и создаём в нём файлы и каталог
+docker run -d --name dk16-diff alpine sleep 1000 &gt;/dev/null
+# Пишем в /tmp и в /etc/hosts (этот файл Docker монтирует отдельно)
+docker exec dk16-diff sh -c 'echo hi &gt; /tmp/new.txt; mkdir /tmp/newdir; echo x &gt;&gt; /etc/hosts'
+# Показываем изменения записываемого слоя: C — изменённый каталог, A — добавленный файл
+docker diff dk16-diff
+# C /tmp
+# A /tmp/new.txt
+# A /tmp/newdir
+# Удаляем контейнер
+docker rm -f dk16-diff &gt;/dev/null</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Почему в <code>docker diff</code> нет <code>/etc/hosts</code></span>
+      <p>Мы дописали строку в <code>/etc/hosts</code>, но в выводе <code>docker diff</code> его нет:
+        Docker монтирует <code>/etc/hosts</code> (как и <code>/etc/resolv.conf</code>) в контейнер
+        отдельным bind-mount, это не слой образа и не записываемый слой контейнера. <code>docker diff</code>
+        показывает только изменения в записываемом слое; конфигурацию (переменные, порты, монтирования)
+        смотрите в <code>docker inspect</code>, а изменения bind-mount — на хосте.</p>
+    </div>
+    <p>Теперь права: bind mount приносит в контейнер <em>UID хоста</em>. Если процесс в контейнере
+      работает от другого UID, запись в каталог хоста может не пройти (типичная история с non-root
+      образом и монтированием данных):</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Готовим каталог на хосте и смотрим UID пользователя хоста
+mkdir -p /tmp/dk16bind
+# UID текущего пользователя на хосте
+id -u
+# 1000
+# Монтируем каталог и запускаем контейнер от uid 1654 (как app в образах .NET)
+docker run --rm -v /tmp/dk16bind:/data --user 1654:1654 alpine:3.20 sh -c 'touch /data/x 2&gt;&amp;1; echo touch_rc=$?'
+# touch: /data/x: Permission denied
+# touch_rc=1
+# С UID хоста (1000) запись проходит
+docker run --rm -v /tmp/dk16bind:/data --user 1000:1000 alpine:3.20 sh -c 'touch /data/y; echo touch_rc=$?; ls /data'
+# touch_rc=0
+# y</code></pre>
+    </div>
+    <p>Вывод: <code>touch_rc=1</code> и <code>Permission denied</code> — это не «контейнер сломался»,
+      а несовпадение UID процесса и владельца каталога на хосте. Лечится не запуском под root, а
+      владельцем/правами каталога хоста, томом (глава 9) или <code>--user $(id -u):$(id -g)</code>,
+      если приложению не нужен фиксированный UID образа (подробнее про <code>USER $APP_UID</code> —
+      глава 13).</p>
+
+    <h2>Образ: <code>exec format error</code>, <code>ENTRYPOINT</code>, DLL и порт</h2>
+    <p>Ошибки «контейнер не стартует» часто не связаны с приложением — виноват образ или его
+      настройки. Четыре проверки:</p>
+    <p><strong>1. Неверный <code>ENTRYPOINT</code>.</strong> Если файла нет, контейнер не запустится, а
+      в <code>.State.Error</code> останется причина, код выхода — 127:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Контейнер с несуществующим ENTRYPOINT
+docker create --name dk16-badentry --entrypoint /app/nope alpine:3.20 &gt;/dev/null
+# Пытаемся запустить и вытаскиваем строку с причиной
+docker start dk16-badentry 2&gt;&amp;1 | grep -o 'exec:.*'
+# exec: "/app/nope": stat /app/nope: no such file or directory
+# Код выхода и OOMKilled
+docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' dk16-badentry
+# 127 false
+# Удаляем контейнер
+docker rm -f dk16-badentry &gt;/dev/null</code></pre>
+    </div>
+    <p><strong>2. Отсутствующая DLL.</strong> Образ .NET не содержит <code>/app/Missing.dll</code> —
+      хост .NET печатает понятную ошибку и возвращает код 145:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем dotnet с несуществующей DLL и сохраняем вывод
+docker run --name dk16-missing --entrypoint dotnet mcr.microsoft.com/dotnet/aspnet:8.0-alpine /app/Missing.dll &gt; /tmp/dk16missing.log 2&gt;&amp;1; echo rc=$?
+# rc=145
+# Смотрим первые строки сообщения .NET-хоста
+head -n 4 /tmp/dk16missing.log
+# The command could not be loaded, possibly because:
+#   * You intended to execute a .NET application:
+#       The application '/app/Missing.dll' does not exist.
+#   * You intended to execute a .NET SDK command:
+# Удаляем контейнер
+docker rm -f dk16-missing &gt;/dev/null</code></pre>
+    </div>
+    <p><strong>3. <code>exec format error</code>.</strong> Скрипт без shebang (или бинарник не под
+      архитектуру) ядро исполнить не может; <code>docker run</code> завершается с 255:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Скрипт без shebang: первая строка не указывает интерпретатор
+printf 'echo hi\n' &gt; /tmp/dk16script; chmod +x /tmp/dk16script
+# Пытаемся сделать скрипт точкой входа контейнера
+docker run --rm -v /tmp/dk16script:/script:ro --entrypoint /script alpine:3.20
+# exec /script: exec format error
+# (docker run вернул 255)</code></pre>
+    </div>
+    <p><strong>4. Порт внутри не тот.</strong> <code>nginx</code> слушает 80, а мы пробрасываем
+      <code>8080</code> на <code>18080</code> — снаружи соединение сбрасывается, хотя <code>docker port</code>
+      честно показывает проброс:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Запускаем nginx с неверным пробросом: хост 18080 -> контейнер 8080
+docker run -d --name dk16-port -p 18080:8080 nginx:alpine &gt;/dev/null
+# Даём контейнеру подняться
+sleep 1
+# Снаружи код 000: на порту 8080 внутри никто не слушает
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18080/
+# 000
+# Точная ошибка curl
+curl -sS http://localhost:18080/ 2&gt;&amp;1 | head -n 1
+# curl: (56) Recv failure: Connection reset by peer
+# docker port показывает проброс 8080/tcp -> 18080, а приложение слушает 80
+docker port dk16-port
+# 8080/tcp -> 0.0.0.0:18080
+# 8080/tcp -> [::]:18080
+# Удаляем неверный контейнер (иначе порт 18080 занят)
+docker rm -f dk16-port &gt;/dev/null
+# Запускаем с правильным пробросом: хост 18080 -> контейнер 80
+docker run -d --name dk16-portfix -p 18080:80 nginx:alpine &gt;/dev/null
+# Даём контейнеру подняться
+sleep 1
+# Теперь отвечает 200
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18080/
+# 200
+# Удаляем контейнер
+docker rm -f dk16-portfix &gt;/dev/null</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Неверный <code>ENTRYPOINT</code> и отсутствующая DLL — разные ошибки</span>
+      <p>Если ENTRYPOINT указывает на отсутствующий файл, контейнер не создаёт процесс: в
+        <code>docker start</code> — <code>exec: … no such file or directory</code>, в
+        <code>docker inspect</code> — <code>ExitCode=127</code> и текст в
+        <code>.State.Error</code>. Если же ENTRYPOINT — это <code>dotnet</code>, а DLL не найдена,
+        процесс стартует и сам печатает «The application … does not exist», возвращая 145; смотрите
+        <code>docker logs</code> и <code>.Config.Entrypoint</code>/<code>.Config.Cmd</code>. И в обоих
+        случаях не путайте их с <code>137</code> — это разные слои проблемы.</p>
+    </div>
+
+    <h2>Что спросят</h2>
+
+    <h3>На знание теории и паттернов</h3>
+    <ol>
+      <li><strong>«Как разобрать контейнер, завершившийся с кодом 137?»</strong> —
+        <code>docker ps -a</code> → <code>docker inspect .State.OOMKilled</code>: <code>true</code> —
+        убийство cgroup за память, <code>false</code> — <code>docker kill</code>/<code>docker rm -f</code>
+        или таймаут <code>docker stop</code>; затем <code>docker logs</code>, лимит
+        <code>HostConfig.Memory</code> и <code>docker stats</code> (в прогоне OOM был
+        <code>true 137</code>, ручной kill — <code>false 137</code>).</li>
+      <li><strong>«Что означают коды выхода 0, 1, 127, 137, 143?»</strong> — 0 успех; 1 ошибка
+        приложения; 127 команда/ENTRYPOINT не найдены; 137 SIGKILL (128+9); 143 SIGTERM (128+15);
+        у .NET-хоста ещё 139 (необработанное исключение) и 145 (не найдена DLL, проверено в прогоне).</li>
+      <li><strong>«Почему контейнер не резолвит имя <code>db</code>, хотя он запущен?»</strong> — DNS по
+        имени контейнера работает в пользовательской сети: в прогоне <code>getent hosts dk16-web</code>
+        дал <code>getent_rc=0</code> и IP <code>172.20.0.2</code>, а в default bridge —
+        <code>getent_rc=2</code>; помогают <code>docker network inspect</code>, <code>nc</code>/<code>wget</code>
+        изнутри и <code>docker port</code> для проброса.</li>
+      <li><strong>«Почему non-root контейнер получает Permission denied при записи в bind mount?»</strong> —
+        bind mount приносит UID хоста: в прогоне uid 1654 получил <code>Permission denied</code>
+        (<code>touch_rc=1</code>), а uid хоста 1000 записал (<code>touch_rc=0</code>); лечится
+        владельцем/правами каталога, томом или <code>--user $(id -u):$(id -g)</code>.</li>
+    </ol>
+
+    <h3>На подумать / разбор кейса</h3>
+    <p>Здесь ответ не пересказывают, а <em>докручивают</em>: глубина и есть разница между Middle и
+      Senior.</p>
+    <ol>
+      <li><strong>«Контейнер умер с кодом 137, в логах пусто. Ваши действия?»</strong>
+        <span class="tag lead">Middle</span> — <code>docker ps -a</code> → <code>docker inspect
+        .State.OOMKilled</code>; если <code>true</code> — смотреть лимит
+        <code>HostConfig.Memory</code> и <code>docker stats</code>, уменьшать потребление/давать запас
+        (глава 12); если <code>false</code> — искать внешний SIGKILL: <code>docker kill</code>,
+        <code>docker rm -f</code> или <code>docker stop</code>, не успевший за таймаут (в прогоне
+        <code>sleep</code> под <code>docker stop</code> дал <code>137 false</code>).
+        <br><em>Добивка:</em> «Причём тут управляемая память .NET?» — <code>OutOfMemoryException</code>
+        даёт 139 при <code>OOMKilled=false</code>; <code>OOMKilled=true</code> — это превышение памяти
+        вне GC-кучи/лимита cgroup (глава 12).</li>
+      <li><strong>«С хоста <code>curl</code> к контейнеру отдаёт 000 и “Connection reset by peer”, но
+        <code>docker port</code> показывает проброс 18080→8080. В чём дело?»</strong>
+        <span class="tag lead">Middle</span> — <code>docker port</code> показывает проброс, а не то,
+        что слушает приложение: в прогоне nginx слушал 80, а проброс был 18080→8080, поэтому curl
+        получил 000 и <code>(56) Recv failure</code>; проверьте порт изнутри (<code>nc -zv web 80</code>)
+        и лог «Now listening on…», исправьте проброс на 18080→80 — стало 200.
+        <br><em>Добивка:</em> «Как проверить порт изнутри, если в образе нет <code>curl</code>?» —
+        <code>nc</code>/<code>wget</code> из busybox или <code>getent hosts</code> + <code>nc -zv -w 2</code>
+        из соседнего контейнера в той же сети; в <code>alpine</code> есть <code>nc</code> и <code>wget</code>.</li>
+      <li><strong>«.NET-сервис не стартует: <code>docker ps -a</code> показывает <code>Exited (127)</code>,
+        в других случаях — 145 и “The application … does not exist”. Что проверять?»</strong>
+        <span class="tag core">Senior</span> — 127 — это ENTRYPOINT/CMD на отсутствующий файл
+        (<code>docker inspect .State.Error</code>, <code>.Config.Entrypoint</code>/<code>.Config.Cmd</code>);
+        145 — процесс <code>dotnet</code> стартовал, но не нашёл DLL: смотрите <code>docker logs</code>
+        и путь к DLL в ENTRYPOINT/CMD; <code>exec format error</code> (255) — скрипт без shebang или
+        не та архитектура; исправляйте образ/команду и проверяйте локально.
+        <br><em>Добивка:</em> «Как отличить ошибку запуска контейнера от ошибки приложения?» — если
+        процесс не создан, <code>State.Error</code> и 127; если процесс создан и упал, <code>logs</code>
+        и его код (1/139/145); 137 — всегда сигнал, а OOM или нет — в <code>OOMKilled</code>.</li>
+      <li><strong>«Приложение пишет <code>Permission denied</code> в <code>/data</code> только в
+        контейнере, на хосте всё пишется. Разберите причину и варианты решения.»</strong>
+        <span class="tag core">Senior</span> — bind mount хранит UID хоста: процесс в контейнере под
+        uid 1654 не владелец каталога (в прогоне <code>Permission denied</code>, <code>touch_rc=1</code>),
+        а uid хоста 1000 пишет (<code>touch_rc=0</code>); варианты: <code>chown</code> каталога хоста
+        под UID контейнера, именованный том (глава 9), <code>--user $(id -u):$(id -g)</code> или
+        запуск под нужным UID в образе; <code>docker diff</code> при этом покажет только записываемый
+        слой, а изменения bind mount в него не попадают.
+        <br><em>Добивка:</em> «Почему не стоит просто запускать контейнер от root?» — root внутри
+        получает лишние права на хостовые файлы и глушит <code>USER $APP_UID</code>; правильнее
+        выровнять UID/права или дать том (глава 14).</li>
+    </ol>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
       <ul>
-        <li>Порядок действий: <code>docker ps -a</code> → <code>logs</code> → <code>inspect</code>
-          <code>.State</code> → сеть → файлы.</li>
-        <li>Коды выхода: 0, 1, 127 (команды нет), 137 (<code>SIGKILL</code>/OOM), 143
-          (<code>SIGTERM</code>) — что каждый значит.</li>
-        <li>Как отличить OOM от ручного <code>kill</code>: <code>State.OOMKilled</code>, лимит памяти,
-          <code>docker stats</code>.</li>
-        <li>Сеть: <code>getent hosts db</code>, проверка порта изнутри, <code>docker network
-          inspect</code>.</li>
-        <li>Файлы и права: <code>docker diff</code>, bind mount, UID non-root.</li>
-        <li>Образ: <code>exec format error</code>, неверный <code>ENTRYPOINT</code>, отсутствующая
-          <code>Dll</code>, порт внутри не тот.</li>
+        <li><strong>Порядок разбора:</strong> <code>docker ps -a</code> (включая остановленные) →
+          <code>docker logs</code> → <code>docker inspect .State</code>
+          (<code>ExitCode</code>, <code>OOMKilled</code>, <code>Error</code>) →
+          <code>.Config</code>/<code>.HostConfig</code> → сеть → файлы → образ.</li>
+        <li><strong>Коды выхода:</strong> 0 — успех; 1 — ошибка приложения; 127 — команда/ENTRYPOINT
+          не найдены; 137 — SIGKILL (OOM или внешний kill); 143 — SIGTERM; у .NET также 139
+          (необработанное исключение) и 145 (не найдена DLL — проверено). <code>docker stop</code>
+          для <code>sleep</code>, не обработавшего SIGTERM, дал <code>137 false</code> после таймаута.</li>
+        <li><strong>OOM или kill:</strong> OOM-проба с <code>--memory 16m</code> и записью 64 МиБ в
+          <code>/dev/shm</code> дала <code>true 137</code>; ручной <code>docker kill</code> —
+          <code>false 137</code>. <code>docker stats --no-stream</code> показал
+          <code>376KiB / 32MiB</code> (1.15%), <code>HostConfig.Memory</code> — <code>33554432</code>;
+          смотреть на <code>OOMKilled</code>, а не только на код 137.</li>
+        <li><strong>Сеть:</strong> в пользовательской сети <code>getent hosts dk16-web</code> →
+          <code>172.20.0.2</code>, <code>getent_rc=0</code>, <code>nc</code> до 80 — <code>open</code>
+          (код 0), до 5432 — код 1; <code>docker network inspect</code> показывает
+          <code>dk16-web=172.20.0.2/16</code>. В default bridge имя не резолвится —
+          <code>getent_rc=2</code>.</li>
+        <li><strong>Файлы и права:</strong> <code>docker diff</code> показал <code>C /tmp</code>,
+          <code>A /tmp/new.txt</code>, <code>A /tmp/newdir</code>; <code>/etc/hosts</code> в diff не
+          попал — он bind-mount Docker. Bind mount с uid 1654 дал <code>Permission denied</code>
+          (<code>touch_rc=1</code>), с uid хоста 1000 — <code>touch_rc=0</code>.</li>
+        <li><strong>Образ:</strong> ENTRYPOINT на отсутствующий файл — <code>exec: "/app/nope": stat …
+          no such file</code>, код 127; <code>dotnet /app/Missing.dll</code> — «The application … does
+          not exist», код 145; скрипт без shebang — <code>exec format error</code>, код 255; nginx с
+          пробросом 18080→8080 при прослушивании 80 — <code>curl</code> 000 и
+          <code>(56) Recv failure: Connection reset by peer</code>, после 18080→80 — 200.</li>
       </ul>
     </div>
     <div class="pager">
@@ -41,5 +491,6 @@
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>
