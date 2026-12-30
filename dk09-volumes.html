@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Глава 9 · Данные: volumes и bind mounts</title>
 <link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css">
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js"></script>
 </head>
 <body>
 <div class="topbar"><div class="in">
@@ -16,28 +19,324 @@
   <div class="chapter">
     <div class="part">Docker · Часть II · Каждый день</div>
     <h1>Глава 9. Данные: volumes и bind mounts</h1>
-    <p class="sublead">Почему данные исчезают, где они на самом деле живут и что монтировать в dev и в
-      prod</p>
+    <p class="sublead">Почему данные исчезают, где они на самом деле живут и что монтировать в dev и в prod.
+      Все команды и выводы в главе проверены на Docker с образами <code>alpine</code> и <code>postgres:16-alpine</code>.</p>
     <p><span class="tag core">основная глава</span></p>
-    <div class="wip">
-      <span class="t">Глава в работе</span>
-      <p>План главы:</p>
+
+    <h2>Записываемый слой: почему <code>docker rm</code> стирает данные</h2>
+    <p>Образ Docker состоит из <strong>неизменяемых слоёв только для чтения</strong> (глава 2). Контейнер
+      добавляет к ним сверху <strong>записываемый слой</strong> — он свой у каждого контейнера. Когда процесс
+      внутри пишет файл, файл ложится именно в этот слой; остальные контейнеры из того же образа его не видят.</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Контейнер пишет в свой записываемый слой: файл /data/hello.txt виден только ему
+docker run --rm --name dk09_layer alpine sh -c 'mkdir -p /data &amp;&amp; echo inside &gt; /data/hello.txt &amp;&amp; ls -l /data/hello.txt'
+# -rw-r--r--    1 root     root             7 ... /data/hello.txt
+
+# Новый контейнер из того же образа: /data в нём нет — слой был у первого контейнера
+docker run --rm alpine ls /data
+# ls: /data: No such file or directory
+
+# У остановленного контейнера слой жив: docker diff показывает добавленные файлы
+docker run --name dk09_layer2 alpine sh -c 'mkdir -p /data &amp;&amp; echo inside &gt; /data/hello.txt'
+# Показываем изменения записываемого слоя: добавлены /data и файл в нём
+docker diff dk09_layer2
+# A /data
+# A /data/hello.txt
+
+# docker rm удаляет объект вместе с его записываемым слоем
+docker rm dk09_layer2
+# Новый контейнер снова не видит /data
+docker run --rm alpine ls /data
+# ls: /data: No such file or directory</code></pre>
+    </div>
+    <p>Последняя команда завершается ошибкой <code>No such file or directory</code> — это не поломка, а
+      ожидаемый результат: файлы первого контейнера исчезли вместе с ним. <code>docker diff</code> показывает
+      изменения записываемого слоя относительно образа: <code>A</code> — добавлен, <code>C</code> — изменён,
+      <code>D</code> — удалён.</p>
+    <div class="box warn">
+      <span class="t">Данные в записываемом слое не переживают контейнер</span>
+      <p>Всё, что приложение записало в файловую систему контейнера без монтирования, живёт ровно столько же,
+        сколько сам контейнер: <code>docker rm</code> (а для контейнера с <code>--rm</code> — просто выход
+        процесса) уничтожает и слой. Поэтому базу, загруженные файлы и всё, что должно пережить пересоздание
+        контейнера, держат <strong>вне записываемого слоя</strong> — в томе или на смонтированном каталоге хоста.</p>
+    </div>
+
+    <h2>Named volume: <code>-v pgdata:/var/lib/postgresql/data</code></h2>
+    <p><strong>Именованный том</strong> (named volume) — каталог, которым управляет Docker: он создаётся в
+      собственном хранилище Docker и живёт отдельно от контейнеров. В команде <code>docker run</code> он
+      записывается как <code>имя_тома:путь_в_контейнере</code>. Для базы данных это обычный выбор: каталог данных
+      Postgres лежит в томе, а контейнер можно удалять и пересоздавать.</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Именованный том: Docker создаёт его сам при первом -v или заранее командой volume create
+docker volume create dk09_pgdata
+# Запускаем Postgres: каталог данных /var/lib/postgresql/data теперь на томе
+docker run -d --name dk09_pg -e POSTGRES_PASSWORD=secret -v dk09_pgdata:/var/lib/postgresql/data postgres:16-alpine
+# Ждём готовности: pg_isready отвечает 0, когда сервер принимает подключения
+for i in $(seq 1 30); do docker exec dk09_pg pg_isready -U postgres &gt;/dev/null 2&gt;&amp;1 &amp;&amp; break; sleep 1; done
+# Проверяем готовность явно: сервер принимает подключения
+docker exec dk09_pg pg_isready -U postgres
+# /var/run/postgresql:5432 - accepting connections
+
+# Пишем данные: таблица, строка и проверка
+docker exec dk09_pg psql -U postgres -v ON_ERROR_STOP=1 -c "create table notes(id int primary key, body text);" -c "insert into notes values (1, 'from volume');" -c "select count(*) from notes;"
+# CREATE TABLE
+# INSERT 0 1
+#  count
+# -------
+#      1
+# (1 row)
+
+# Где живёт том и как он называется
+docker volume ls --filter name=dk09_pgdata
+# DRIVER    VOLUME NAME
+# local     dk09_pgdata
+docker volume inspect dk09_pgdata --format '{{.Name}} | {{.Driver}} | {{.Mountpoint}}'
+# dk09_pgdata | local | /var/lib/docker/volumes/dk09_pgdata/_data
+
+# Содержимое тома видно из временного контейнера; :ro — только чтение
+docker run --rm -v dk09_pgdata:/data:ro alpine sh -c 'ls /data | head -n 4'
+# PG_VERSION
+# base
+# global
+# pg_commit_ts</code></pre>
+    </div>
+    <p>Теперь удалим контейнер и создадим новый на том же томе — данные останутся на месте:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Удаляем контейнер: том остаётся
+docker rm -f dk09_pg
+# Новый контейнер на том же томе видит ту же базу
+docker run -d --name dk09_pg2 -e POSTGRES_PASSWORD=secret -v dk09_pgdata:/var/lib/postgresql/data postgres:16-alpine
+# Ждём готовности нового контейнера
+for i in $(seq 1 30); do docker exec dk09_pg2 pg_isready -U postgres &gt;/dev/null 2&gt;&amp;1 &amp;&amp; break; sleep 1; done
+# Читаем строку из базы, поднятой на прежнем томе
+docker exec dk09_pg2 psql -U postgres -c 'select * from notes;'
+#  id |    body
+# ----+-------------
+#   1 | from volume
+# (1 row)
+docker rm -f dk09_pg2</code></pre>
+    </div>
+    <div class="box note">
+      <span class="t">Где том лежит на диске</span>
+      <p>На Linux с локальным драйвером <code>local</code> <code>docker volume inspect</code> показывает
+        <code>Mountpoint: /var/lib/docker/volumes/dk09_pgdata/_data</code> — это каталог хоста. В Docker Desktop
+        (Mac/Windows) и на удалённом хосте этот путь находится внутри виртуальной машины или на той машине, где
+        работает демон, поэтому проще смотреть содержимое тем же временным контейнером
+        (<code>-v dk09_pgdata:/data:ro</code>), как в примере выше. Имя тома уникально для демона; Compose
+        добавляет к именам томов имя проекта (это видно в разделе про Compose).</p>
+    </div>
+
+
+    <h2>Bind mount: <code>-v $(pwd)/data:/data</code>, права и UID</h2>
+    <p><strong>Bind mount</strong> — это не том Docker, а обычный каталог хоста, который «пробрасывается» внутрь
+      контейнера по пути. Файлы остаются на хосте, а контейнер видит их как свои: удобно для кода в разработке
+      и для конфигурации. Главная ловушка — <strong>права</strong>: владелец файла на хосте — это UID/GID того
+      процесса, который его создал внутри контейнера.</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Готовим каталог на хосте: им владеет ваш пользователь (в примере uid=1000)
+mkdir -p data
+# Контейнер по умолчанию работает от root: файл на хосте станет root:root
+docker run --rm --user 0:0 -v "$(pwd)/data:/data" alpine sh -c 'echo from-root &gt; /data/root.txt'
+# Смотрим владельца файла на хосте: его создал root из контейнера
+ls -l data/root.txt
+# -rw-r--r-- 1 root root 10 ... data/root.txt
+
+# Тот же каталог, но процесс в контейнере — uid 1000: читать может, перезаписать чужой файл нет
+docker run --rm --user 1000:1000 -v "$(pwd)/data:/data" alpine sh -c 'id; cat /data/root.txt; echo new &gt; /data/root.txt'
+# uid=1000 gid=1000 groups=1000
+# from-root
+# sh: can't create /data/root.txt: Permission denied</code></pre>
+    </div>
+    <p>Каталог, которого на хосте ещё не было, Docker создаст сам — тоже от <code>root</code>, поэтому
+      non-root процесс в контейнере не сможет в него писать:</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Каталог data2 создаётся Docker'ом при первом -v, владелец — root
+docker run --rm -v "$(pwd)/data2:/data" alpine sh -c 'echo root &gt; /data/file'
+# Смотрим владельца каталога на хосте: он тоже root
+ls -ld data2
+# drwxr-xr-x 2 root root ... data2
+# Тот же каталог под uid 1000: запись невозможна
+docker run --rm --user 1000:1000 -v "$(pwd)/data2:/data" alpine sh -c 'id; echo x &gt; /data/file'
+# uid=1000 gid=1000 groups=1000
+# sh: can't create /data/file: Permission denied
+
+# :ro — файловая система смонтирована только для чтения: читаем можно, писать нельзя
+docker run --rm -v "$(pwd)/data:/data:ro" alpine sh -c 'cat /data/root.txt; echo x &gt; /data/new.txt'
+# from-root
+# sh: can't create /data/new.txt: Read-only file system</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t">Почему non-root получает <code>Permission denied</code></span>
+      <p>Bind mount не перекладывает файлы и не меняет владельца: контейнер пишет в каталог хоста
+        <strong>с тем UID/GID, от которого работает процесс</strong>. По умолчанию в <code>alpine</code> это
+        <code>root</code> (uid 0), поэтому файлы на хосте становятся <code>root:root</code>. Если потом тот же
+        каталог монтирует процесс под uid 1000 (частая ситуация в образе с <code>USER</code>), ему не дадут
+        перезаписать чужой файл или каталог с правами <code>755</code>. Варианты лечения:</p>
       <ul>
-        <li>Записываемый слой контейнера и почему после <code>docker rm</code> данных нет (глава 2).</li>
-        <li>Named volume: <code>-v pgdata:/var/lib/postgresql/data</code>,
-          <code>docker volume ls/inspect</code>, где том лежит на диске.</li>
-        <li>Bind mount: <code>-v $(pwd)/data:/data</code>, права и UID — почему non-root получает
-          <code>Permission denied</code>.</li>
-        <li>Что выбирать: база — volume, конфиг — файл/секрет, код в dev — bind mount.</li>
-        <li>Бэкап и восстановление тома одной командой через временный контейнер.</li>
-        <li>Compose: объявление томов и почему <code>docker compose down -v</code> удаляет базу.</li>
+        <li>запуск контейнера с UID/GID пользователя хоста:
+          <code>docker run --user "$(id -u):$(id -g)" -v "$(pwd)/data:/data" …</code> — новые файлы будут
+          вашими;</li>
+        <li>заранее выставить владельца каталога (или сделать его доступным для записи) на хосте;</li>
+        <li>для базы и других данных, которыми управляет приложение, брать <strong>named volume</strong>, а не
+          bind mount: образом задаётся правильный пользователь, и Docker создаёт том с нужными правами.</li>
       </ul>
     </div>
+    <h2>Что выбирать: volume, bind mount или файл/секрет</h2>
+    <table>
+      <thead><tr><th>Что монтируем</th><th>Чем</th><th>Почему</th></tr></thead>
+      <tbody>
+        <tr><td>База данных (Postgres)</td><td>Named volume:
+          <code>-v pgdata:/var/lib/postgresql/data</code></td><td>Том переживает <code>docker rm</code>, права
+          выставляет образ, путь не зависит от каталога на хосте</td></tr>
+        <tr><td>Код в dev (правки без пересборки)</td><td>Bind mount:
+          <code>-v "$(pwd)/src:/app/src"</code></td><td>Файлы остаются на хосте, редактор и контейнер видят одно
+          и то же; в prod код наоборот запекают в образ (глава 7)</td></tr>
+        <tr><td>Конфиг и секреты</td><td>Файл/секрет или переменные окружения (глава 10); при необходимости —
+          bind mount одного файла <code>:ro</code></td><td>Пароль не должен попасть в образ; конфиг меняется без
+          пересборки</td></tr>
+      </tbody>
+    </table>
+    <p>Имя тома <code>pgdata</code> в <code>-v pgdata:/…</code> — это <em>не путь</em>: если начать с
+      <code>./</code> или <code>/</code>, Docker поймёт это как bind mount каталога хоста. Поэтому запись
+      <code>-v $(pwd)/data:/data</code> — всегда каталог хоста, а <code>-v pgdata:/data</code> — именованный том.</p>
+
+
+    <h2>Бэкап и восстановление тома одной командой через временный контейнер</h2>
+    <p>Том — это каталог, поэтому его можно упаковать <code>tar</code> временным контейнером: один
+      <code>docker run</code> монтирует том и каталог для архива на хосте. Для базы так делать можно, когда
+      контейнер с базой остановлен (или после <code>pg_dump</code>): копирование файлов работающей базы на ходу
+      может дать несогласованный снимок.</p>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Архив тома в файл на хосте: том монтируем :ro, каталог для бэкапа — обычный bind
+mkdir -p backup
+# Упаковываем содержимое тома в архив на хосте (том смонтирован только для чтения)
+docker run --rm -v dk09_pgdata:/data:ro -v "$(pwd)/backup:/backup" alpine tar czf /backup/pgdata.tar.gz -C /data .
+# Проверяем, что архив появился на хосте
+ls -lh backup/pgdata.tar.gz
+# -rw-r--r-- 1 root root 4.5M ... backup/pgdata.tar.gz
+
+# Восстановление в новый том: создаём пустой том и распаковываем архив в /data
+docker volume create dk09_restore
+# Распаковываем архив в новый том: получаем копию данных
+docker run --rm -v dk09_restore:/data -v "$(pwd)/backup:/backup:ro" alpine sh -c 'tar xzf /backup/pgdata.tar.gz -C /data'
+# Проверяем: поднимаем Postgres на восстановленном томе и читаем строку
+docker run -d --name dk09_restore_pg -e POSTGRES_PASSWORD=secret -v dk09_restore:/var/lib/postgresql/data postgres:16-alpine
+# Ждём готовности восстановленной базы
+for i in $(seq 1 30); do docker exec dk09_restore_pg pg_isready -U postgres &gt;/dev/null 2&gt;&amp;1 &amp;&amp; break; sleep 1; done
+# Читаем строку из восстановленной базы: данные из архива на месте
+docker exec dk09_restore_pg psql -U postgres -c 'select * from notes;'
+#  id |    body
+# ----+-------------
+#   1 | from volume
+# (1 row)
+docker rm -f dk09_restore_pg</code></pre>
+    </div>
+    <p>Разбор команды: <code>-C /data .</code> — архивируем содержимое тома, а не сам каталог; <code>-v
+      "$(pwd)/backup:/backup"</code> — куда положить архив на хосте; <code>:ro</code> у тома — гарантия, что
+      бэкап ничего не меняет. Восстановление — обратная операция: новый том + <code>tar xzf</code> в
+      <code>/data</code>; старый том при этом не трогается.</p>
+    <div class="box warn">
+      <span class="t">Бэкап работающей базы: <code>tar</code> — не <code>pg_dump</code></span>
+      <p><code>tar</code> копирует файлы тома побайтово, пока Postgres может писать в них: получится архив,
+        который не обязан открыться консистентным. Надёжные варианты: остановить контейнер на время копирования
+        (для стенда/теста подходит) или делать логический бэкап <code>pg_dump</code> — он отдаёт согласованный
+        снимок базы. Для Redis аналогично: <code>BGSAVE</code>/<code>SAVE</code> даёт снимок
+        <code>dump.rdb</code>, а копирование <code>appendonlydir</code> на ходу — не замена бэкапу
+        (глава 6a книги по Redis).</p>
+    </div>
+
+
+    <h2>Compose: объявление томов и почему <code>docker compose down -v</code> удаляет базу</h2>
+    <p>В Compose том объявляется в двух местах: в <code>volumes</code> сервиса (куда его монтировать) и в
+      корневом <code>volumes</code> (что это именованный том, а не bind). Compose добавляет к имени тома имя
+      проекта — поэтому <code>pgdata</code> в файле превращается в <code>dk09test_pgdata</code> при
+      <code>-p dk09test</code>. Команды ниже выполняются в каталоге с этим <code>compose.yaml</code>.</p>
+    <div class="codewrap">
+      <pre><code class="language-yaml">services:
+  db:                                    # сервис базы
+    image: postgres:16-alpine            # образ
+    environment:
+      POSTGRES_PASSWORD: secret          # пароль для стенда (в проде — из секретов, глава 10)
+    volumes:
+      - pgdata:/var/lib/postgresql/data  # монтируем именованный том в каталог данных
+volumes:
+  pgdata:                                # объявляем именованный том (Docker создаст его сам)</code></pre>
+    </div>
+    <div class="codewrap">
+      <pre><code class="language-bash"># Поднимаем: Compose создаст сеть и том с префиксом проекта — dk09test_pgdata
+docker compose -p dk09test up -d
+# Ждём готовности базы перед psql
+for i in $(seq 1 30); do docker compose -p dk09test exec -T db pg_isready -U postgres &gt;/dev/null 2&gt;&amp;1 &amp;&amp; break; sleep 1; done
+# Пишем строку в базу (psql внутри контейнера db)
+docker compose -p dk09test exec -T db psql -U postgres -c "create table notes(id int primary key);" -c "insert into notes values (1);"
+# CREATE TABLE
+# INSERT 0 1
+
+# down без -v: контейнер и сеть удалены, том остался
+docker compose -p dk09test down
+# Проверяем, что том остался после down без -v
+docker volume ls --filter name=dk09test --format '{{.Name}}'
+# dk09test_pgdata
+
+# Снова up на том же томе: строка на месте
+docker compose -p dk09test up -d
+# Ждём готовности поднятой заново базы
+for i in $(seq 1 30); do docker compose -p dk09test exec -T db pg_isready -U postgres &gt;/dev/null 2&gt;&amp;1 &amp;&amp; break; sleep 1; done
+# Читаем данные: после down без -v строка на месте
+docker compose -p dk09test exec -T db psql -U postgres -c 'select count(*) from notes;'
+#  count
+# -------
+#      1
+# (1 row)
+
+# down -v удаляет и объявленные в Compose тома — вместе с базой
+docker compose -p dk09test down -v
+# Проверяем, что вместе с томом ушли и данные: томов проекта больше нет
+docker volume ls --filter name=dk09test --format '{{.Name}}' | wc -l
+# 0</code></pre>
+    </div>
+    <div class="box warn">
+      <span class="t"><code>down</code> и <code>down -v</code> — разница в данных</span>
+      <p><code>docker compose down</code> удаляет контейнеры и сеть проекта, но <strong>не трогает именованные
+        тома</strong>: база переживёт пересоздание. <code>docker compose down -v</code>
+        (<code>--volumes</code>) удаляет и тома, объявленные в файле, — вместе с данными. Это удобно для чистого
+        стенда, но на проде команда <code>down -v</code> означает потерю базы; для важных данных держат бэкап и
+        не запускают <code>-v</code> на окружении с данными.</p>
+    </div>
+
+    <div class="box gold">
+      <span class="t">★ Что запомнить из главы</span>
+      <ul>
+        <li><strong>Записываемый слой принадлежит контейнеру:</strong> файлы без монтирования исчезают вместе с
+          <code>docker rm</code> (и с <code>--rm</code> при выходе процесса); <code>docker diff</code> показывает
+          <code>A</code>, <code>C</code> и <code>D</code> — что именно контейнер добавил, изменил и удалил.</li>
+        <li><strong>Named volume переживает контейнер:</strong> <code>-v pgdata:/var/lib/postgresql/data</code>,
+          <code>docker volume ls</code>, <code>docker volume inspect</code>; на Linux файлы лежат в
+          <code>/var/lib/docker/volumes/&lt;имя&gt;/_data</code>, а посмотреть их можно временным контейнером
+          <code>-v pgdata:/data:ro</code>.</li>
+        <li><strong>Bind mount — это каталог хоста:</strong> путь с <code>./</code> или <code>/</code>
+          (<code>-v "$(pwd)/data:/data"</code>) монтирует каталог, а не том; права определяет UID/GID процесса
+          внутри контейнера — root оставляет на хосте файлы <code>root:root</code>, non-root получает
+          <code>Permission denied</code>. Лечится <code>--user "$(id -u):$(id -g)"</code>, владельцем каталога
+          или named volume; <code>:ro</code> запрещает запись.</li>
+        <li><strong>Что выбирать:</strong> база — named volume; код в dev — bind mount (в prod код запекают в
+          образ); конфиг и секреты — файл/секрет или переменные окружения (глава 10), а не образ.</li>
+        <li><strong>Бэкап тома — временный контейнер:</strong> <code>alpine tar czf</code> в bind-каталог и
+          <code>tar xzf</code> в новый том; работающую базу на время <code>tar</code> останавливают или делают
+          <code>pg_dump</code>.</li>
+        <li><strong>Compose объявляет том в сервисе и в корневом <code>volumes</code>:</strong> имя получает
+          префикс проекта; <code>docker compose down</code> том сохраняет, а <code>down -v</code> удаляет его
+          вместе с базой.</li>
+      </ul>
+    </div>
+
     <div class="pager">
       <a href="dk08-network.html">← <span class="sp">Глава 8. Сеть: порты, DNS и localhost</span></a>
       <a href="dk10-config-secrets.html"><span class="sp">Глава 10. Конфигурация и секреты</span> →</a>
     </div>
   </div>
 </div>
+<script>if (window.hljs) hljs.highlightAll();</script>
 </body>
 </html>
+
